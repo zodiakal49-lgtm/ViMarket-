@@ -1,7 +1,12 @@
 __pycache__/
 *.pyc
 *.db
-data/
+data/*
+!data/nltk/
+data/nltk/*
+!data/nltk/corpora/
+data/nltk/corpora/*
+!data/nltk/corpora/omw-2.0/
 .pytest_cache/
 nohup.out
 static/uploads/

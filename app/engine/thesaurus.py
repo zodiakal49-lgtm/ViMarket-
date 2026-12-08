@@ -192,18 +192,39 @@ def _dict2_retry(word: str, lang: str) -> tuple[str, ...]:
     return out
 
 
+@lru_cache(maxsize=1)
+def _omw2_reverse(ncode: str) -> dict[str, set[str]]:
+    """Índice inverso de OMW-2.0: lemma (minúsculas) -> synsets, construido de
+    las mismas tablas que _omw2_tables(). Hace el diccionario 3 autónomo para
+    español y francés: no depende de NLTK ni de descargas adicionales."""
+    files = {"spa": OMW2_DIR / "mcr" / "wn-data-spa.tab", "fra": OMW2_DIR / "fra" / "wn-data-fra.tab"}
+    path = files.get(ncode)
+    rev: dict[str, set[str]] = {}
+    if not path or not path.exists():
+        return rev
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if "\t" not in line:
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 3 and parts[1].endswith(":lemma"):
+                    rev.setdefault(parts[2].strip().lower(), set()).add(parts[0])
+    except Exception:
+        return {}
+    return rev
+
+
 # ---------------------------------------------------------------------------
 # Diccionario 3: OMW 2.0 (lectura directa de tablas CILI)
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=20000)
 def dict3_omw20(word: str, lang: str) -> tuple[str, ...]:
-    tables = _omw2_tables()
-    if not tables or not _setup_nltk():
-        return ()
-    try:
-        from nltk.corpus import wordnet as wn
-        offset_of = {"es": "spa", "fr": "fra"}
-        if lang == "en":
+    if lang == "en":
+        if not _setup_nltk():
+            return ()
+        try:
+            from nltk.corpus import wordnet as wn
             out = set()
             for synset in wn.synsets(word, lang="eng") or wn.synsets(word):
                 for lemma in synset.lemmas(lang="eng"):
@@ -211,26 +232,21 @@ def dict3_omw20(word: str, lang: str) -> tuple[str, ...]:
                     if name and name.lower() != word.lower():
                         out.add(name)
             return tuple(sorted(out))
-        ncode = offset_of.get(lang)
-        if not ncode or ncode not in tables:
+        except Exception:
             return ()
-        table = tables[ncode]
-        lookup_code = _LANG_CODES.get(lang, ("eng", "en"))[0]
-        synsets: list = []
-        for variant in _lookup_variants(word):
-            synsets = wn.synsets(variant, lang=lookup_code)
-            if synsets:
-                break
-        if not synsets:
-            synsets = wn.synsets(word)
-        out: set[str] = set()
-        for synset in synsets:
-            sid = f"{synset.offset():08d}-{synset.pos()}"
-            out.update(table.get(sid, set()))
-        out.discard(word.lower())
-        return tuple(sorted(out))
-    except Exception:
+    ncode = {"es": "spa", "fr": "fra"}.get(lang)
+    if not ncode:
         return ()
+    table = _omw2_tables().get(ncode)
+    rev = _omw2_reverse(ncode)
+    if not table or not rev:
+        return ()
+    out: set[str] = set()
+    for variant in _lookup_variants(word):
+        for sid in rev.get(variant.lower(), set()):
+            out.update(table.get(sid, set()))
+    out.discard(word.lower())
+    return tuple(sorted(out))
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +309,8 @@ def status() -> dict:
             st[source_name] = len(fn(probe[0], probe[1])) > 0
         except Exception:
             st[source_name] = False
-    st["omw2_tables"] = bool(_omw2_tables())
+    tables = _omw2_tables()
+    st["omw2_tables"] = bool(tables.get("spa") or tables.get("fra"))
     st["nltk_data_path"] = str(NLTK_DATA)
     st["wn_data_path"] = str(WN_DATA)
     return st
