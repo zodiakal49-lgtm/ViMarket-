@@ -85,9 +85,12 @@ PLANS = {
     },
 }
 
-# Promociones gratuitas semanales de la Tienda Empresarial: según configuración
-# empresarial aprobada (variable de entorno, con valor por defecto prudente).
-ENTERPRISE_PROMOTIONS_PER_WEEK = int(os.environ.get("VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK", "10"))
+# Promociones gratuitas semanales de la Tienda Empresarial: PENDIENTE de
+# cantidad aprobada. Deshabilitadas (0) hasta que se defina la configuración
+# comercial explícita vía VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK; sin valor
+# inventado por defecto. Con 0, la promoción de pago (1.000 FCFA/7 días)
+# sigue disponible.
+ENTERPRISE_PROMOTIONS_PER_WEEK = int(os.environ.get("VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK", "0"))
 
 PLAN_ORDER = ["sin_tienda", "basica", "premium", "business", "empresarial"]
 

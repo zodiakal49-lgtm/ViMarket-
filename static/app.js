@@ -263,7 +263,7 @@ async function viewPublish(preModule) {
   const v = $('#view');
   v.innerHTML = `<h1>Publicar</h1>
   <div class="panel">
-    <label>Módulo</label><select id="f_module" onchange="publishCats()">${Object.keys(cat.modules).map(k => `<option value="${k}" ${k === m ? 'selected' : ''}>${cat.modules[k]}</option>`).join('')}</select>
+    <label>Módulo</label><select id="f_module" onchange="publishCats();modalityChanged()">${Object.keys(cat.modules).map(k => `<option value="${k}" ${k === m ? 'selected' : ''}>${cat.modules[k]}</option>`).join('')}</select>
     <label>Categoría</label><select id="f_category"></select>
     <label id="lt_label">Tipo</label><select id="f_type"></select>
     <label>Título</label><input id="f_title" placeholder="Ej: Toyota Hilux 2019 en buen estado">
@@ -277,12 +277,43 @@ async function viewPublish(preModule) {
     <div id="photosPreview" class="muted">Sin fotos subidas todavía.</div>
     <label>Fotografías por URL (opcional)</label><input id="f_photos" placeholder="url1, url2">
     <label>Etiquetas (sinónimos locales, separadas por comas)</label><input id="f_tags" placeholder="ej: celular, telefono, smartphone">
+    <label>Modalidad de publicación</label><select id="f_modality" onchange="modalityChanged()">
+      <option value="sin_tienda">Sin Tienda (asociada a tu cuenta)</option>
+      <option value="en_tienda">En Tienda</option>
+    </select>
+    <div id="shopSelectWrap" style="display:none"><label>Tienda</label><select id="f_shop"></select></div>
     <div class="row" style="margin-top:14px"><button class="btn2" onclick="submitListing()">Publicar</button>
     <span class="muted" id="planHint"></span></div>
   </div>`;
   publishCats();
-  const plan = cat.plans.find(p => p.key === state.user.plan);
-  $('#planHint').textContent = `Plan ${plan.name}: ${plan.photos_per_listing} fotos/publicación, ${plan.active_listings} activas, ${plan.shops} Tienda(s)`;
+  loadMyShops();
+  const plan = (cat.plans || []).find(p => p.key === state.user.plan);
+  const mod = (cat.modalidades || []).find(p => p.key === 'sin_tienda');
+  if (plan) $('#planHint').textContent = `Plan ${plan.name}: ${plan.photos_per_listing} fotos/publicación, ${plan.active_listings} activas, ${plan.shops} Tienda(s)`;
+  else if (mod) $('#planHint').textContent = `Modalidad Sin Tienda: ${mod.photos_per_listing} fotos/publicación, ${mod.active_listings} activas`;
+}
+
+let _myShops = [];
+async function loadMyShops() {
+  try { const r = await api('/api/shops'); _myShops = r.results || []; }
+  catch (e) { _myShops = []; }
+  modalityChanged();
+}
+
+function modalityChanged() {
+  const enTienda = $('#f_modality') && $('#f_modality').value === 'en_tienda';
+  const wrap = $('#shopSelectWrap');
+  if (!wrap) return;
+  if (!enTienda) { wrap.style.display = 'none'; return; }
+  const module = $('#f_module') ? $('#f_module').value : null;
+  const candidates = _myShops.filter(s => !module || s.module === module);
+  if (!candidates.length) {
+    wrap.style.display = 'block';
+    wrap.innerHTML = '<p class="muted">No tienes Tienda activa en este módulo; la publicación se creará Sin Tienda.</p>';
+    return;
+  }
+  wrap.style.display = 'block';
+  wrap.innerHTML = `<label>Tienda</label><select id="f_shop">${candidates.map(s => `<option value="${s.id}">${esc(s.name)} (${esc(state.catalog.modules[s.module] || s.module)})</option>`).join('')}</select>`;
 }
 
 const _uploadedPhotoURLs = [];
@@ -319,6 +350,7 @@ async function submitListing() {
       tags: $('#f_tags').value.split(',').map(s => s.trim()).filter(Boolean),
       brand: $('#f_brand').value || null, model: $('#f_model').value || null, condition: $('#f_cond').value || null,
     };
+    if ($('#f_modality') && $('#f_modality').value === 'en_tienda' && $('#f_shop')) body.shop_id = parseInt($('#f_shop').value);
     const data = await api('/api/listings', { method: 'POST', body: JSON.stringify(body) });
     alert(`Publicación creada. El sistema detectó ${data.instant_matches.length} necesidad(es) compatible(s) al instante.`);
     go('module', body.module);
@@ -710,26 +742,54 @@ async function campaignAction(id, action) {
   catch (e) { err(e); }
 }
 
-/* ---------- Inteligencia de Mercado ---------- */
+/* ---------- Inteligencia de Mercado (contrato real del backend) ---------- */
 async function viewIntelligence() {
   try {
     const data = await api('/api/intelligence');
-    if (!data.available) { openModal(`<h2>Inteligencia de Mercado</h2><p>${esc(data.message)}</p>`); return; }
-    const b = data.basica || {};
-    let html = `<h2>Inteligencia de Mercado — nivel ${data.level}</h2>
-      <div class="panel"><h3>Nivel Básica</h3>
-      <b>Términos más buscados:</b> ${(b.top_search_terms || []).map(([t, n]) => `<span class="tag">${esc(t)} (${n})</span>`).join('')}
-      <br><b>Demanda por categoría:</b> ${(b.demand_by_category || []).map(([t, n]) => `<span class="tag">${esc(t || '—')}: ${n}</span>`).join('')}</div>`;
-    const av = data.avanzada;
-    if (av) html += `<div class="panel"><h3>Nivel Avanzada</h3>
-      <b>Rangos de precio por categoría:</b><table><tr><th>Categoría</th><th>Mín</th><th>Media</th><th>Máx</th><th>Ofertas</th></tr>
-      ${Object.entries(av.price_stats_by_category || {}).slice(0, 8).map(([k, s]) => `<tr><td>${esc(k)}</td><td>${fmt(s.min)}</td><td>${fmt(s.avg)}</td><td>${fmt(s.max)}</td><td>${s.count}</td></tr>`).join('')}</table>
-      <b>Tendencia (búsquedas últimos días):</b> ${(av.trends.top_search_terms || []).slice(0, 5).map(([t, n]) => `<span class="tag">${esc(t)} (${n})</span>`).join('')}</div>`;
-    const bz = data.business;
-    if (bz) html += `<div class="panel"><h3>Nivel Business</h3>
-      <b>Demanda no cubierta (${bz.uncovered_demand_count}):</b> ${bz.uncovered_demand.slice(0, 5).map(u => `<div class="explain">${esc(u.need_title || '')} — ${u.compatible_offers} ofertas compatibles · ${u.demand_signals} señales</div>`).join('')}
-      <b>Huecos de mercado:</b> ${(bz.demand_gaps || []).map(g => `<span class="tag">${esc(g.category || '—')}: demanda ${g.demand} vs oferta ${g.supply}</span>`).join('')}
-      <p class="muted">${esc(bz.privacy_note)}</p></div>`;
+    if (!data.available) { openModal(`<h2>Inteligencia de Mercado</h2><p>${esc(data.message || 'Requiere un plan con Inteligencia de Mercado.')}</p>`); return; }
+    const dm = data.demanda_mercado || {};
+    const rp = data.rendimiento_publicaciones || {};
+    let html = `<h2>Inteligencia de Mercado — nivel ${esc(data.nivel || '')}</h2>`;
+    html += `<div class="panel"><h3>Rendimiento de tus publicaciones (${(rp.publicaciones || []).length})</h3>
+      ${(rp.publicaciones || []).slice(0, 8).map(r => `<div class="explain"><b>${esc(r.titulo || '')}</b> — ${r.visualizaciones} visitas · ${r.favoritos} favoritos · ${r.contactos} contactos${r.evolucion_interes != null ? ' · interés ' + r.evolucion_interes : ''}</div>`).join('') || '<p class="muted">Sin publicaciones en el periodo.</p>'}
+      ${(rp.visitas_pocos_contactos || []).length ? `<b>Alerta:</b> ${rp.visitas_pocos_contactos.length} publicación(es) con visitas y ningún contacto.` : ''}</div>`;
+    html += `<div class="panel"><h3>Demanda del mercado</h3>
+      <b>Términos más buscados:</b> ${(dm.top_busquedas || []).map(([t, n]) => `<span class="tag">${esc(t)} (${n})</span>`).join('') || '<span class="muted">Sin datos suficientes</span>'}
+      <br><b>Demanda por categoría:</b> ${Object.entries(dm.demanda_por_categoria || {}).map(([t, n]) => `<span class="tag">${esc(t || '—')}: ${n}</span>`).join('')}
+      <br><b>Demanda por ciudad:</b> ${Object.entries(dm.demanda_por_ciudad || {}).map(([t, n]) => `<span class="tag">${esc(t || '—')}: ${n}</span>`).join('')}</div>`;
+    const al = data.alertas || [];
+    if (al.length) html += `<div class="panel"><h3>Alertas</h3>${al.map(a => `<div class="explain">${esc(a.mensaje || '')}</div>`).join('')}</div>`;
+    const rec = data.recomendaciones || [];
+    if (rec.length) html += `<div class="panel"><h3>Recomendaciones</h3>${rec.map(r => `<div class="explain">${esc(r.porque || '')}</div>`).join('')}</div>`;
+    const cmp = data.comparador_precios;
+    if (cmp && Object.keys(cmp).length) html += `<div class="panel"><h3>Comparador de precios</h3>
+      <table><tr><th>Categoría</th><th>Mín</th><th>Mediana</th><th>Máx</th><th>Ofertas</th></tr>
+      ${Object.entries(cmp).slice(0, 8).map(([k, s]) => `<tr><td>${esc(k)}</td><td>${fmt(s.min)}</td><td>${fmt(s.mediana)}</td><td>${fmt(s.max)}</td><td>${s.ofertas_comparables}</td></tr>`).join('')}</table></div>`;
+    const pos = data.posicion_precio_propio;
+    if (pos && Object.keys(pos).length) html += `<div class="panel"><h3>Posición de tu precio</h3>
+      ${Object.entries(pos).slice(0, 6).map(([id, p]) => `<div class="explain">Publicación ${esc(id)}: ${fmt(p.precio)} — ${esc(p.posicion_aproximada)}${p.fuera_de_rango ? ' ⚠️ fuera del rango de mercado' : ''}</div>`).join('')}</div>`;
+    const nc = data.demanda_no_cubierta;
+    if (nc) html += `<div class="panel"><h3>Demanda no cubierta</h3>
+      ${(nc.brechas || []).map(g => `<span class="tag">${esc(g.categoria || '—')}: ${g.necesidades} necesidades vs ${g.ofertas_activas} ofertas (brecha ${g.brecha})</span>`).join('') || '<span class="muted">Sin brechas detectadas en la muestra.</span>'}
+      <p class="muted">${esc(data.privacidad_nota || '')}</p></div>`;
+    const opp = data.oportunidades_priorizadas;
+    if (opp && opp.length) html += `<div class="panel"><h3>Oportunidades priorizadas</h3>
+      ${opp.slice(0, 5).map(o => `<div class="explain"><b>${esc(o.titulo || o.title || '')}</b> — ${esc(o.porque || o.reason || '')}</div>`).join('')}</div>`;
+    const conv = data.conversion;
+    if (conv) html += `<div class="panel"><h3>Conversión</h3>
+      ${(conv.por_categoria || []).length || Object.keys(conv.por_categoria || {}).length ? Object.entries(conv.por_categoria).slice(0, 5).map(([c, k]) => `<span class="tag">${esc(c)}: visitas→favoritos ${k.visitas_a_favoritos ?? '—'} · visitas→contactos ${k.visitas_a_contactos ?? '—'}</span>`).join('') : '<span class="muted">Sin datos de conversión aún.</span>'}</div>`;
+    const pc = data.panel_consolidado;
+    if (pc) html += `<div class="panel"><h3>Panel empresarial consolidado</h3>
+      <b>Totales:</b> ${pc.totales?.tiendas ?? 0} Tienda(s) · ${pc.totales?.publicaciones ?? 0} publicaciones · ${pc.totales?.vistas ?? 0} vistas · ${pc.totales?.contactos ?? 0} contactos
+      ${(pc.tiendas || []).map(s => `<div class="explain">${esc(s.nombre || s.name || s.id)}: ${s.publicaciones} publicaciones · ${s.vistas} vistas</div>`).join('')}</div>`;
+    const ex = data.analisis_expansion;
+    if (ex && ex.length) html += `<div class="panel"><h3>Análisis de expansión</h3>
+      ${ex.slice(0, 5).map(e2 => `<div class="explain">${esc(e2.ciudad || e2.city || '')}: demanda ${e2.demanda ?? e2.demand} vs oferta ${e2.oferta ?? e2.supply}</div>`).join('')}</div>`;
+    const inf = data.informes;
+    if (inf) html += `<div class="panel"><h3>Informes (${inf.periodo_dias} días)</h3>
+      <b>Resumen:</b> ${inf.resumen?.tiendas ?? 0} Tienda(s) · ${inf.resumen?.publicaciones ?? 0} publicaciones · ${inf.resumen?.vistas ?? 0} vistas · ${inf.resumen?.contactos ?? 0} contactos
+      <br><a href="${inf.exportacion?.csv || '#'}" target="_blank">Exportar CSV</a> <span class="muted">${esc(inf.exportacion?.nota || '')}</span></div>`;
+    if (data.nivel_suscrito) html += `<p class="muted">Nivel suscrito: ${esc(data.nivel_suscrito)}</p>`;
     openModal(html);
   } catch (e) { err(e); }
 }
@@ -741,8 +801,7 @@ function authModal(mode) {
       <label>Email</label><input id="a_email" type="email">
       <label>Contraseña</label><input id="a_pass" type="password">
       <div class="row" style="margin-top:12px"><button class="btn2" onclick="doLogin()">Entrar</button>
-      <button class="btn2 sec" onclick="authModal('register')">Crear cuenta</button></div>
-      <p class="muted" style="margin-top:10px">Demo: vendedor@vimarket.gq / demo1234</p>`);
+      <button class="btn2 sec" onclick="authModal('register')">Crear cuenta</button></div>`);
   } else {
     openModal(`<h2>Crear cuenta</h2>
       <div class="row"><div style="flex:1"><label>Nombre</label><input id="a_name"></div>

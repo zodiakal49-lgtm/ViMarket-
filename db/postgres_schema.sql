@@ -382,6 +382,7 @@ CREATE TABLE IF NOT EXISTS scheduled_publications (
     attempts INTEGER DEFAULT 0,
     error TEXT,
     listing_id BIGINT,
+    claimed_at TEXT,
     created_at TEXT,
     executed_at TEXT
 );
@@ -475,3 +476,4 @@ ALTER TABLE needs        ADD COLUMN IF NOT EXISTS any_category   INTEGER DEFAULT
 ALTER TABLE needs        ADD COLUMN IF NOT EXISTS search_signals INTEGER DEFAULT 0;
 ALTER TABLE users        ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'sin_tienda';
 ALTER TABLE listings     ADD COLUMN IF NOT EXISTS expires_at TEXT;
+ALTER TABLE scheduled_publications ADD COLUMN IF NOT EXISTS claimed_at TEXT;

@@ -95,7 +95,8 @@ def create_conversation(data: ConversationCreate, request: Request):
         raise HTTPException(400, "Conversación no válida.")
     conv = db.query_one(
         """SELECT * FROM conversations WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
-           AND (listing_id IS ? OR listing_id = ?) AND (need_id IS ? OR need_id = ?)""",
+           AND (listing_id = ? OR (listing_id IS NULL AND ? IS NULL))
+           AND (need_id = ? OR (need_id IS NULL AND ? IS NULL))""",
         (u["id"], other["id"], other["id"], u["id"], data.listing_id, data.listing_id, data.need_id, data.need_id))
     if conv:
         return {"ok": True, "conversation_id": conv["id"], "existing": True}
@@ -167,6 +168,15 @@ def get_messages(conversation_id: int, request: Request):
 # ---------------------------------------------------------------------------
 # Tiendas (sección 6): vista pública y privada
 # ---------------------------------------------------------------------------
+
+@app.get("/api/shops")
+def my_shops(request: Request):
+    """Tiendas del usuario autenticado (para el selector de modalidad
+    Sin Tienda / En Tienda del formulario de publicación)."""
+    u = require_user(request)
+    rows = db.query("SELECT * FROM shops WHERE owner_id = ? ORDER BY id", (u["id"],))
+    return {"results": [dict(r) for r in rows]}
+
 
 @app.post("/api/shops")
 def create_shop(data: ShopCreate, request: Request):
@@ -356,7 +366,8 @@ def read_notifications(request: Request):
 
 @app.get("/api/plans")
 def get_plans():
-    return {"plans": plans.plan_summary()}
+    return {"plans": plans.plan_summary(),
+            "modalidades": plans.modality_summary()}
 
 
 @app.post("/api/subscription")
@@ -881,15 +892,20 @@ def kpis():
         "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('premium','business','empresarial')"),
         "ingresos_por_fuente": {
             "suscripciones": -c(
-                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Suscripción%'"),
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
+                ("Suscripción%",)),
             "promociones": -c(
-                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Promoción%'"),
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
+                ("Promoción%",)),
             "banners": -c(
-                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Banner%'"),
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
+                ("Banner%",)),
             "patrocinados": -c(
-                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Patrocinado%'"),
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
+                ("Patrocinado%",)),
             "campanas_clientes_potenciales": -c(
-                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Campaña%'"),
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
+                ("Campaña%",)),
         },
         "retencion_y_tendencias": trends,
         "nota": "ViMarket no cobra comisiones por ventas entre usuarios; los ingresos provienen de servicios comerciales.",

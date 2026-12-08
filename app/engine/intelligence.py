@@ -18,6 +18,7 @@ import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
+from . import contracts
 from .catalog import INTELLIGENCE_LEVELS
 
 try:
@@ -108,6 +109,10 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
     wants_professional = _level_rank(level) >= 1
     wants_enterprise = _level_rank(level) >= 2
 
+    listings = contracts.normalize_listings(listings)
+    needs = contracts.normalize_needs(needs)
+    events = contracts.normalize_events(events)
+
     my_listings = [l for l in listings if user_id is None or str(l.get("user_id")) == str(user_id)]
     my_shop_ids = {str(s.get("id")) for s in (user_shops or [])}
 
@@ -117,7 +122,7 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
     for e in events:
         kind = e.get("kind") or e.get("event") or ""
         ts = _parse_dt(e.get("created_at") or e.get("ts"))
-        if kind in ("search", "ia_search"):
+        if kind in ("search", "ai_search"):
             if ts is None or ts >= since:
                 search_events.append(e)
         lid = e.get("listing_id")
@@ -210,7 +215,7 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
 
     active_by_module = defaultdict(int)
     for l in listings:
-        if l.get("status") == "active":
+        if l.get("status") == "activa":
             active_by_module[l.get("module")] += 1
     panel["oferta_activa_por_modulo"] = dict(active_by_module)
 
@@ -355,7 +360,7 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
     for g in gaps:
         cat = g.get("category") if isinstance(g, dict) else g
         demand = demand_by_category.get(cat, 0)
-        supply = len([l for l in listings if l.get("category") == cat and l.get("status") == "active"])
+        supply = len([l for l in listings if l.get("category") == cat and l.get("status") == "activa"])
         if demand > 0 and supply < demand:
             uncovered.append({
                 "categoria": cat,
@@ -380,7 +385,7 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
                 continue
             cat = o.get("category") or o.get("categoria")
             demand = demand_by_category.get(cat, 0)
-            supply = len([l for l in listings if l.get("category") == cat and l.get("status") == "active"])
+            supply = len([l for l in listings if l.get("category") == cat and l.get("status") == "activa"])
             oportunidades.append({
                 **o,
                 "prioridad": demand - supply,
@@ -495,7 +500,7 @@ def market_intelligence(level, needs, listings, events, days=7, user_id=None, us
     for city, demand in demand_by_city.items():
         if not city:
             continue
-        supply = len([l for l in listings if l.get("city") == city and l.get("status") == "active"])
+        supply = len([l for l in listings if l.get("city") == city and l.get("status") == "activa"])
         ratio = (supply / demand) if demand else None
         expansion.append({
             "ciudad": city,

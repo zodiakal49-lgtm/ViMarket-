@@ -774,6 +774,10 @@ def test_embedding_provider_fallback():
 
 # ---------------------------------------------------------------- Ronda 2: administrador seguro
 def test_bootstrap_admin_seguro():
+    import pytest
+    if db.backend() == "postgres":
+        pytest.skip("El aislamiento por fichero (DB_PATH) es específico de SQLite; "
+                    "el bootstrap de admin se cubre en la suite SQLite y en PG E2E")
     from app.seed import _ensure_admin
     from app.engine import catalog
     old_db_path = db.DB_PATH
@@ -854,6 +858,9 @@ def test_distribucion_oportunidades_prefiere_categoria():
 
 # ---------------------------------------------------------------- Ronda 2: sin datos demo en producción
 def test_produccion_sin_datos_demo():
+    import pytest
+    if db.backend() == "postgres":
+        pytest.skip("El aislamiento por fichero (DB_PATH) es específico de SQLite")
     from app.engine import catalog
     assert catalog.DEMO_MODE is False or os.environ.get("VIMARKET_DEMO") == "1"
     old_db_path = db.DB_PATH
@@ -921,6 +928,9 @@ def test_matching_listing_type_no_verificable():
 
 def test_seed_produccion_no_crea_datos():
     """seed() sin modo demo no crea usuarios ni anuncios de demostracion."""
+    import pytest
+    if db.backend() == "postgres":
+        pytest.skip("El aislamiento por fichero (DB_PATH) es específico de SQLite")
     from app.engine import catalog
     from app import seed as seed_mod
     old_db_path, old_demo = db.DB_PATH, catalog.DEMO_MODE
@@ -1004,7 +1014,7 @@ def test_health_diagnostico_integraciones():
     ints = r.json()["integrations"]
     for key in ("database", "orama", "embeddings", "sms", "storage", "ratelimit", "analytics", "sentry"):
         assert key in ints
-    assert ints["database"]["backend"] == "sqlite"
+    assert ints["database"]["backend"] == db.backend()
     assert ints["orama"]["configured"] is False or ints["orama"]["engine"]
 
 

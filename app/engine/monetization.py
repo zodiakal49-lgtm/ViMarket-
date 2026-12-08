@@ -71,11 +71,17 @@ def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
 
 def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
               price_map: dict) -> dict:
-    """Cambia/renueva el plan. Precio mensual o anual del catálogo aprobado."""
+    """Cambia/renueva el plan. Precio mensual o anual del catálogo aprobado.
+    'Sin Tienda' NO es contratable: es una modalidad de publicación, no una
+    suscripción."""
     plan_key = (plan_key or "").lower()
     if plan_key not in price_map:
         return {"ok": False, "reason": "Plan no existe en el catálogo aprobado."}
     plan = price_map[plan_key]
+    if plan.get("is_mode"):
+        return {"ok": False,
+                "reason": "Sin Tienda es una modalidad de publicación, no una suscripción. "
+                          "Publica sin Tienda o contrata un plan de Tienda."}
     price = plan["price_monthly"] if period == "mensual" else plan["price_annual"]
     if plan_key == user.get("plan") and user.get("plan_expires"):
         return {"ok": False, "reason": "Ya tienes este plan activo. Usa Renovar."}
@@ -101,6 +107,9 @@ def activate_paid_subscription(user: dict, plan_key: str, period: str,
     if period not in ("mensual", "anual"):
         return {"ok": False, "reason": "Periodo no válido (mensual o anual)."}
     plan = price_map[plan_key]
+    if plan.get("is_mode"):
+        return {"ok": False,
+                "reason": "Sin Tienda es una modalidad de publicación, no una suscripción contratable."}
     days = 30 if period == "mensual" else 365
     now = datetime.now(timezone.utc)
     base = user.get("plan_expires")

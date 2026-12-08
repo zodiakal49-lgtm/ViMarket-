@@ -269,6 +269,7 @@ CREATE TABLE IF NOT EXISTS scheduled_publications (
     attempts INTEGER DEFAULT 0,
     error TEXT,
     listing_id INTEGER,
+    claimed_at TEXT,
     created_at TEXT,
     executed_at TEXT
 );
@@ -340,6 +341,7 @@ def _pg_raw_connect():
 # las consultas del resto del código. Solo activo con VIMARKET_DATABASE_URL.
 
 _pg_tables_without_id: set[str] = set()
+_pg_tables_with_id: set[str] = set()
 
 
 def _pg_dec(row):
@@ -351,21 +353,30 @@ def _pg_dec(row):
     return row
 
 
-def _pg_table_has_id(conn, table: str) -> bool:
+def _pg_table_has_id(table: str) -> bool:
     """True si la tabla tiene columna id (para saber si RETURNING id es válido).
-    sessions, favorites y ai_usage usan claves sin id, como en SQLite."""
+    sessions, favorites y ai_usage usan claves sin id, como en SQLite.
+
+    Importante: la comprobación se hace sobre una CONEXIÓN SEPARADA y se
+    cachea; nunca toca la transacción del llamador (un rollback accidental
+    aquí revertiría operaciones previas de un bloque atómico, p. ej. la
+    confirmación de un pago)."""
     if table in _pg_tables_without_id:
         return False
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT 1 FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'id'",
-        (table,),
-    )
-    has = cur.fetchone() is not None
-    conn.rollback()
-    if not has:
-        _pg_tables_without_id.add(table)
+    if table in _pg_tables_with_id:
+        return True
+    conn = _pg_raw_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'id'",
+            (table,),
+        )
+        has = cur.fetchone() is not None
+    finally:
+        conn.close()
+    (_pg_tables_with_id if has else _pg_tables_without_id).add(table)
     return has
 
 
@@ -428,7 +439,7 @@ class _PGConn:
         pg_sql, is_insert = _pg_translate(sql)
         if is_insert and "RETURNING" not in pg_sql.upper():
             m = re.match(r"\s*INSERT\s+INTO\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)", sql, re.IGNORECASE)
-            if m and _pg_table_has_id(self._raw, m.group(1)):
+            if m and _pg_table_has_id(m.group(1)):
                 pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING id"
         upper = pg_sql.upper().lstrip()
         # En transacciones, las SELECT simples por fila bloquean la fila
@@ -485,6 +496,7 @@ CREATE TABLE IF NOT EXISTS scheduled_publications (
     attempts INTEGER DEFAULT 0,
     error TEXT,
     listing_id BIGINT,
+    claimed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT now(),
     executed_at TIMESTAMPTZ
 );
@@ -524,6 +536,7 @@ CREATE TABLE IF NOT EXISTS opportunity_tracking (
     updated_at TIMESTAMPTZ DEFAULT now()
 );
 ALTER TABLE promotions ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'pagada';
+ALTER TABLE scheduled_publications ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 """
 
 
@@ -537,18 +550,27 @@ def _init_postgres() -> None:
         cur = conn.cursor()
         cur.execute(schema_sql)
         cur.execute(PG_EXTRA_SCHEMA)
-        _pg_plan_migration(cur)
         conn.commit()
     finally:
         conn.close()
+    migrate_old_plans_once()
 
 
-def _pg_plan_migration(cur) -> None:
-    """Sustituye los planes antiguos por el catálogo nuevo preservando datos:
-    gratis->sin_tienda, basico->basica, profesional->premium, premium->business,
-    business->empresarial (misma jerarquía, sin pérdida histórica)."""
-    # CASE en una sola sentencia: sin cascada entre mapeos
-    cur.execute("""UPDATE users SET plan = CASE plan
+MIGRATION_PLAN_CATALOG = "v1_catalogo_planes_2025"
+
+
+def migrate_old_plans_once() -> bool:
+    """Migración VERSIONADA y de una sola ejecución: sustituye los planes del
+    catálogo ANTIGUO por el catálogo oficial (PROMPT MAESTRO) preservando datos:
+    gratis->sin_tienda, basico->basica, profesional->premium,
+    premium->business, business->empresarial.
+
+    Se registra en la tabla `migrations`; los arranques posteriores NO vuelven
+    a transformar planes (un usuario con 'premium' o 'business' del catálogo
+    NUEVO conserva su plan)."""
+    if not record_migration(MIGRATION_PLAN_CATALOG):
+        return False
+    execute("""UPDATE users SET plan = CASE plan
         WHEN 'gratis' THEN 'sin_tienda'
         WHEN 'basico' THEN 'basica'
         WHEN 'profesional' THEN 'premium'
@@ -556,10 +578,7 @@ def _pg_plan_migration(cur) -> None:
         WHEN 'business' THEN 'empresarial'
         ELSE plan END
         WHERE plan IN ('gratis','basico','profesional','premium','business')""")
-    try:
-        cur.execute("ALTER TABLE users ALTER COLUMN plan SET DEFAULT 'sin_tienda'")
-    except Exception:
-        pass
+    return True
 
 
 def init_db() -> None:
@@ -577,17 +596,13 @@ def init_db() -> None:
     pcols = {r[1] for r in conn.execute("PRAGMA table_info(promotions)").fetchall()}
     if "kind" not in pcols:
         conn.execute("ALTER TABLE promotions ADD COLUMN kind TEXT DEFAULT 'pagada'")
+    scols = {r[1] for r in conn.execute("PRAGMA table_info(scheduled_publications)").fetchall()}
+    if "claimed_at" not in scols:
+        conn.execute("ALTER TABLE scheduled_publications ADD COLUMN claimed_at TEXT")
     conn.commit()
     conn.close()
-    # Migración de planes antiguos -> catálogo oficial (idempotente, sin cascada)
-    execute("""UPDATE users SET plan = CASE plan
-        WHEN 'gratis' THEN 'sin_tienda'
-        WHEN 'basico' THEN 'basica'
-        WHEN 'profesional' THEN 'premium'
-        WHEN 'premium' THEN 'business'
-        WHEN 'business' THEN 'empresarial'
-        ELSE plan END
-        WHERE plan IN ('gratis','basico','profesional','premium','business')""")
+    # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)
+    migrate_old_plans_once()
 
 
 from contextlib import contextmanager
@@ -650,8 +665,10 @@ def row_to_dict(row) -> dict:
 
 def query(sql: str, params: tuple = ()) -> list[dict]:
     conn = connect()
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
     return [row_to_dict(r) for r in rows]
 
 
@@ -662,8 +679,23 @@ def query_one(sql: str, params: tuple = ()) -> dict | None:
 
 def execute(sql: str, params: tuple = ()) -> int:
     conn = connect()
-    cur = conn.execute(sql, params)
-    conn.commit()
-    lastid = getattr(cur, "lastrowid", 0)
-    conn.close()
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        lastid = getattr(cur, "lastrowid", 0)
+    finally:
+        conn.close()
     return lastid
+
+
+def execute_rowcount(sql: str, params: tuple = ()) -> int:
+    """Ejecuta y devuelve rowcount: permite claims atómicos condicionales
+    (UPDATE ... WHERE estado_previo) idénticos en SQLite y PostgreSQL."""
+    conn = connect()
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        n = getattr(cur, "rowcount", 0) or 0
+    finally:
+        conn.close()
+    return n

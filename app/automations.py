@@ -161,23 +161,39 @@ def _log(owner_id: int, kind: str, ref_id: int, status: str, detail: str = "") -
                "VALUES (?,?,?,?,?,?)", (owner_id, kind, ref_id, status, detail[:400], db.now_iso()))
 
 
+_CLAIM_STALE_MINUTES = 15
+
+
 def _execute_scheduled(pub_id: int) -> dict:
     """Ejecuta una publicación programada con todas las validaciones previas.
-    Idempotente: solo transiciona desde 'programada'."""
+    Claim atómico: solo una ejecución puede transicionar 'programada' ->
+    'ejecutando' (rowcount == 1); un claim obsoleto (worker caído hace más de
+    _CLAIM_STALE_MINUTES) puede recuperarse. Idempotente ante workers
+    concurrentes y reintentos."""
+    from datetime import timedelta
+    now_s = db.now_iso()
+    stale_s = (datetime.now(timezone.utc) - timedelta(minutes=_CLAIM_STALE_MINUTES)).isoformat()
+    claimed = db.execute_rowcount(
+        "UPDATE scheduled_publications SET status = 'ejecutando', claimed_at = ? "
+        "WHERE id = ? AND (status = 'programada' OR (status = 'ejecutando' "
+        "AND (claimed_at IS NULL OR claimed_at < ?)))",
+        (now_s, pub_id, stale_s))
+    if claimed != 1:
+        return {"ok": False, "reason": "no_pendiente"}
     row = db.query_one("SELECT * FROM scheduled_publications WHERE id = ?", (pub_id,))
-    if not row or row["status"] != "programada":
+    if not row:
         return {"ok": False, "reason": "no_pendiente"}
     payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else dict(row["payload"])
     owner = db.query_one("SELECT * FROM users WHERE id = ?", (row["owner_id"],))
     try:
         _require_automation_feature(owner["id"], "publicaciones")
-        has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (owner["id"],)))
+        en_tienda = bool(payload.get("shop_id"))
         active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
                               (owner["id"],))["c"]
         week_start = plans.week_window_start().isoformat()
         week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
                                 (owner["id"], week_start))["c"]
-        limit_check = plans.check_listing_creation(owner, active, week_new, has_shop)
+        limit_check = plans.check_listing_creation(owner, active, week_new, en_tienda)
         if not limit_check["allowed"]:
             raise HTTPException(400, " ".join(limit_check["reasons"]))
         result = create_listing_internal(owner, payload)
@@ -193,6 +209,11 @@ def _execute_scheduled(pub_id: int) -> dict:
                    "error = ? WHERE id = ?", (str(exc.detail)[:400], pub_id))
         _log(owner["id"], "publicacion", pub_id, "fallida", str(exc.detail))
         return {"ok": False, "reason": str(exc.detail)}
+    except Exception as exc:
+        db.execute("UPDATE scheduled_publications SET status = 'fallida', attempts = attempts + 1, "
+                   "error = ? WHERE id = ?", (str(exc)[:400], pub_id))
+        _log(owner["id"], "publicacion", pub_id, "fallida", str(exc))
+        return {"ok": False, "reason": str(exc)}
 
 
 def process_due_publications(now: datetime | None = None) -> dict:
@@ -324,32 +345,62 @@ def _condition_triggered(rule: dict, old: dict) -> bool:
 
 
 def _execute_substitution(rule_id: int) -> dict:
-    """Ejecución segura dentro de una transacción: comprobar autorización,
-    cuota y límites; cerrar la publicación anterior y publicar la nueva;
-    registrar ambas operaciones. Si falla, ROLLBACK deja estado consistente."""
+    """Sustitución coherente y atómica en el orden seguro:
+    1. Claim atómico de la regla (evita ejecuciones duplicadas concurrentes).
+    2. Crear la publicación NUEVA primero (pipeline completo: índices, Orama,
+       embeddings, matching, oportunidades). Si falla, la anterior NO se toca.
+    3. Cerrar la publicación anterior en transacción con re-check de estado
+       ('sustituida' por otra ejecución) y FOR UPDATE.
+    4. Si otra ejecución ya sustituyó la anterior, COMPENSACIÓN: retirar la
+       nueva creada para no dejar duplicados. Nunca se pierden ambas.
+    """
+    from datetime import timedelta
     rule = db.query_one("SELECT * FROM substitution_rules WHERE id = ?", (rule_id,))
     if not rule or not rule["active"]:
         return {"ok": False, "reason": "regla_inactiva"}
+    now_s = db.now_iso()
+    stale_s = (datetime.now(timezone.utc) - timedelta(minutes=_CLAIM_STALE_MINUTES)).isoformat()
+    claimed = db.execute_rowcount(
+        "UPDATE substitution_rules SET last_status = 'en_proceso', last_run_at = ?, last_error = NULL "
+        "WHERE id = ? AND (last_status IS NULL OR last_status != 'en_proceso' "
+        "OR last_run_at IS NULL OR last_run_at < ?)",
+        (now_s, rule_id, stale_s))
+    if claimed != 1:
+        return {"ok": False, "reason": "ejecucion_en_curso"}
     old = db.query_one("SELECT * FROM listings WHERE id = ?", (rule["old_listing_id"],))
     if not old:
+        db.execute("UPDATE substitution_rules SET last_status = 'fallida', last_error = ? "
+                   "WHERE id = ?", ("publicacion_anterior_no_encontrada", rule_id))
         return {"ok": False, "reason": "publicacion_anterior_no_encontrada"}
     if old["status"] == "sustituida":
+        db.execute("UPDATE substitution_rules SET last_status = 'fallida', last_error = ? "
+                   "WHERE id = ?", ("ya_sustituida", rule_id))
         return {"ok": False, "reason": "ya_sustituida"}
     payload = json.loads(rule["replacement_payload"]) if isinstance(rule["replacement_payload"], str) \
         else dict(rule["replacement_payload"])
+    new_listing_id = None
     try:
         _require_automation_feature(rule["owner_id"], "sustituciones")
-        with db.atomic() as conn:
-            listing_id = rule["old_listing_id"]
-            cur = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,))
-            locked = cur.fetchone()
-            if locked is None or dict(locked).get("status") == "sustituida":
-                raise HTTPException(400, "Ya sustituida por otra ejecución.")
-            conn.execute("UPDATE listings SET status = 'sustituida' WHERE id = ?", (listing_id,))
-        vector_store.delete_listing_vectors(listing_id)
-        # La nueva publicación usa el flujo real completo (índices, oportunidades)
         owner = db.query_one("SELECT * FROM users WHERE id = ?", (rule["owner_id"],))
+        # 1) La nueva se crea PRIMERO con el flujo real completo
         result = create_listing_internal(owner, payload)
+        new_listing_id = result["id"]
+        # 2) Cierre atómico de la anterior con re-check
+        listing_id = rule["old_listing_id"]
+        closed = db.execute_rowcount(
+            "UPDATE listings SET status = 'sustituida' WHERE id = ? AND status != 'sustituida'",
+            (listing_id,))
+        if closed != 1:
+            # Otra ejecución la sustituyó antes: compensación, no duplicar
+            try:
+                db.execute("UPDATE listings SET status = 'retirada' WHERE id = ?", (new_listing_id,))
+                vector_store.delete_listing_vectors(new_listing_id)
+            except Exception:
+                pass
+            db.execute("UPDATE substitution_rules SET last_status = 'fallida', last_error = ? "
+                       "WHERE id = ?", ("ya_sustituida", rule_id))
+            return {"ok": False, "reason": "ya_sustituida"}
+        vector_store.delete_listing_vectors(listing_id)
         db.execute("UPDATE substitution_rules SET last_run_at = ?, last_status = 'ejecutada', "
                    "last_error = NULL WHERE id = ?", (db.now_iso(), rule_id))
         db.execute("UPDATE substitution_rules SET active = 0 WHERE id = ?", (rule_id,))
@@ -363,6 +414,11 @@ def _execute_substitution(rule_id: int) -> dict:
                    "last_error = ? WHERE id = ?", (db.now_iso(), str(exc.detail)[:400], rule_id))
         _log(rule["owner_id"], "sustitucion", rule_id, "fallida", str(exc.detail))
         return {"ok": False, "reason": str(exc.detail)}
+    except Exception as exc:
+        db.execute("UPDATE substitution_rules SET last_run_at = ?, last_status = 'fallida', "
+                   "last_error = ? WHERE id = ?", (db.now_iso(), str(exc)[:400], rule_id))
+        _log(rule["owner_id"], "sustitucion", rule_id, "fallida", str(exc))
+        return {"ok": False, "reason": str(exc)}
 
 
 def process_substitutions(now: datetime | None = None) -> dict:

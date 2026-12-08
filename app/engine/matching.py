@@ -120,13 +120,13 @@ def mandatory_checks(need: dict, listing: dict) -> MandatoryCheck:
             failed.append("marca")
     elif need.get("brand") and not listing.get("brand"):
         failed.append("marca_no_verificable")
-    if need.get("budget_max") is not None and listing.get("price") is not None:
-        if listing["price"] > need["budget_max"]:
+    if listing.get("price") is None:
+        if need.get("budget_max") is not None or need.get("budget_min") is not None:
+            failed.append("precio_no_verificable")
+    else:
+        if need.get("budget_max") is not None and listing["price"] > need["budget_max"]:
             failed.append("presupuesto")
-    elif need.get("budget_max") is not None and listing.get("price") is None:
-        failed.append("precio_no_verificable")
-    if need.get("budget_min") is not None and listing.get("price") is not None:
-        if listing["price"] < need["budget_min"]:
+        if need.get("budget_min") is not None and listing["price"] < need["budget_min"]:
             failed.append("presupuesto_minimo")
     if need.get("city") and listing.get("city"):
         same_city = nlp.normalize(need["city"]) == nlp.normalize(listing["city"])

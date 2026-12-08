@@ -73,14 +73,30 @@ def available() -> bool:
     return configured() and not _provider_failed
 
 
-def _to_512(vec: list[float], dim: int) -> np.ndarray:
+class EmbeddingDimensionError(ValueError):
+    """El proveedor devolvió un embedding con dimensiones incorrectas.
+    NO se trunca ni se rellena: un embedding de 511 o 513 dimensiones no es
+    compatible con el espacio vectorial aprobado (EmbeddingGemma 2, 512)."""
+
+
+def _validate_vector(vec: list, dim: int) -> np.ndarray:
+    """Valida y normaliza un embedding del proveedor. Rechaza (nunca convierte):
+    - dimensiones distintas de `dim` (512 por representación),
+    - valores no numéricos, NaN o infinito,
+    - vectores vacíos o nulos."""
+    if not isinstance(vec, (list, tuple)) or len(vec) != dim:
+        raise EmbeddingDimensionError(
+            f"El proveedor devolvió {len(vec) if isinstance(vec, (list, tuple)) else 'no-lista'} "
+            f"dimensiones; se requieren exactamente {dim}.")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vec):
+        raise EmbeddingDimensionError("El embedding contiene valores no numéricos.")
     a = np.asarray(vec, dtype=np.float32)
-    if a.size >= dim:
-        a = a[:dim]
-    else:
-        a = np.pad(a, (0, dim - a.size))
+    if not np.all(np.isfinite(a)):
+        raise EmbeddingDimensionError("El embedding contiene NaN o infinitos.")
     n = float(np.linalg.norm(a))
-    return a / n if n > 0 else a
+    if n <= 0:
+        raise EmbeddingDimensionError("El embedding es nulo (norma 0).")
+    return a / n
 
 
 def _call_provider(texts: list[str]) -> list[np.ndarray]:
@@ -99,8 +115,10 @@ def _call_provider(texts: list[str]) -> list[np.ndarray]:
     embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
     if not isinstance(embeddings, list) or len(embeddings) != len(texts):
         return []
-    return [_to_512(e, c["dim"]) for e in embeddings
-            if isinstance(e, list) and e and all(isinstance(x, (int, float)) for x in e)]
+    try:
+        return [_validate_vector(e, c["dim"]) for e in embeddings]
+    except EmbeddingDimensionError:
+        return []
 
 
 def mark_provider_failed() -> None:

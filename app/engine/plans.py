@@ -138,12 +138,28 @@ def has_intelligence(user: dict, minimum: str) -> bool:
 
 
 def plan_summary() -> list[dict]:
+    """Solo los PLANES DE TIENDA contratables. 'Sin Tienda' es una modalidad de
+    publicación (ver modality_summary): nunca aparece como suscripción."""
     out = []
     for key in catalog.PLAN_ORDER:
         p = dict(PLANS[key])
+        if p.get("is_mode"):
+            continue
         p["key"] = key
         p["promotions_free_per_week"] = (catalog.ENTERPRISE_PROMOTIONS_PER_WEEK
                                          if p["promotions_free_per_week"] is None
                                          else p["promotions_free_per_week"])
+        out.append(p)
+    return out
+
+
+def modality_summary() -> list[dict]:
+    """Modalidades de publicación (no son suscripciones): Sin Tienda / En Tienda."""
+    out = []
+    for key in catalog.PLAN_ORDER:
+        p = dict(PLANS[key])
+        if not p.get("is_mode"):
+            continue
+        p["key"] = key
         out.append(p)
     return out

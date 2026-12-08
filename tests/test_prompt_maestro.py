@@ -282,6 +282,8 @@ def test_postgres_integracion_completa():
     if not PG_URL:
         import pytest
         pytest.skip("Requiere VIMARKET_DATABASE_URL_TEST (pgserver)")
+    old_env = os.environ.get("VIMARKET_DATABASE_URL")
+    old_postgres = db.POSTGRES_URL
     os.environ["VIMARKET_DATABASE_URL"] = PG_URL
     db.POSTGRES_URL = PG_URL
     db.init_db()
@@ -302,8 +304,13 @@ def test_postgres_integracion_completa():
     hits = vector_store.search_similar(v, kind="identity", limit=5)
     assert hits and hits[0]["id"] == lid and hits[0]["similarity"] > 0.99
     vector_store.delete_listing_vectors(lid)
-    assert vector_store.search_similar(v, kind="identity", limit=5) == []
+    restantes = vector_store.search_similar(v, kind="identity", limit=20)
+    assert all(h["id"] != lid for h in restantes)  # sus vectores ya no están
     db.execute("DELETE FROM listings WHERE id = ?", (lid,))
     db.execute("DELETE FROM users WHERE id = ?", (uid,))
-    del os.environ["VIMARKET_DATABASE_URL"]
-    db.POSTGRES_URL = ""
+    # Restaurar el backend previo (no forzar SQLite: envenenaría el resto de la suite)
+    if old_env is not None:
+        os.environ["VIMARKET_DATABASE_URL"] = old_env
+    else:
+        os.environ.pop("VIMARKET_DATABASE_URL", None)
+    db.POSTGRES_URL = old_postgres

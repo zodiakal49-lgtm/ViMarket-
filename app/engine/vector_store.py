@@ -78,16 +78,18 @@ def sync_listing(listing_id: int, vectors: dict) -> bool:
 
 
 def sync_need(need_id: int, vectors: dict) -> bool:
-    """Guarda los vectores de una necesidad (identity y concepts según esquema)."""
+    """Guarda los vectores de una necesidad (identity, details y concepts, 512)."""
     if not pg_available():
         return False
     identity_lit = _vec_literal(vectors.get("identity"))
-    concepts_lit = _vec_literal(vectors.get("concepts") or vectors.get("identity"))
     if not identity_lit:
         return False
+    details_lit = _vec_literal(vectors.get("details"))
+    concepts_lit = _vec_literal(vectors.get("concepts") or vectors.get("identity"))
     db.execute(
-        "UPDATE needs SET embedding_identity = ?::vector, embedding_concepts = ?::vector WHERE id = ?",
-        (identity_lit, concepts_lit or identity_lit, need_id))
+        "UPDATE needs SET embedding_identity = ?::vector, embedding_details = ?::vector, "
+        "embedding_concepts = ?::vector WHERE id = ?",
+        (identity_lit, details_lit, concepts_lit or identity_lit, need_id))
     return True
 
 
@@ -102,10 +104,19 @@ def delete_listing_vectors(listing_id: int) -> None:
 
 
 def delete_need_vectors(need_id: int) -> None:
+    """Elimina TODAS las representaciones vectoriales de la necesidad (evita
+    vectores obsoletos si cambia el contenido o se cierra)."""
     if not pg_available():
         return
-    db.execute("UPDATE needs SET embedding_identity = NULL, embedding_concepts = NULL WHERE id = ?",
-               (need_id,))
+    db.execute(
+        "UPDATE needs SET embedding_identity = NULL, embedding_details = NULL, "
+        "embedding_concepts = NULL WHERE id = ?", (need_id,))
+
+
+def _column_dim(kind: str) -> int:
+    """Dimensión aprobada de cada columna vectorial: 512 por representación,
+    1536 solo para el combinado (concatenación de las tres)."""
+    return COMBINED_DIM if kind == "combined" else DIM
 
 
 def search_similar(query_vector, kind: str = "combined", module: str | None = None,
@@ -113,13 +124,20 @@ def search_similar(query_vector, kind: str = "combined", module: str | None = No
     """Recuperación semántica real con HNSW (cosine) sobre publicaciones activas.
 
     Devuelve [{"id", "title", "module", "similarity"}] ordenado por similitud.
-    Vacío si no hay backend PG, el vector es inválido o no hay vectores cargados.
-    """
+    Vacío si no hay backend PG o no hay vectores cargados.
+    Lanza ValueError si las dimensiones son incompatibles: un vector de consulta
+    de 512 NUNCA se compara con la columna combinada de 1536 (ni al revés); eso
+    sería un error de código, no una ausencia de resultados."""
     if not pg_available() or query_vector is None:
         return []
     if kind not in ("identity", "details", "concepts", "combined"):
         return []
-    lit = _vec_literal(query_vector)
+    qv = list(query_vector) if not hasattr(query_vector, "tolist") else query_vector.tolist()
+    if len(qv) != _column_dim(kind):
+        raise ValueError(
+            f"Dimensión incompatible: consulta de {len(qv)} dimensiones contra "
+            f"columna '{kind}' de {_column_dim(kind)}.")
+    lit = _vec_literal(qv)
     if not lit:
         return []
     column = f"embedding_{kind}"

@@ -381,6 +381,7 @@ def get_catalog():
         "listing_types": catalog.LISTING_TYPES,
         "cities": sorted(set(catalog.CITIES)),
         "plans": plans.plan_summary(),
+        "modalidades": plans.modality_summary(),
         "ai_quotas": catalog.AI_SEARCH_DAILY_QUOTA,
         "promotion": {"price": catalog.PROMOTION_PRICE, "days": catalog.PROMOTION_DAYS},
         "banners": catalog.BANNER_PRICES,
@@ -517,6 +518,22 @@ def set_consent(request: Request, consent_opportunities: bool | None = None,
     return {"ok": True, "user": _public_user(updated)}
 
 
+def _resolve_listing_modality(u: dict, data) -> bool:
+    """Modalidad de la publicación (PROMPT MAESTRO 3.3): el propietario elige
+    Sin Tienda (shop_id ausente) o En Tienda (shop_id de una Tienda PROPIA del
+    módulo de la publicación). Nunca se confía del shop_id del frontend sin
+    validar propiedad, existencia y módulo."""
+    shop_id = getattr(data, "shop_id", None)
+    if not shop_id:
+        return False
+    shop = db.query_one("SELECT * FROM shops WHERE id = ?", (shop_id,))
+    if not shop or shop["owner_id"] != u["id"]:
+        raise HTTPException(403, "La Tienda indicada no existe o no es tuya.")
+    if shop["module"] != data.module:
+        raise HTTPException(400, "La Tienda pertenece a otro módulo; elige una Tienda del módulo de la publicación.")
+    return True
+
+
 def create_listing_internal(u: dict, data) -> dict:
     """Crea una publicación aplicando TODAS las validaciones del catálogo.
     Reutilizable por el endpoint público y por las automatizaciones."""
@@ -530,8 +547,8 @@ def create_listing_internal(u: dict, data) -> dict:
         raise HTTPException(400, "Categoría no válida para este módulo.")
     if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
-    has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
-    ph = plans.check_photos(u, len(getattr(data, "photos", [])), has_shop)
+    en_tienda = _resolve_listing_modality(u, data)
+    ph = plans.check_photos(u, len(getattr(data, "photos", [])), en_tienda)
     if not ph["allowed"]:
         raise HTTPException(400, ph["reason"])
     active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
@@ -539,7 +556,7 @@ def create_listing_internal(u: dict, data) -> dict:
     week_start = plans.week_window_start().isoformat()
     week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
                             (u["id"], week_start))["c"]
-    limit_check = plans.check_listing_creation(u, active, week_new, has_shop)
+    limit_check = plans.check_listing_creation(u, active, week_new, en_tienda)
     if not limit_check["allowed"]:
         raise HTTPException(400, " ".join(limit_check["reasons"]))
     if data.module == "vehiculos":
@@ -608,12 +625,29 @@ def _sync_listing_vectors(listing: dict) -> bool:
         return False
 
 
+def _sync_need_vectors(need: dict) -> bool:
+    """Sincroniza los 3 vectores (512) de una necesidad en pgvector.
+    Los text-builders usan title/description/tags/category/city/brand/model,
+    que son exactamente los campos de una necesidad."""
+    try:
+        if not vector_store.pg_available():
+            return False
+        views = semantic.listing_views(need)
+        return vector_store.sync_need(need["id"], views)
+    except Exception:
+        return False
+
+
 def _pgvector_query_order(q: str, module: str | None = None) -> list[int]:
-    """Ranking vectorial real (HNSW cosine) para el RRF de la búsqueda."""
+    """Ranking vectorial real (HNSW cosine) para el RRF de la búsqueda.
+
+    La consulta genera un vector de 512 dimensiones y se compara SIEMPRE con
+    una columna de 512 (identidad). La columna combinada de 1536 queda
+    reservada para el diseño aprobado; nunca se compara con un vector de 512
+    (dimensiones incompatibles)."""
     try:
         qv = semantic.query_vector(q)
-        kind = "combined" if embedding_provider.available() else "identity"
-        hits = vector_store.search_similar(qv, kind=kind, module=module, limit=50)
+        hits = vector_store.search_similar(qv, kind="identity", module=module, limit=50)
         return [h["id"] for h in hits]
     except Exception:
         return []
@@ -1074,7 +1108,7 @@ def ai_search_endpoint(data: AiSearchIn, request: Request):
         matches = [c for c in candidates if matching.mandatory_checks(need_like, c).passed]
     db.execute(
         """INSERT INTO ai_usage (user_id, module, day, used) VALUES (?,?,?,1)
-           ON CONFLICT(user_id, module, day) DO UPDATE SET used = used + 1""",
+           ON CONFLICT(user_id, module, day) DO UPDATE SET used = ai_usage.used + 1""",
         (u["id"], data.module, datetime.now(timezone.utc).strftime("%Y-%m-%d")))
     used += 1
     log_event(u["id"], "ai_search", "search", None, data.module, None,
@@ -1151,6 +1185,7 @@ def create_need(data: NeedCreate, request: Request):
     )
     log_event(u["id"], "need_created", "need", nid, data.module, data.category, {"title": data.title})
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
+    _sync_need_vectors(need_dict(need))
     rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
     matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows],
                                               limit=data.wanted_offers)
@@ -1237,6 +1272,7 @@ def update_need(need_id: int, data: NeedUpdate, request: Request):
         raise HTTPException(400, "Nada que actualizar.")
     params.append(need_id)
     db.execute(f"UPDATE needs SET {', '.join(fields)} WHERE id = ?", tuple(params))
+    _sync_need_vectors(need_dict(db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))))
     return {"ok": True, "id": need_id}
 
 
@@ -1247,6 +1283,7 @@ def delete_need(need_id: int, request: Request):
     if not need or need["owner_id"] != u["id"]:
         raise HTTPException(404, "Necesidad no encontrada.")
     db.execute("UPDATE needs SET status = 'cerrada' WHERE id = ?", (need_id,))
+    vector_store.delete_need_vectors(need_id)
     return {"ok": True}
 
 

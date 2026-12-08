@@ -1,0 +1,66 @@
+name: CI ViMarket
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  tests-sqlite:
+    name: Suite SQLite (unitaria + integración + regresión)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Recursos lingüísticos (NLTK/WordNet, opcional)
+        run: python setup_dictionaries.py || true
+      - name: Tests
+        env:
+          VIMARKET_DEMO: "1"
+          VIMARKET_DB: /tmp/vimarket_ci.db
+        run: python -m pytest tests/ -q --tb=short
+
+  tests-postgres:
+    name: Suite PostgreSQL real (persistencia, pgvector/HNSW, pagos, automatizaciones)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vimarket_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VIMARKET_DEMO: "1"
+      VIMARKET_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vimarket_ci
+      VIMARKET_DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/vimarket_ci
+      VIMARKET_DB: /tmp/vimarket_ci.db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Recursos lingüísticos (NLTK/WordNet, opcional)
+        run: python setup_dictionaries.py || true
+      - name: Tests contra PostgreSQL
+        run: python -m pytest tests/ -q --tb=short
