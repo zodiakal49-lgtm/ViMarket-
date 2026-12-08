@@ -5,16 +5,40 @@ import json
 
 from . import db
 from .core import _hash_password
+from .engine import catalog
 
 
 def _ensure_admin():
-    """Garantiza que exista la cuenta de administración (permisos de pagos)."""
-    if not db.query_one("SELECT id FROM users WHERE is_admin = 1"):
+    """Creación segura del primer administrador, sin credenciales publicadas.
+    - Producción: solo se crea si VIMARKET_ADMIN_EMAIL y VIMARKET_ADMIN_PASSWORD
+      están definidas, y únicamente si aún no existe ningún administrador.
+    - Modo demo (VIMARKET_DEMO=1): se crea una cuenta de demostración aislada,
+      claramente marcada, para poder probar el flujo de pagos.
+    Queda registro del alta administrativa en el log de la aplicación."""
+    if db.query_one("SELECT id FROM users WHERE is_admin = 1"):
+        return
+    if catalog.ADMIN_EMAIL and catalog.ADMIN_PASSWORD:
+        if len(catalog.ADMIN_PASSWORD) < 8:
+            raise SystemExit(
+                "VIMARKET_ADMIN_PASSWORD debe tener al menos 8 caracteres.")
         db.execute(
             """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
                    balance, is_admin, created_at) VALUES (?,?,?,?,1,'particular','Malabo',0,1,?)""",
-            ("admin@vimarket.gq", _hash_password("admin1234"), "Administración ViMarket", "222000000",
-             db.now_iso()))
+            (catalog.ADMIN_EMAIL, _hash_password(catalog.ADMIN_PASSWORD),
+             "Administración ViMarket", "", db.now_iso()))
+        print(f"[ViMarket] Administrador inicial creado: {catalog.ADMIN_EMAIL}")
+    elif catalog.DEMO_MODE:
+        db.execute(
+            """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
+                   balance, is_admin, created_at) VALUES (?,?,?,?,1,'particular','Malabo',0,1,?)""",
+            ("admin@vimarket.gq", _hash_password("admin1234"), "Administración ViMarket (demo)",
+             "222000000", db.now_iso()))
+        print("[ViMarket] MODO DEMO: cuenta de administración de demostración creada "
+              "(solo válida con VIMARKET_DEMO=1). En producción define "
+              "VIMARKET_ADMIN_EMAIL y VIMARKET_ADMIN_PASSWORD.")
+    else:
+        print("[ViMarket] AVISO: sin administrador. Define VIMARKET_ADMIN_EMAIL y "
+              "VIMARKET_ADMIN_PASSWORD para crear el primer administrador.")
 
 
 def seed():

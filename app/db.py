@@ -235,6 +235,22 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     used INTEGER DEFAULT 0,
     PRIMARY KEY (user_id, module, day)
 );
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_name TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    ok INTEGER DEFAULT 0,
+    result TEXT,
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS migrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    applied_at TEXT NOT NULL
+);
 """
 
 
@@ -251,8 +267,25 @@ def init_db() -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
     if "is_admin" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
+    lcols = {r[1] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
+    if "expires_at" not in lcols:
+        conn.execute("ALTER TABLE listings ADD COLUMN expires_at TEXT")
     conn.commit()
     conn.close()
+
+
+def record_migration(name: str) -> bool:
+    """Registra una migración aplicada (idempotente). Devuelve True si se aplicó."""
+    conn = connect()
+    try:
+        conn.execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                     (name, now_iso()))
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+    finally:
+        conn.close()
 
 
 def now_iso() -> str:

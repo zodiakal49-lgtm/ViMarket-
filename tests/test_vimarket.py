@@ -605,3 +605,223 @@ def test_distribucion_oportunidades_relevancia_modulo():
     solo_servicios = opportunities.distribute_opportunities(
         [opp_veh], [dict(vendedor_servicios, modules={"servicios"})])
     assert solo_servicios == []
+
+
+# ---------------------------------------------------------------- Ronda 2: datos ausentes en matching
+def test_datos_ausentes_no_son_compatibles():
+    base = {"id": 1, "title": "Hilux", "description": "", "category": "Coches",
+            "module": "vehiculos", "city": "Bata", "tags": [], "condition": "usado",
+            "status": "activa", "sold": 0, "listing_type": "venta"}
+    need_marca_modelo = {"title": "t", "description": "", "tags": [], "module": "vehiculos",
+                         "category": "Coches", "city": "Bata", "brand": "Toyota", "model": "Hilux",
+                         "budget_max": 1000000, "listing_type": "venta"}
+    sin_modelo = dict(base, id=2, brand="Toyota", model=None, price=500000)
+    m = matching.mandatory_checks(need_marca_modelo, sin_modelo)
+    assert not m.passed and "modelo_no_verificable" in m.failed_rules
+    sin_precio = dict(base, id=3, brand="Toyota", model="Hilux", price=None)
+    m2 = matching.mandatory_checks(need_marca_modelo, sin_precio)
+    assert not m2.passed and "precio_no_verificable" in m2.failed_rules
+    need_cat = dict(need_marca_modelo, brand=None, model=None, budget_max=None, category="Coches")
+    sin_cat = dict(base, id=4, category=None, brand="Toyota", model="Hilux", price=500000)
+    m3 = matching.mandatory_checks(need_cat, sin_cat)
+    assert not m3.passed and "categoria_no_verificable" in m3.failed_rules
+    need_ciudad = dict(need_cat, category=None, city="Bata")
+    sin_ciudad = dict(base, id=5, city=None, brand="Toyota", model="Hilux", price=500000)
+    m4 = matching.mandatory_checks(need_ciudad, sin_ciudad)
+    assert not m4.passed and "ubicacion_no_verificable" in m4.failed_rules
+    completo = dict(base, id=6, brand="Toyota", model="Hilux", price=500000)
+    m5 = matching.mandatory_checks(need_marca_modelo, completo)
+    assert m5.passed
+
+
+# ---------------------------------------------------------------- Ronda 2: pago de suscripción activa el plan
+def test_pago_suscripcion_confirma_y_activa_plan():
+    h_user = _headers("susc@x.gq")
+    r = client.post("/api/payments/request",
+                    json={"kind": "suscripcion", "plan": "profesional", "period": "mensual",
+                          "method": "muni_dinero"}, headers=h_user)
+    assert r.status_code == 200
+    assert r.json()["amount"] == 2500
+    pid = r.json()["payment_id"]
+    h_admin = client.post("/api/auth/login",
+                          json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
+    ha = {"Authorization": "Bearer " + h_admin["token"]}
+    uid = db.query_one("SELECT id FROM users WHERE email = 'susc@x.gq'")["id"]
+    balance_before = db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"]
+    confirm = client.post("/api/admin/payments/%d/confirm" % pid, headers=ha)
+    assert confirm.status_code == 200 and confirm.json()["plan"] == "Profesional"
+    row = db.query_one("SELECT plan, plan_period, plan_expires, balance FROM users WHERE id = ?", (uid,))
+    assert row["plan"] == "profesional" and row["plan_period"] == "mensual" and row["plan_expires"]
+    assert row["balance"] == balance_before
+    tx = db.query_one("SELECT concept FROM transactions WHERE user_id = ? ORDER BY id DESC", (uid,))
+    assert "pago verificado" in tx["concept"].lower()
+    again = client.post("/api/admin/payments/%d/confirm" % pid, headers=ha)
+    assert again.status_code == 400
+
+
+# ---------------------------------------------------------------- Ronda 2: adaptador SMS
+def test_sms_adapter_estados():
+    from app import sms
+    os.environ.pop("VIMARKET_SMS_URL", None)
+    os.environ.pop("VIMARKET_SMS_API_KEY", None)
+    assert not sms.provider_configured()
+    assert "VIMARKET_SMS_URL" in sms.missing_variables()
+    out = sms.send_sms("+240222000000", "prueba")
+    assert out["sent"] is False and out["error"] == "proveedor_no_configurado"
+
+    import http.server
+    import threading
+    calls = {"n": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls["n"] += 1
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    os.environ["VIMARKET_SMS_URL"] = f"http://127.0.0.1:{srv.server_port}/send"
+    os.environ["VIMARKET_SMS_API_KEY"] = "clave-de-prueba"
+    try:
+        ok = sms.send_sms("+240222000000", "hola")
+        assert ok["sent"] is True and calls["n"] == 1
+    finally:
+        srv.shutdown()
+        os.environ.pop("VIMARKET_SMS_URL", None)
+        os.environ.pop("VIMARKET_SMS_API_KEY", None)
+
+
+# ---------------------------------------------------------------- Ronda 2: almacenamiento
+def test_storage_adaptador_local():
+    from app import storage
+    ext = ".png"
+    stored = storage.save_image(b"\x89PNG\r\n\x1a\nfake", ext)
+    assert stored["backend"] == "local" and stored["url"].startswith("/static/uploads/")
+    assert storage.delete_object(stored["key"])
+    try:
+        storage.safe_name(".exe")
+        assert False
+    except ValueError:
+        pass
+
+
+# ---------------------------------------------------------------- Ronda 2: embeddings (fallback coherente)
+def test_embedding_provider_fallback():
+    from app.engine import embedding_provider, semantic
+    os.environ.pop("VIMARKET_EMBEDDING_URL", None)
+    os.environ.pop("VIMARKET_EMBEDDING_API_KEY", None)
+    st = embedding_provider.provider_status()
+    assert st["configured"] is False and st["fallback"] == "hashing_512"
+    assert "VIMARKET_EMBEDDING_URL" in st["missing_variables"]
+    assert embedding_provider.embed_batch(["texto"]) is None
+    listings = [{"id": 1, "title": "Toyota Hilux 2019", "description": "camioneta 4x4",
+                 "category": "Coches", "tags": ["hilux"], "city": "Bata"}]
+    scores = semantic.semantic_scores("hilux 4x4", listings)
+    assert 1 in scores and 0.0 <= scores[1] <= 1.0
+
+
+# ---------------------------------------------------------------- Ronda 2: administrador seguro
+def test_bootstrap_admin_seguro():
+    from app.seed import _ensure_admin
+    from app.engine import catalog
+    old_db_path = db.DB_PATH
+    db.DB_PATH = "/tmp/vimarket_admin_test.db"
+    if os.path.exists(db.DB_PATH):
+        os.remove(db.DB_PATH)
+    db.init_db()
+    old_email, old_pass = catalog.ADMIN_EMAIL, catalog.ADMIN_PASSWORD
+    try:
+        catalog.ADMIN_EMAIL, catalog.ADMIN_PASSWORD = "admin@x.gq", "corta"
+        try:
+            _ensure_admin()
+            assert False
+        except SystemExit:
+            pass
+        catalog.ADMIN_EMAIL, catalog.ADMIN_PASSWORD = "admin@x.gq", "clave-segura-2024"
+        _ensure_admin()
+        u = db.query_one("SELECT * FROM users WHERE is_admin = 1")
+        assert u and u["email"] == "admin@x.gq" and u["password_hash"].startswith("scrypt$")
+        n_before = db.query_one("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1")["c"]
+        _ensure_admin()
+        assert db.query_one("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1")["c"] == n_before
+    finally:
+        catalog.ADMIN_EMAIL, catalog.ADMIN_PASSWORD = old_email, old_pass
+        db.DB_PATH = old_db_path
+
+
+# ---------------------------------------------------------------- Ronda 2: caducidad de publicaciones + job_runs
+def test_caducidad_publicaciones_y_job_runs():
+    import run as run_mod
+    from datetime import datetime, timedelta, timezone
+    h = _headers("caducidad@x.gq")
+    r = client.post("/api/listings", headers=h, json={
+        "module": "compra_venta", "category": "Hogar", "listing_type": "venta",
+        "title": "Silla de madera", "description": "silla usada", "price": 5000, "city": "Bata"})
+    assert r.status_code == 201 or r.status_code == 200
+    lid = r.json()["id"]
+    row = db.query_one("SELECT expires_at, status FROM listings WHERE id = ?", (lid,))
+    assert row["expires_at"] and row["status"] == "activa"
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    db.execute("UPDATE listings SET expires_at = ? WHERE id = ?", (past, lid))
+    expiry = run_mod._run_job
+    assert callable(expiry)
+    expiry("expiracion_publicaciones", lambda: None)
+    job = db.query_one(
+        "SELECT * FROM job_runs WHERE job_name = 'expiracion_publicaciones' ORDER BY id DESC")
+    assert job and job["ok"] == 1 and job["finished_at"]
+    run_mod._run_job("job_que_falla", lambda: (_ for _ in ()).throw(ValueError("boom")))
+    failed = db.query_one(
+        "SELECT * FROM job_runs WHERE job_name = 'job_que_falla' ORDER BY id DESC")
+    assert failed and failed["ok"] == 0 and "boom" in failed["error"]
+
+
+# ---------------------------------------------------------------- Ronda 2: resaltado de búsqueda
+def test_resaltado_busqueda():
+    r = client.get("/api/search", params={"q": "toyota hilux"})
+    assert r.status_code == 200
+    data = r.json()
+    assert "highlight_terms" in data and "hilux" in data["highlight_terms"]
+    for item in data["results"]:
+        assert "title_hits" in item
+
+
+# ---------------------------------------------------------------- Ronda 2: relevancia por categoría en distribución
+def test_distribucion_oportunidades_prefiere_categoria():
+    seller_cat = {"id": 1, "active": True, "consent_opportunities": True,
+                  "equity_score": 1.0, "shop_name": "Autos", "modules": {"vehiculos"},
+                  "categories": {"Coches"}, "recent_opportunity_times": []}
+    seller_otra = {"id": 2, "active": True, "consent_opportunities": True,
+                   "equity_score": 1.0, "shop_name": "Repuestos", "modules": {"vehiculos"},
+                   "categories": {"Vehículos comerciales"}, "recent_opportunity_times": []}
+    opp = {"type": "categoria_con_demanda_no_cubierta", "module": "vehiculos",
+           "category": "Coches", "demand": 5, "supply": 1, "gap": 4}
+    dist = opportunities.distribute_opportunities([opp], [seller_cat, seller_otra])
+    assert dist and dist[0]["seller_id"] == 1
+    assert dist[0]["relevance"]["same_module"] is True
+
+
+# ---------------------------------------------------------------- Ronda 2: sin datos demo en producción
+def test_produccion_sin_datos_demo():
+    from app.engine import catalog
+    assert catalog.DEMO_MODE is False or os.environ.get("VIMARKET_DEMO") == "1"
+    old_db_path = db.DB_PATH
+    db.DB_PATH = "/tmp/vimarket_prod_test.db"
+    if os.path.exists(db.DB_PATH):
+        os.remove(db.DB_PATH)
+    db.init_db()
+    try:
+        from app.seed import _ensure_admin
+        old = catalog.DEMO_MODE
+        catalog.DEMO_MODE = False
+        _ensure_admin()
+        assert db.query_one("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1")["c"] == 0
+        catalog.DEMO_MODE = old
+    finally:
+        db.DB_PATH = old_db_path

@@ -475,20 +475,39 @@ def admin_confirm_payment(payment_id: int, request: Request):
     if not user:
         raise HTTPException(404, "Usuario del pago no encontrado.")
     user_mut = dict(user)
-    res = monetization.credit(user_mut, int(pay["amount"]), f"Pago verificado {pay['reference']}", [])
-    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], user["id"]))
-    db.execute(
-        """INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)""",
-        (user["id"], int(pay["amount"]), f"Pago verificado {pay['reference']} ({pay['method']})",
-         user_mut["balance"], db.now_iso()))
+    if pay["kind"] == "suscripcion":
+        act = monetization.activate_paid_subscription(
+            user_mut, pay["plan"], pay["period"] or "mensual", catalog.PLANS)
+        if not act.get("ok"):
+            raise HTTPException(400, act.get("reason", "No se pudo activar la suscripción."))
+        db.execute("UPDATE users SET plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
+                   (user_mut["plan"], user_mut["plan_period"], user_mut["plan_expires"], user["id"]))
+        db.execute(
+            """INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)""",
+            (user["id"], 0, f"Suscripción {act['plan']} ({pay['period'] or 'mensual'}) activada "
+             f"por pago verificado {pay['reference']}", user_mut["balance"], db.now_iso()))
+        detail = {"ok": True, "status": "confirmado", "reference": pay["reference"],
+                  "plan": act["plan"], "plan_expires": act["expires"], "user_balance": user_mut["balance"]}
+    else:
+        res = monetization.credit(user_mut, int(pay["amount"]), f"Pago verificado {pay['reference']}", [])
+        db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], user["id"]))
+        db.execute(
+            """INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)""",
+            (user["id"], int(pay["amount"]), f"Pago verificado {pay['reference']} ({pay['method']})",
+             user_mut["balance"], db.now_iso()))
+        detail = {"ok": True, "status": "confirmado", "reference": pay["reference"],
+                  "credited": int(pay["amount"]), "user_balance": user_mut["balance"]}
     db.execute(
         """UPDATE payment_requests SET status = 'confirmado', applied = 1, reviewed_by = ?,
                reviewed_at = ? WHERE id = ?""",
         (admin["id"], db.now_iso(), payment_id))
-    notify(user["id"], "pago", "Pago confirmado",
-           f"Tu pago {pay['reference']} de {pay['amount']} FCFA ha sido verificado y acreditado.")
-    return {"ok": True, "status": "confirmado", "reference": pay["reference"],
-            "credited": int(pay["amount"]), "user_balance": user_mut["balance"]}
+    if pay["kind"] == "suscripcion":
+        notify(user["id"], "pago", "Suscripción activada",
+               f"Tu pago {pay['reference']} ha sido verificado y el plan {detail.get('plan')} está activo.")
+    else:
+        notify(user["id"], "pago", "Pago confirmado",
+               f"Tu pago {pay['reference']} de {pay['amount']} FCFA ha sido verificado y acreditado.")
+    return detail
 
 
 @app.post("/api/admin/payments/{payment_id}/reject")

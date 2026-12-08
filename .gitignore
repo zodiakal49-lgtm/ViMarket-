@@ -7,3 +7,6 @@ nohup.out
 static/uploads/
 .vibe/
 node_modules/
+app/static/uploads/
+.env
+*.log

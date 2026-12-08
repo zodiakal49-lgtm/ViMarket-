@@ -196,14 +196,25 @@ VALID_MATCH_THRESHOLD = 0.55
 FAIRNESS_PENALTY = 0.15
 
 # Saldo inicial de bienvenida (saldo interno de plataforma, sin métodos de pago).
-# En producción debe establecerse VIMARKET_WELCOME_BALANCE=0: el saldo real solo
-# se acredita mediante pagos confirmados por un administrador.
-WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "50000"))
+# DESACTIVADO por defecto: en producción ningún usuario recibe saldo sin una
+# operación autorizada (pago confirmado por un administrador). El modo demo
+# activa su propio saldo de bienvenida vía VIMARKET_WELCOME_BALANCE.
+WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "0"))
 
-# Modo demo: permite el flujo de verificación telefónica sin proveedor SMS y
-# muestra el código en la respuesta. En producción (VIMARKET_DEMO=0) la
-# verificación requiere un proveedor configurado (ver /api/auth/verify-phone).
-DEMO_MODE = os.environ.get("VIMARKET_DEMO", "1") == "1"
+# Modo demo: DESACTIVADO por defecto. Solo con VIMARKET_DEMO=1 se crean los
+# datos de ejemplo, se permite el código de verificación telefónica en la
+# respuesta y se aplica el saldo de bienvenida. Nunca activarlo en producción.
+DEMO_MODE = os.environ.get("VIMARKET_DEMO", "0") == "1"
+
+# Creación segura del primer administrador (sin credenciales publicadas):
+# VIMARKET_ADMIN_EMAIL + VIMARKET_ADMIN_PASSWORD se procesan solo si no existe
+# ningún administrador (protección contra creación repetida).
+ADMIN_EMAIL = os.environ.get("VIMARKET_ADMIN_EMAIL", "").strip().lower()
+ADMIN_PASSWORD = os.environ.get("VIMARKET_ADMIN_PASSWORD", "")
 
 # Caducidad de las sesiones (horas). Las sesiones caducadas se rechazan.
 TOKEN_TTL_HOURS = int(os.environ.get("VIMARKET_TOKEN_HOURS", "720"))
+
+# Vigencia de una publicación activa (días). El trabajo diario marca como
+# 'expirada' las publicaciones caducadas (regla de frescura del marketplace).
+LISTING_DAYS = int(os.environ.get("VIMARKET_LISTING_DAYS", "30"))

@@ -90,6 +90,37 @@ def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
     return {"ok": True, "plan": plan["name"], "price": price, "expires": user["plan_expires"], "balance": user["balance"]}
 
 
+def activate_paid_subscription(user: dict, plan_key: str, period: str,
+                               price_map: dict) -> dict:
+    """Activa un plan tras la confirmación manual del pago por administración
+    (paso 7 del flujo aprobado). El cargo externo ya fue verificado: no se
+    descuenta saldo. Si renueva el mismo plan vigente, suma sobre su fecha fin."""
+    plan_key = (plan_key or "").lower()
+    if plan_key not in price_map:
+        return {"ok": False, "reason": "Plan no existe en el catálogo aprobado."}
+    if period not in ("mensual", "anual"):
+        return {"ok": False, "reason": "Periodo no válido (mensual o anual)."}
+    plan = price_map[plan_key]
+    days = 30 if period == "mensual" else 365
+    now = datetime.now(timezone.utc)
+    base = user.get("plan_expires")
+    start = now
+    if base and plan_key == user.get("plan"):
+        try:
+            current_end = datetime.fromisoformat(base)
+            if current_end.tzinfo is None:
+                current_end = current_end.replace(tzinfo=timezone.utc)
+            if current_end > now:
+                start = current_end
+        except ValueError:
+            pass
+    user["plan"] = plan_key
+    user["plan_period"] = period
+    user["plan_expires"] = (start + timedelta(days=days)).isoformat()
+    return {"ok": True, "plan": plan["name"], "price": plan["price_monthly"] if period == "mensual" else plan["price_annual"],
+            "expires": user["plan_expires"]}
+
+
 # ---------------------------------------------------------------------------
 # Publicaciones promocionadas (7.2)
 # ---------------------------------------------------------------------------

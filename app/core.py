@@ -14,11 +14,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import os
 
-from . import db, ratelimit
+from . import db, obs, ratelimit, sms, storage
 from .engine import ai_search, analytics, catalog, matching, ml, nlp, opportunities, plans, search_index, semantic, thesaurus
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
+
+obs.setup_logging()
+obs.init_sentry()
+app.add_middleware(obs.RequestIDMiddleware)
 
 
 @app.middleware("http")
@@ -170,6 +174,7 @@ def listing_dict(l: dict) -> dict:
         "featured": bool(l.get("featured")), "promoted": bool(l.get("promoted")),
         "promoted_until": l.get("promoted_until"), "views": l.get("views", 0),
         "clicks": l.get("clicks", 0), "favorites_count": l.get("favorites_count", 0),
+        "expires_at": l.get("expires_at"),
         "created_at": l.get("created_at"),
         "is_publicidad": bool(l.get("promoted")) or bool(l.get("featured")),
         "hot_deal": _hot_deal(l),
@@ -279,10 +284,10 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 @app.post("/api/uploads")
 async def upload_photo(request: Request, file: UploadFile = File(...)):
-    """Subida de fotografías local (sustituye a R2 en la demo): guarda la imagen
-    en static/uploads y devuelve la URL para incluirla en `photos` de una
-    publicación. Máximo 5 MB; solo JPEG/PNG/WebP verificados por magic bytes."""
-    require_user(request)
+    """Subida de fotografías mediante el adaptador de almacenamiento (local o
+    Cloudflare R2 si VIMARKET_STORAGE=r2). Máximo 5 MB; solo JPEG/PNG/WebP
+    verificados por magic bytes. Devuelve la URL para incluirla en `photos`."""
+    u = require_user(request)
     if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
     data = await file.read()
@@ -290,14 +295,31 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
         raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
     if not any(data.startswith(m) and MAGIC_BYTES[m] == file.content_type for m in MAGIC_BYTES):
         raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
-    os.makedirs(UPLOADS_DIR, exist_ok=True)
-    name = secrets.token_hex(12) + ALLOWED_IMAGE_TYPES[file.content_type]
-    with open(os.path.join(UPLOADS_DIR, name), "wb") as f:
-        f.write(data)
-    log_event(current_user(request)["id"], "upload", "photo", None, None, None,
-              {"bytes": len(data)})
-    return {"url": f"/static/uploads/{name}", "bytes": len(data),
-            "content_type": file.content_type}
+    try:
+        stored = storage.save_image(data, ALLOWED_IMAGE_TYPES[file.content_type])
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+    log_event(u["id"], "upload", "photo", None, None, None,
+              {"bytes": len(data), "backend": stored["backend"]})
+    return {"url": stored["url"], "key": stored["key"], "bytes": len(data),
+            "content_type": file.content_type, "backend": stored["backend"]}
+
+
+@app.delete("/api/uploads/{name}")
+def delete_photo(name: str, request: Request):
+    """Eliminación autorizada: solo el propietario de una publicación que use la
+    imagen, o un administrador, pueden borrarla."""
+    u = require_user(request)
+    if "/" in name or ".." in name:
+        raise HTTPException(400, "Nombre de archivo no válido.")
+    owner = db.query_one(
+        "SELECT id FROM listings WHERE photos LIKE ? AND owner_id = ?",
+        (f"%{name}%", u["id"]))
+    if not owner and not u.get("is_admin"):
+        raise HTTPException(403, "Solo el propietario de la imagen puede eliminarla.")
+    if not storage.delete_object(name):
+        raise HTTPException(404, "Archivo no encontrado.")
+    return {"ok": True}
 
 
 @app.get("/api/health")
@@ -387,18 +409,31 @@ def send_phone_code(request: Request):
     if recent:
         raise HTTPException(429, "Ya se ha enviado un código hace menos de un minuto. Espera un momento.")
     code = f"{secrets.randbelow(1000000):06d}"
+    if sms.provider_configured() and u.get("phone"):
+        result = sms.send_sms(u["phone"],
+                              f"ViMarket: tu código de verificación es {code}. "
+                              f"Caduca en 10 minutos. No lo compartas.")
+        if not result.get("sent"):
+            raise HTTPException(503, "El proveedor de SMS no pudo enviar el código. "
+                                     "Inténtalo de nuevo en unos minutos.")
     db.execute("DELETE FROM phone_codes WHERE user_id = ?", (u["id"],))
     db.execute(
         """INSERT INTO phone_codes (user_id, code, created_at, expires_at, attempts, used)
            VALUES (?,?,?,?,0,0)""",
         (u["id"], code, db.now_iso(),
          (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()))
-    resp = {"ok": True, "expires_in_minutes": 10,
-            "note": "Código enviado por SMS (cuando se configure el proveedor)."}
-    if catalog.DEMO_MODE:
+    resp = {"ok": True, "expires_in_minutes": 10}
+    if sms.provider_configured() and u.get("phone"):
+        resp["sent"] = True
+        resp["note"] = "Código enviado por SMS al teléfono de tu cuenta."
+    elif catalog.DEMO_MODE:
         resp["demo_code"] = code
+        resp["note"] = "MODO DEMO: código mostrado en la respuesta (sin proveedor SMS)."
     else:
         resp["pending_provider"] = True
+        resp["missing_variables"] = sms.missing_variables()
+        resp["note"] = ("Verificación no disponible: falta configurar el proveedor SMS. "
+                        "No se ha enviado ningún código.")
     return resp
 
 
@@ -462,13 +497,17 @@ def create_listing(data: ListingCreate, request: Request):
     else:
         is_part = False
     complete_vehicle = data.module == "vehiculos" and not is_part
+    expires_at = (datetime.now(timezone.utc)
+                  + timedelta(days=catalog.LISTING_DAYS)).isoformat()
     lid = db.execute(
         """INSERT INTO listings (owner_id, shop_id, module, category, listing_type, title, description, price,
-               city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle,
+               expires_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (u["id"], data.shop_id, data.module, data.category, data.listing_type, data.title, data.description,
          data.price, data.city, jd(data.photos), jd(data.tags), jd(data.attributes),
-         data.brand, data.model, data.condition, int(is_part), int(complete_vehicle), db.now_iso()),
+         data.brand, data.model, data.condition, int(is_part), int(complete_vehicle),
+         expires_at, db.now_iso()),
     )
     log_event(u["id"], "publish", "listing", lid, data.module, data.category)
     needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
@@ -805,8 +844,28 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
             "location": nlp.parse_location(q),
         },
         "total": len(results),
-        "results": results[:limit],
+        "highlight_terms": _highlight_terms(q_corrected or q),
+        "results": _with_highlights(results[:limit], q_corrected or q),
     }
+
+
+def _highlight_terms(q: str) -> list[str]:
+    """Términos relevantes de la consulta (sin palabras vacías) para resaltado."""
+    tokens = nlp.tokenize(q)
+    stop = set().union(*nlp.STOPWORDS.values())
+    return sorted(set(tokens) - stop)[:10]
+
+
+def _with_highlights(results: list[dict], q: str) -> list[dict]:
+    terms = _highlight_terms(q)
+    if not terms:
+        return results
+    out = []
+    for r in results:
+        title_n = nlp.normalize(r.get("title", ""))
+        hit = [t for t in terms if t in title_n]
+        out.append({**r, "title_hits": hit})
+    return out
 
 
 @app.get("/api/autocomplete")

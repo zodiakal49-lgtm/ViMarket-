@@ -66,6 +66,11 @@ def listing_views(l: dict) -> dict[str, np.ndarray]:
 
 @lru_cache(maxsize=4096)
 def _cached_vectors(identity: str, details: str, concepts: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    from . import embedding_provider
+    if embedding_provider.available():
+        embs = embedding_provider.embed_batch([identity, details, concepts])
+        if embs is not None:
+            return (embs[0], embs[1], embs[2])
     vec = _vectorizer()
     return (
         vec.transform([identity]).toarray()[0],
@@ -75,8 +80,12 @@ def _cached_vectors(identity: str, details: str, concepts: str) -> tuple[np.ndar
 
 
 def query_vector(q: str) -> np.ndarray:
-    from . import nlp
+    from . import nlp, embedding_provider
     expanded = " ".join(sorted(nlp.expand_synonyms(nlp.tokenize(q)))) + " " + q
+    if embedding_provider.available():
+        embs = embedding_provider.embed_batch([expanded])
+        if embs is not None:
+            return embs[0]
     return _vectorizer().transform([expanded]).toarray()[0]
 
 

@@ -22,3 +22,7 @@ numpy>=1.26             # vectores de contenido y cálculo numérico
 implicit>=0.7           # recomendador ALS de filtrado colaborativo implícito
 APScheduler>=3.10       # ciclo diario automático de oportunidades
 scipy>=1.12             # matrices dispersas para el recomendador
+
+# Integraciones externas preparadas (requieren credenciales para activarse)
+boto3>=1.34             # adaptador Cloudflare R2 / S3 para fotografías (VIMARKET_STORAGE=r2)
+sentry-sdk>=2.0         # seguimiento de errores (solo con VIMARKET_SENTRY_DSN)

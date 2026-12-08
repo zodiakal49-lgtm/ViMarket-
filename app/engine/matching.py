@@ -106,6 +106,13 @@ def mandatory_checks(need: dict, listing: dict) -> MandatoryCheck:
     if need.get("category") and listing.get("category"):
         if need["category"] != listing["category"] and not need.get("any_category"):
             failed.append("categoria")
+    elif need.get("category") and not listing.get("category") and not need.get("any_category"):
+        failed.append("categoria_no_verificable")
+    if need.get("model") and listing.get("model"):
+        if nlp.normalize(need["model"]) != nlp.normalize(listing["model"]):
+            failed.append("modelo")
+    elif need.get("model") and not listing.get("model"):
+        failed.append("modelo_no_verificable")
     if need.get("brand") and listing.get("brand"):
         if nlp.normalize(need["brand"]) != nlp.normalize(listing["brand"]):
             failed.append("marca")
@@ -114,6 +121,8 @@ def mandatory_checks(need: dict, listing: dict) -> MandatoryCheck:
     if need.get("budget_max") is not None and listing.get("price") is not None:
         if listing["price"] > need["budget_max"]:
             failed.append("presupuesto")
+    elif need.get("budget_max") is not None and listing.get("price") is None:
+        failed.append("precio_no_verificable")
     if need.get("budget_min") is not None and listing.get("price") is not None:
         if listing["price"] < need["budget_min"]:
             failed.append("presupuesto_minimo")
@@ -123,6 +132,8 @@ def mandatory_checks(need: dict, listing: dict) -> MandatoryCheck:
         if not same_city and not need.get("any_city"):
             if dist is None or dist > DISTANCE_SAME_REGION_KM:
                 failed.append("ubicacion")
+    elif need.get("city") and not listing.get("city") and not need.get("any_city"):
+        failed.append("ubicacion_no_verificable")
     if listing.get("status") != "activa":
         failed.append("no_activa")
     if listing.get("sold"):
