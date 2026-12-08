@@ -84,7 +84,7 @@ function card(l, isAd = false) {
   return `<div class="card" onclick="listingModal(${l.id})">
     <div class="ph">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[l.module] || '📦'}</div>
     <div class="body"><div class="title">${esc(l.title)}</div>
-    ${isAd ? '<span class="tag ad">Publicidad</span>' : ''}${l.promoted ? '<span class="tag">Promocionada</span>' : ''}
+    ${isAd ? '<span class="tag ad">Publicidad</span>' : ''}${l.promoted ? '<span class="tag">Promocionada</span>' : ''}${l.hot_deal ? '<span class="tag hot">🔥 Precio competitivo</span>' : ''}
     <div class="price">${fmt(l.price)}${l.listing_type === 'alquiler' ? ' /mes' : ''}</div>
     <div class="meta">${names[l.module]} · ${esc(l.city || '')}</div></div></div>`;
 }
@@ -128,8 +128,18 @@ function autocompleteBox(val) {
     if (state.currentModule) params.set('module', state.currentModule);
     const data = await api('/api/autocomplete?' + params);
     const box = $('#acBox');
-    if (!data.suggestions.length) { box.classList.add('hidden'); return; }
-    box.innerHTML = data.suggestions.map(s => `<div onclick="$('#q').value='${esc(s)}';$('#acBox').classList.add('hidden');doSearch()">${esc(s)}</div>`).join('');
+    if (!data.suggestions.length && !(data.products || []).length) { box.classList.add('hidden'); return; }
+    let html = data.corrected ? `<div class="ac-corrected" onclick="$('#q').value='${esc(data.corrected)}';$('#acBox').classList.add('hidden');doSearch()">¿Quisiste decir <b>${esc(data.corrected)}</b>?</div>` : '';
+    if (data.suggestions.length) html += data.suggestions.map(s => `<div onclick="$('#q').value='${esc(s)}';$('#acBox').classList.add('hidden');doSearch()">${esc(s)}</div>`).join('');
+    if ((data.products || []).length) {
+      html += '<div class="ac-sect">Quizás te interese</div>';
+      html += '<div class="ac-prods">' + data.products.map(p =>
+        `<div class="ac-prod" onclick="$('#acBox').classList.add('hidden');listingModal(${p.id})">
+           <span class="ac-emoji">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[p.module] || '📦'}</span>
+           <span class="ac-ptitle">${esc(p.title)}</span><span class="ac-pprice">${fmt(p.price)}</span>
+         </div>`).join('') + '</div>';
+    }
+    box.innerHTML = html;
     box.classList.remove('hidden');
   }, 220);
 }
@@ -511,10 +521,14 @@ async function viewAccount() {
    <div class="panel"><h3>💳 Mi plan</h3>
      <p>Plan actual: <b>${u.plan}</b>${u.plan_expires ? ' · vence ' + new Date(u.plan_expires).toLocaleDateString() : ''}</p>
      <p>Saldo interno: <b>${fmt(u.balance)}</b> <span class="muted">(solo para servicios ViMarket; sin métodos de pago)</span></p>
-     <div class="row"><input id="creditAmt" type="number" placeholder="Recarga demo (FCFA)" style="max-width:180px"><button class="btn2 sec" onclick="credit()">Recargar</button></div>
+     <div class="row"><input id="payAmount" type="number" placeholder="Importe (FCFA)" style="max-width:150px">
+       <select id="payMethod"><option value="muni_dinero">Muni Dinero</option><option value="banco">Transferencia bancaria</option></select>
+       <button class="btn2" onclick="requestPayment('saldo')">Pagar y acreditar</button></div>
+     <div id="payStatus" class="muted" style="margin-top:6px"></div>
      <table><tr><th>Plan</th><th>Mensual</th><th>Anual</th><th>Tiendas</th><th>Inteligencia</th></tr>
      ${state.catalog.plans.map(p => `<tr><td>${p.name}${p.key === u.plan ? ' ✅' : ''}</td><td>${fmt(p.price_monthly)}</td><td>${fmt(p.price_annual)}</td><td>${p.shops}</td><td>${p.market_intelligence || '—'}</td>
-       <td><button class="btn2 sec" onclick="subscribe('${p.key}')">${p.key === u.plan ? 'Renovar' : 'Cambiar'}</button></td></tr>`).join('')}</table>
+       <td><button class="btn2 sec" onclick="subscribe('${p.key}')">${p.key === u.plan ? 'Renovar' : 'Cambiar'}</button>
+       <button class="btn2 sec" onclick="requestPayment('suscripcion','${p.key}')">Pagar (Muni/banco)</button></td></tr>`).join('')}</table>
    </div>
    <div class="panel"><h3>🏪 Mis Tiendas (${shops.results.length}/${shops.max_shops})</h3>
      ${shops.results.map(s => `<p><b>${esc(s.name)}</b> · ${state.catalog.modules[s.module]} · ${s.stats.active} activas · ${s.stats.views} vistas
@@ -546,15 +560,26 @@ async function setConsent() {
 }
 
 async function verifyPhone() {
-  const code = prompt('Código de verificación (demo: 1234):');
-  if (!code) return;
-  try { await api('/api/auth/verify-phone', { method: 'POST', body: JSON.stringify({ code }) }); state.user.phone_verified = true; alert('Teléfono verificado. Condición necesaria para habilitar llamadas.'); viewAccount(); }
-  catch (e) { err(e); }
+  try {
+    const r = await api('/api/auth/send-phone-code', { method: 'POST' });
+    const hint = r.demo_code ? '\n(Modo demo, tu código es: ' + r.demo_code + ')' : '';
+    const code = prompt('Introduce el código que te hemos enviado (caduca en 10 minutos):' + hint);
+    if (!code) return;
+    await api('/api/auth/verify-phone', { method: 'POST', body: JSON.stringify({ code: code.trim() }) });
+    state.user.phone_verified = true; alert('Teléfono verificado. Condición necesaria para habilitar llamadas.'); viewAccount();
+  } catch (e) { err(e); }
 }
 
-async function credit() {
-  try { const r = await api('/api/wallet/credit?amount=' + ($('#creditAmt').value || 10000), { method: 'POST' }); state.user.balance = r.balance; renderUserbox(); viewAccount(); }
-  catch (e) { err(e); }
+async function requestPayment(kind, plan) {
+  try {
+    const body = kind === 'saldo'
+      ? { kind, amount: parseInt($('#payAmount') ? $('#payAmount').value : 0) || null, method: $('#payMethod') ? $('#payMethod').value : 'muni_dinero' }
+      : { kind, plan, period: 'mensual', method: $('#payMethod') ? $('#payMethod').value : 'muni_dinero' };
+    const r = await api('/api/payments/request', { method: 'POST', body: JSON.stringify(body) });
+    const box = $('#payStatus');
+    const msg = `Solicitud registrada ✔ Referencia: <b>${r.reference}</b> · ${fmt(r.amount)}<br>${esc(r.instructions)}`;
+    if (box) box.innerHTML = msg; else openModal(`<h2>Pago manual</h2><p>${msg}</p>`);
+  } catch (e) { err(e); }
 }
 
 async function subscribe(plan) {

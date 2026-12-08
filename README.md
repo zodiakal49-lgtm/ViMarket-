@@ -9,18 +9,38 @@ generación y distribución automática de oportunidades comerciales.
 
 ```bash
 pip install -r requirements.txt
-python3 setup_dictionaries.py   # primera vez: descarga los 3 diccionarios trilingües
+python3 setup_dictionaries.py   # primera vez: descarga los 3 diccionarios trilingües (opcional)
 python3 run.py                  # http://127.0.0.1:8000
 ```
 
-Cuentas demo: `vendedor@vimarket.gq` / `comprador2@vimarket.gq` … contraseña `demo1234`.
+Configuración por variables de entorno: copia `.env.example` a `.env` y ajusta
+(`VIMARKET_HOST=0.0.0.0` y `VIMARKET_DEMO=0` en producción).
+
+### Cuentas de demostración (contraseña `demo1234`)
+- Vendedores: `vendedor@vimarket.gq`, `tecno@vimarket.gq`, `autos@vimarket.gq`…
+- Compradores: `comprador2@vimarket.gq`…
+- Administración: `admin@vimarket.gq` / `admin1234` (confirma pagos, acredita saldo)
+
+## Pagos (Muni Dinero / banco — flujo manual semiautomático)
+1. El usuario solicita un plan o saldo → `POST /api/payments/request` (referencia única, estado `pendiente`).
+2. Paga por Muni Dinero o transferencia indicando la referencia.
+3. Administración verifica el ingreso → `POST /api/admin/payments/{id}/confirm` (o `/reject`).
+4. Solo entonces se acredita el saldo (qued registrado en el historial). Nunca se activa nada por la sola solicitud del usuario.
+
+## Arquitectura
+
+- **Backend**: FastAPI + Pydantic, SQLite (persistencia real), APScheduler (motor de relaciones cada 10 min + ciclo diario 06:00 + refresco horario del índice).
+- **Búsqueda coordinada**: Whoosh BM25F + filtro inteligente local + motor semántico (3 vectores de 512 dimensiones, HashingVectorizer) fusionados por Reciprocal Rank Fusion. Corrección ortográfica (SymSpell), sinónimos trilingües (3 diccionarios + expresiones locales), autocompletado con productos sugeridos (tipo Amazon), precios y ubicaciones en lenguaje natural.
+- **Matching**: filtros obligatorios antes de puntuar (módulo, categoría, marca verificable, presupuesto, ubicación por distancia Haversine, vehículo completo vs repuesto), umbral 0.55 y llamadas solo con ≥ 0.90 + teléfono verificado.
+- **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP.
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Profesional 3, Premium 5, Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
+- **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Estructura
 
-- `app/core.py` — API: auth, publicaciones, búsqueda coordinada (RRF), IA con cuotas, necesidades, llamadas, subida de fotos
-- `app/commercial.py` — chat, tiendas, ciclo de oportunidades, monetización, leads, inteligencia de mercado, PWA
-- `app/engine/` — motores: nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine, bandas de precio), opportunities, analytics, intelligence, ml, monetization, plans, thesaurus (3 diccionarios)
-- `static/` — PWA vanilla
-- `tests/` — 42 tests (pytest)
+- `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
+- `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
+- `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus
+- `static/` — PWA vanilla · `tests/` — 54 tests (pytest)
 
-100% gratuito y local: sin servicios de pago ni pasarela (saldo interno demo).
+100% gratuito y local: sin servicios de pago obligatorios ni comisiones entre usuarios.
