@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0e7c3a">
+<title>ViMarket — Encuentra, conecta, descubre oportunidades</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="logo" onclick="go('home')">Vi<b>Market</b></button>
+  <nav class="nav">
+    <button data-nav="home" onclick="go('home')">Inicio</button>
+    <button data-nav="compra_venta" onclick="go('module','compra_venta')">Compra-Venta</button>
+    <button data-nav="viviendas_terrenos" onclick="go('module','viviendas_terrenos')">Viviendas y Terrenos</button>
+    <button data-nav="vehiculos" onclick="go('module','vehiculos')">Vehículos</button>
+    <button data-nav="servicios" onclick="go('module','servicios')">Servicios</button>
+  </nav>
+  <div class="searchbox">
+    <input id="q" type="search" placeholder="Busca productos, viviendas, vehículos, servicios…" autocomplete="off"
+           oninput="autocompleteBox(this.value)" onkeydown="if(event.key==='Enter')doSearch()">
+    <button class="btn btn-ai" id="aiToggle" onclick="toggleAI()" title="Buscar con IA">IA</button>
+    <button class="btn" onclick="doSearch()">Buscar</button>
+    <div id="acBox" class="ac-box hidden"></div>
+  </div>
+  <div class="userbox" id="userbox"></div>
+</header>
+
+<div id="quotaBar" class="quota-bar hidden"></div>
+
+<main id="view"></main>
+
+<div id="modal" class="modal hidden" onclick="if(event.target===this)closeModal()"><div class="modal-card" id="modalCard"></div></div>
+
+<nav class="tabbar">
+  <button onclick="go('home')">🏠<span>Inicio</span></button>
+  <button onclick="go('publish')">➕<span>Publicar</span></button>
+  <button onclick="go('needs')">🔎<span>Solicitudes</span></button>
+  <button onclick="go('chat')">💬<span>Chat</span></button>
+  <button onclick="go('account')">👤<span>Cuenta</span></button>
+</nav>
+
+<footer class="footer">
+  <p><b>ViMarket</b> — Marketplace multivendedor de intermediación inteligente. Bata · Malabo · Guinea Ecuatorial.</p>
+  <p>«Encuentra lo que necesitas, conecta con quien lo ofrece y descubre nuevas oportunidades.»</p>
+  <p class="muted">Sin comisiones por ventas entre usuarios · Sin escrow · Los teléfonos nunca se exponen públicamente · Contacto por chat y llamadas elegibles (≥90% compatibilidad)</p>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

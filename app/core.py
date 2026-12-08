@@ -1,0 +1,908 @@
+"""ViMarket — núcleo de la API: utilidades, auth, publicaciones, búsqueda
+inteligente, Buscar con IA con cuotas, necesidades de compra y llamadas elegibles."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+import os
+
+from . import db, ratelimit
+from .engine import ai_search, analytics, catalog, matching, ml, nlp, opportunities, plans, search_index, semantic, thesaurus
+
+app = FastAPI(title="ViMarket", version="1.0.0",
+              description="Marketplace multivendedor de intermediación inteligente")
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    """Limitador de peticiones local por IP (equivalente gratuito de
+    @upstash/ratelimit): 240 peticiones por minuto y ventana."""
+    ip = request.client.host if request.client else "local"
+    if not ratelimit.allow(ip, limit=240, window_seconds=60):
+        return JSONResponse(status_code=429, content={"detail": "Demasiadas peticiones. Espera un momento."})
+    return await call_next(request)
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "static")
+
+
+def jd(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _ensure_index() -> None:
+    """Mantiene el índice Whoosh sincronizado con la base de datos."""
+    try:
+        rows = db.query("SELECT * FROM listings")
+        if search_index.doc_count() != len(rows):
+            search_index.rebuild([listing_dict(r) for r in rows])
+    except Exception:
+        pass
+
+
+def _hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(8)
+    h = hashlib.sha256((salt + password).encode()).hexdigest()
+    return f"{salt}${h}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, _ = stored.split("$", 1)
+    except ValueError:
+        return False
+    return _hash_password(password, salt) == stored
+
+
+def _public_user(u: dict) -> dict:
+    return {
+        "id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"],
+        "phone_verified": bool(u["phone_verified"]), "user_type": u["user_type"],
+        "city": u["city"], "plan": u["plan"], "plan_period": u["plan_period"],
+        "plan_expires": u["plan_expires"], "balance": u["balance"],
+        "consent_opportunities": bool(u["consent_opportunities"]),
+        "consent_campaigns": bool(u["consent_campaigns"]),
+        "language": u.get("language", "es"),
+    }
+
+
+def current_user(request: Request) -> dict | None:
+    token = request.headers.get("Authorization", "").replace("Bearer ", "") or request.query_params.get("token", "")
+    if not token:
+        return None
+    sess = db.query_one("SELECT * FROM sessions WHERE token = ?", (token,))
+    if not sess:
+        return None
+    return db.query_one("SELECT * FROM users WHERE id = ?", (sess["user_id"],))
+
+
+def require_user(request: Request) -> dict:
+    u = current_user(request)
+    if not u:
+        raise HTTPException(status_code=401, detail="Inicia sesión en ViMarket.")
+    return u
+
+
+def _all_events() -> list[dict]:
+    return db.query("SELECT * FROM events ORDER BY ts DESC LIMIT 20000")
+
+
+def log_event(user_id: int | None, event_type: str, target_type: str | None = None,
+              target_id: int | None = None, module: str | None = None,
+              category: str | None = None, meta: dict | None = None, session_id: str | None = None):
+    db.execute(
+        """INSERT INTO events (user_id, session_id, event_type, target_type, target_id, module, category, meta, ts)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (user_id, session_id, event_type, target_type, target_id, module, category,
+         jd(meta or {}), db.now_iso()))
+
+
+def notify(user_id: int, ntype: str, title: str, body: str = ""):
+    db.execute(
+        "INSERT INTO notifications (user_id, type, title, body, created_at) VALUES (?,?,?,?,?)",
+        (user_id, ntype, title, body, db.now_iso()))
+
+
+def listing_dict(l: dict) -> dict:
+    return {
+        "id": l["id"], "owner_id": l["owner_id"], "shop_id": l.get("shop_id"),
+        "module": l["module"], "category": l["category"], "listing_type": l["listing_type"],
+        "title": l["title"], "description": l.get("description", ""), "price": l.get("price"),
+        "currency": l.get("currency", "FCFA"), "city": l.get("city", ""), "photos": l.get("photos", []),
+        "tags": l.get("tags", []), "attributes": l.get("attributes", {}),
+        "brand": l.get("brand"), "model": l.get("model"), "condition": l.get("condition"),
+        "is_part": bool(l.get("is_part")), "complete_vehicle": bool(l.get("complete_vehicle")),
+        "status": l.get("status", "activa"), "sold": bool(l.get("sold")),
+        "featured": bool(l.get("featured")), "promoted": bool(l.get("promoted")),
+        "promoted_until": l.get("promoted_until"), "views": l.get("views", 0),
+        "clicks": l.get("clicks", 0), "favorites_count": l.get("favorites_count", 0),
+        "created_at": l.get("created_at"),
+        "is_publicidad": bool(l.get("promoted")) or bool(l.get("featured")),
+    }
+
+
+def need_dict(n: dict) -> dict:
+    return {
+        "id": n["id"], "owner_id": n["owner_id"], "module": n["module"], "category": n.get("category"),
+        "any_category": bool(n.get("any_category")), "listing_type": n.get("listing_type", "venta"),
+        "title": n["title"], "description": n.get("description", ""),
+        "budget_max": n.get("budget_max"), "budget_min": n.get("budget_min"),
+        "city": n.get("city"), "any_city": bool(n.get("any_city")),
+        "brand": n.get("brand"), "model": n.get("model"), "condition": n.get("condition"),
+        "tags": n.get("tags", []), "complete_vehicle": bool(n.get("complete_vehicle")),
+        "status": n.get("status", "activa"), "search_signals": n.get("search_signals", 0),
+        "views": n.get("views", 0), "wanted_offers": n.get("wanted_offers", 3),
+        "created_at": n.get("created_at"),
+    }
+
+
+class Register(BaseModel):
+    email: str
+    password: str
+    name: str
+    phone: str = ""
+    user_type: str = "particular"
+    city: str = "Bata"
+    language: str = "es"
+
+
+class Login(BaseModel):
+    email: str
+    password: str
+
+
+class VerifyPhone(BaseModel):
+    code: str
+
+
+class ListingCreate(BaseModel):
+    module: str
+    category: str
+    listing_type: str = "venta"
+    title: str
+    description: str = ""
+    price: float | None = None
+    city: str = "Bata"
+    photos: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    attributes: dict = Field(default_factory=dict)
+    brand: str | None = None
+    model: str | None = None
+    condition: str | None = None
+    shop_id: int | None = None
+
+
+class ListingAction(BaseModel):
+    action: str
+
+
+class ListingUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    price: float | None = None
+    city: str | None = None
+    photos: list[str] | None = None
+    tags: list[str] | None = None
+    attributes: dict | None = None
+    status: str | None = None
+
+
+class NeedCreate(BaseModel):
+    module: str
+    title: str
+    category: str | None = None
+    any_category: bool = False
+    listing_type: str = "venta"
+    description: str = ""
+    budget_max: float | None = None
+    budget_min: float | None = None
+    city: str | None = None
+    any_city: bool = False
+    brand: str | None = None
+    model: str | None = None
+    condition: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    complete_vehicle: bool = False
+    wanted_offers: int = 3
+
+
+class CallCheckIn(BaseModel):
+    need_id: int
+    listing_id: int
+
+
+class AiSearchIn(BaseModel):
+    module: str
+    query: str
+
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+MAGIC_BYTES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png", b"RIFF": "image/webp"}
+UPLOADS_DIR = os.path.join(STATIC_DIR, "uploads")
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+@app.post("/api/uploads")
+async def upload_photo(request: Request, file: UploadFile = File(...)):
+    """Subida de fotografías local (sustituye a R2 en la demo): guarda la imagen
+    en static/uploads y devuelve la URL para incluirla en `photos` de una
+    publicación. Máximo 5 MB; solo JPEG/PNG/WebP verificados por magic bytes."""
+    require_user(request)
+    if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
+    if not any(data.startswith(m) and MAGIC_BYTES[m] == file.content_type for m in MAGIC_BYTES):
+        raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    name = secrets.token_hex(12) + ALLOWED_IMAGE_TYPES[file.content_type]
+    with open(os.path.join(UPLOADS_DIR, name), "wb") as f:
+        f.write(data)
+    log_event(current_user(request)["id"], "upload", "photo", None, None, None,
+              {"bytes": len(data)})
+    return {"url": f"/static/uploads/{name}", "bytes": len(data),
+            "content_type": file.content_type}
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "service": "ViMarket", "time": db.now_iso()}
+
+
+@app.get("/api/catalog")
+def get_catalog():
+    return {
+        "modules": catalog.MODULE_NAMES,
+        "categories": catalog.CATEGORIES,
+        "listing_types": catalog.LISTING_TYPES,
+        "cities": sorted(set(catalog.CITIES)),
+        "plans": plans.plan_summary(),
+        "ai_quotas": catalog.AI_SEARCH_DAILY_QUOTA,
+        "promotion": {"price": catalog.PROMOTION_PRICE, "days": catalog.PROMOTION_DAYS},
+        "banners": catalog.BANNER_PRICES,
+        "sponsored_positions": catalog.SPONSORED_POSITIONS,
+        "lead_packages": catalog.LEAD_CAMPAIGN_PACKAGES,
+        "intelligence_levels": catalog.INTELLIGENCE_LEVELS,
+        "call_threshold": catalog.CALL_COMPATIBILITY_THRESHOLD,
+    }
+
+
+@app.post("/api/auth/register")
+def register(data: Register):
+    if not re.match(r"[^@\s]+@[^@\s]+\.[^@\s]+", data.email):
+        raise HTTPException(400, "Email no válido.")
+    if len(data.password) < 6:
+        raise HTTPException(400, "La contraseña debe tener al menos 6 caracteres.")
+    if db.query_one("SELECT id FROM users WHERE email = ?", (data.email.lower(),)):
+        raise HTTPException(400, "Ya existe una cuenta con este email.")
+    uid = db.execute(
+        """INSERT INTO users (email, password_hash, name, phone, user_type, city, balance, language, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (data.email.lower(), _hash_password(data.password), data.name, data.phone,
+         data.user_type, data.city, catalog.WELCOME_BALANCE, data.language, db.now_iso()),
+    )
+    token = secrets.token_hex(24)
+    db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)", (token, uid, db.now_iso()))
+    notify(uid, "bienvenida", "Bienvenido a ViMarket",
+           "Encuentra lo que necesitas, conecta con quien lo ofrece y descubre nuevas oportunidades.")
+    u = db.query_one("SELECT * FROM users WHERE id = ?", (uid,))
+    return {"token": token, "user": _public_user(u)}
+
+
+@app.post("/api/auth/login")
+def login(data: Login):
+    u = db.query_one("SELECT * FROM users WHERE email = ?", (data.email.lower(),))
+    if not u or not _verify_password(data.password, u["password_hash"]):
+        raise HTTPException(401, "Email o contraseña incorrectos.")
+    token = secrets.token_hex(24)
+    db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)", (token, u["id"], db.now_iso()))
+    return {"token": token, "user": _public_user(u)}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    token = request.headers.get("Authorization", "").replace("Bearer ", "")
+    db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(request: Request):
+    u = require_user(request)
+    return _public_user(u)
+
+
+@app.post("/api/auth/verify-phone")
+def verify_phone(data: VerifyPhone, request: Request):
+    u = require_user(request)
+    if data.code != "1234":
+        raise HTTPException(400, "Código de verificación incorrecto (demo: 1234).")
+    db.execute("UPDATE users SET phone_verified = 1 WHERE id = ?", (u["id"],))
+    return {"ok": True, "phone_verified": True}
+
+
+@app.post("/api/auth/consent")
+def set_consent(request: Request, consent_opportunities: bool | None = None,
+                consent_campaigns: bool | None = None):
+    u = require_user(request)
+    if consent_opportunities is not None:
+        db.execute("UPDATE users SET consent_opportunities = ? WHERE id = ?",
+                   (int(consent_opportunities), u["id"]))
+    if consent_campaigns is not None:
+        db.execute("UPDATE users SET consent_campaigns = ? WHERE id = ?", (int(consent_campaigns), u["id"]))
+    updated = db.query_one("SELECT * FROM users WHERE id = ?", (u["id"],))
+    return {"ok": True, "user": _public_user(updated)}
+
+
+@app.post("/api/listings")
+def create_listing(data: ListingCreate, request: Request):
+    u = require_user(request)
+    if data.module not in catalog.MODULES:
+        raise HTTPException(400, "Módulo no válido.")
+    if data.category not in catalog.CATEGORIES.get(data.module, []):
+        raise HTTPException(400, "Categoría no válida para este módulo.")
+    if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
+        raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
+    ph = plans.check_photos(u, len(data.photos))
+    if not ph["allowed"]:
+        raise HTTPException(400, ph["reason"])
+    active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
+                          (u["id"],))["c"]
+    week_start = plans.week_window_start().isoformat()
+    week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
+                            (u["id"], week_start))["c"]
+    has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
+    limit_check = plans.check_listing_creation(u, active, week_new, has_shop)
+    if not limit_check["allowed"]:
+        raise HTTPException(400, " ".join(limit_check["reasons"]))
+    if data.module == "vehiculos":
+        is_part = nlp.contains_parts_word(data.title + " " + data.description + " " + " ".join(data.tags))
+    else:
+        is_part = False
+    complete_vehicle = data.module == "vehiculos" and not is_part
+    lid = db.execute(
+        """INSERT INTO listings (owner_id, shop_id, module, category, listing_type, title, description, price,
+               city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (u["id"], data.shop_id, data.module, data.category, data.listing_type, data.title, data.description,
+         data.price, data.city, jd(data.photos), jd(data.tags), jd(data.attributes),
+         data.brand, data.model, data.condition, int(is_part), int(complete_vehicle), db.now_iso()),
+    )
+    log_event(u["id"], "publish", "listing", lid, data.module, data.category)
+    needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
+    new_listing = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (lid,)))
+    search_index.upsert(new_listing)
+    matches = opportunities.instant_opportunities_on_publish(
+        new_listing, [need_dict(n) for n in needs_rows if n["owner_id"] != u["id"]])
+    for m in matches[:5]:
+        need = db.query_one("SELECT * FROM needs WHERE id = ?", (m["need_id"],))
+        if need and need["owner_id"] != u["id"]:
+            notify(need["owner_id"], "nueva_coincidencia", "Nueva oferta compatible con tu búsqueda",
+                   f"{data.title} — compatibilidad {int(m['score']*100)}%")
+    events = _all_events()
+    rec = ml.get_recommender(events, [listing_dict(r) for r in db.query("SELECT * FROM listings")])
+    interested = rec.users_interested_in_listing(new_listing, events, n=10)
+    for cand in interested:
+        buyer = db.query_one("SELECT * FROM users WHERE id = ?", (cand["user_id"],))
+        if buyer and buyer.get("consent_opportunities") and cand["user_id"] != u["id"]:
+            notify(buyer["id"], "nueva_coincidencia", "Nueva oferta que encaja contigo",
+                   f"{data.title} en {data.city} — {int(data.price)} FCFA")
+    notify(u["id"], "publicacion", "Publicación creada",
+           f"{len(matches)} necesidad(es) y {len(interested)} comprador(es) potencial(es) detectados al instante.")
+    return {"ok": True, "id": lid, "instant_matches": matches,
+            "instant_demand": interested, "plan": limit_check["plan"]}
+
+
+def smart_filter(results: list[dict], q: str) -> list[dict]:
+    """Búsqueda convencional con equivalencias, sinónimos, errores ortográficos y relevancia."""
+    tokens = nlp.tokenize(q)
+    concepts = nlp.expand_synonyms(tokens)
+    q_brands = set(nlp.extract_brands(q))
+    scored = []
+    for r in results:
+        text = " ".join([r["title"], r.get("description", ""), r.get("category", ""),
+                         (r.get("brand") or ""), (r.get("model") or ""), " ".join(r.get("tags", []))])
+        text_n = nlp.normalize(text)
+        toks = set(nlp.normalize(text).split())
+        score = 0.0
+        matched_terms = []
+        for t in tokens:
+            if t in toks:
+                score += 1.0
+                matched_terms.append(t)
+            else:
+                corrected = nlp.correct_spelling(t, toks)
+                if corrected != t and corrected in toks:
+                    score += 0.9
+                    matched_terms.append(f"{t}→{corrected}")
+        for c in concepts:
+            if c in text_n:
+                score += 1.2
+                matched_terms.append(c)
+        if q_brands and q_brands & set(nlp.extract_brands(text)):
+            score += 1.0
+            matched_terms.append("marca")
+        if score > 0:
+            r2 = dict(r)
+            r2["_relevance"] = round(score, 3)
+            r2["_matched"] = matched_terms
+            scored.append(r2)
+    scored.sort(key=lambda x: -x["_relevance"])
+    return scored
+
+
+@app.get("/api/listings")
+def list_listings(request: Request, module: str | None = None, category: str | None = None,
+                  listing_type: str | None = None, city: str | None = None,
+                  q: str | None = None, price_max: float | None = None, price_min: float | None = None,
+                  promoted_only: bool = False, owner_id: int | None = None,
+                  shop_id: int | None = None, sort: str = "recientes", limit: int = 40, offset: int = 0):
+    sql = "SELECT * FROM listings WHERE status = 'activa' AND sold = 0"
+    params: list = []
+    if module:
+        sql += " AND module = ?"
+        params.append(module)
+    if category:
+        sql += " AND category = ?"
+        params.append(category)
+    if listing_type:
+        sql += " AND listing_type = ?"
+        params.append(listing_type)
+    if city:
+        sql += " AND city = ?"
+        params.append(city)
+    if promoted_only:
+        sql += " AND promoted = 1"
+    if owner_id:
+        sql += " AND owner_id = ?"
+        params.append(owner_id)
+    if shop_id:
+        sql += " AND shop_id = ?"
+        params.append(shop_id)
+    if price_max is not None:
+        sql += " AND price <= ?"
+        params.append(price_max)
+    if price_min is not None:
+        sql += " AND price >= ?"
+        params.append(price_min)
+    rows = db.query(sql, tuple(params))
+    results = [listing_dict(r) for r in rows]
+    if q:
+        results = smart_filter(results, q)
+    if sort == "precio_asc":
+        results.sort(key=lambda x: (x["price"] is None, x["price"] or 0))
+    elif sort == "precio_desc":
+        results.sort(key=lambda x: -(x["price"] or 0))
+    else:
+        results.sort(key=lambda x: x["created_at"] or "", reverse=True)
+        results.sort(key=lambda x: not x["promoted"])
+    return {"total": len(results), "results": results[offset: offset + limit]}
+
+
+@app.get("/api/listings/{listing_id}")
+def get_listing(listing_id: int, request: Request):
+    l = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not l:
+        raise HTTPException(404, "Publicación no encontrada.")
+    u = current_user(request)
+    if not u or u["id"] != l["owner_id"]:
+        db.execute("UPDATE listings SET views = views + 1 WHERE id = ?", (listing_id,))
+        log_event(u["id"] if u else None, "view", "listing", listing_id, l["module"], l["category"],
+                  {"seller_id": l["owner_id"]})
+    owner = db.query_one("SELECT name, phone, phone_verified, city FROM users WHERE id = ?", (l["owner_id"],))
+    shop = None
+    if l.get("shop_id"):
+        srow = db.query_one("SELECT * FROM shops WHERE id = ?", (l["shop_id"],))
+        shop = {"id": srow["id"], "name": srow["name"], "module": srow["module"]} if srow else None
+    d = listing_dict(l)
+    d["seller"] = {"name": owner["name"], "city": owner["city"], "phone_hidden": True}
+    d["shop"] = shop
+    return d
+
+
+@app.patch("/api/listings/{listing_id}")
+def update_listing(listing_id: int, data: ListingUpdate, request: Request):
+    u = require_user(request)
+    l = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not l or l["owner_id"] != u["id"]:
+        raise HTTPException(404, "Publicación no encontrada o sin permiso.")
+    fields = []
+    params: list = []
+    for f in ("title", "description", "price", "city"):
+        if getattr(data, f) is not None:
+            fields.append(f"{f} = ?")
+            params.append(getattr(data, f))
+    if data.photos is not None:
+        ph = plans.check_photos(u, len(data.photos))
+        if not ph["allowed"]:
+            raise HTTPException(400, ph["reason"])
+        fields.append("photos = ?")
+        params.append(jd(data.photos))
+    if data.tags is not None:
+        fields.append("tags = ?")
+        params.append(jd(data.tags))
+    if data.attributes is not None:
+        fields.append("attributes = ?")
+        params.append(jd(data.attributes))
+    if data.status is not None:
+        if data.status not in ("activa", "pausada", "eliminada"):
+            raise HTTPException(400, "Estado no válido.")
+        fields.append("status = ?")
+        params.append(data.status)
+    if fields:
+        params.append(listing_id)
+        db.execute(f"UPDATE listings SET {', '.join(fields)} WHERE id = ?", tuple(params))
+        updated = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+        if updated:
+            search_index.upsert(listing_dict(updated))
+    return {"ok": True}
+
+
+@app.post("/api/listings/{listing_id}/action")
+def listing_action(listing_id: int, data: ListingAction, request: Request):
+    """Editar / Pausar / Reactivar / Eliminar / Promocionar (5.2, 9.2)."""
+    u = require_user(request)
+    l = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not l or l["owner_id"] != u["id"]:
+        raise HTTPException(404, "Publicación no encontrada o sin permiso.")
+    action = data.action
+    if action == "pausar":
+        db.execute("UPDATE listings SET status = 'pausada' WHERE id = ?", (listing_id,))
+        search_index.upsert(listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))))
+        return {"ok": True, "status": "pausada"}
+    if action == "reactivar":
+        db.execute("UPDATE listings SET status = 'activa' WHERE id = ?", (listing_id,))
+        search_index.upsert(listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))))
+        return {"ok": True, "status": "activa"}
+    if action == "eliminar":
+        db.execute("UPDATE listings SET status = 'eliminada' WHERE id = ?", (listing_id,))
+        search_index.remove(listing_id)
+        return {"ok": True, "status": "eliminada"}
+    if action == "promocionar":
+        week_start = plans.week_window_start().isoformat()
+        week_promos = db.query_one(
+            "SELECT COUNT(*) AS c FROM promotions WHERE user_id = ? AND starts >= ?", (u["id"], week_start))["c"]
+        check = plans.check_promotion(u, week_promos)
+        if not check["allowed"]:
+            raise HTTPException(400, check["reason"])
+        user_mut = dict(u)
+        listing_mut = dict(l)
+        from .engine import monetization
+        res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
+        db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+        db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
+                   (res["promoted_until"], listing_id))
+        db.execute(
+            "INSERT INTO promotions (user_id, listing_id, price, starts, ends) VALUES (?,?,?,?,?)",
+            (u["id"], listing_id, res["price"], db.now_iso(), res["promoted_until"]))
+        db.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+            (u["id"], -res["price"], f"Promoción publicación #{listing_id} ({res['days']} días)",
+             user_mut["balance"], db.now_iso()))
+        log_event(u["id"], "click", "promotion", listing_id, l["module"], l["category"], {"price": res["price"]})
+        return res
+    if action == "editar":
+        return {"ok": True, "note": "Usa PATCH /api/listings/{id} para editar los campos."}
+    raise HTTPException(400, "Acción no válida: editar, pausar, reactivar, eliminar o promocionar.")
+
+
+@app.get("/api/listings/{listing_id}/stats")
+def listing_stats_endpoint(listing_id: int, request: Request):
+    u = require_user(request)
+    l = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not l or l["owner_id"] != u["id"]:
+        raise HTTPException(404, "Publicación no encontrada o sin permiso.")
+    stats = analytics.listing_stats(_all_events(), listing_id)
+    return {**stats, "views_db": l["views"], "favorites_db": l["favorites_count"]}
+
+
+@app.post("/api/listings/{listing_id}/favorite")
+def toggle_favorite(listing_id: int, request: Request):
+    u = require_user(request)
+    l = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not l:
+        raise HTTPException(404, "Publicación no encontrada.")
+    existing = db.query_one("SELECT * FROM favorites WHERE user_id = ? AND listing_id = ?", (u["id"], listing_id))
+    if existing:
+        db.execute("DELETE FROM favorites WHERE user_id = ? AND listing_id = ?", (u["id"], listing_id))
+        db.execute("UPDATE listings SET favorites_count = MAX(0, favorites_count - 1) WHERE id = ?", (listing_id,))
+        return {"ok": True, "favorite": False}
+    db.execute("INSERT INTO favorites (user_id, listing_id, created_at) VALUES (?,?,?)",
+               (u["id"], listing_id, db.now_iso()))
+    db.execute("UPDATE listings SET favorites_count = favorites_count + 1 WHERE id = ?", (listing_id,))
+    log_event(u["id"], "favorite", "listing", listing_id, l["module"], l["category"])
+    return {"ok": True, "favorite": True}
+
+
+@app.get("/api/favorites")
+def my_favorites(request: Request):
+    u = require_user(request)
+    favs = db.query("SELECT listing_id FROM favorites WHERE user_id = ?", (u["id"],))
+    out = []
+    for f in favs:
+        l = db.query_one("SELECT * FROM listings WHERE id = ?", (f["listing_id"],))
+        if l:
+            out.append(listing_dict(l))
+    return {"results": out}
+
+
+@app.get("/api/search")
+def search(request: Request, q: str = Query(..., min_length=1), module: str | None = None,
+           city: str | None = None, price_max: float | None = None, limit: int = 30):
+    u = current_user(request)
+    _ensure_index()
+    q_corrected = nlp.correct_query(q)
+    sql = "SELECT * FROM listings WHERE status = 'activa' AND sold = 0"
+    params: list = []
+    if module:
+        sql += " AND module = ?"
+        params.append(module)
+    if city:
+        sql += " AND city = ?"
+        params.append(city)
+    if price_max is not None:
+        sql += " AND price <= ?"
+        params.append(price_max)
+    rows = db.query(sql, tuple(params))
+    results = smart_filter([listing_dict(r) for r in rows], q_corrected or q)
+    if not results and q_corrected and q_corrected != q:
+        results = smart_filter([listing_dict(r) for r in rows], q)
+    ranked = search_index.search(q_corrected or q, module=module)
+    whoosh_order = [hit["listing_id"] for hit in ranked]
+    results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q)
+    if u:
+        log_event(u["id"], "search", "search", None, module, None,
+                  {"query": q, "results": len(results[:limit])})
+        for need in db.query("SELECT * FROM needs WHERE owner_id = ?", (u["id"],)):
+            db.execute("UPDATE needs SET search_signals = search_signals + 1 WHERE id = ?", (need["id"],))
+    return {
+        "query": q,
+        "corrected": q_corrected if q_corrected != q else None,
+        "engine_coordination": engine_info,
+        "interpreted": {
+            "language": nlp.detect_language(q),
+            "concepts": sorted(nlp.expand_synonyms(nlp.tokenize(q))),
+            "intent": nlp.parse_intent(q),
+            "brands": nlp.extract_brands(q),
+            "budget": nlp.parse_budget(q),
+            "location": nlp.parse_location(q),
+        },
+        "total": len(results),
+        "results": results[:limit],
+    }
+
+
+@app.get("/api/autocomplete")
+def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
+    _ensure_index()
+    sql = "SELECT title, description, category, brand, model, tags FROM listings WHERE status = 'activa'"
+    params: tuple = ()
+    if module:
+        sql += " AND module = ?"
+        params = (module,)
+    rows = db.query(sql, params)
+    docs = []
+    for r in rows:
+        docs.append(r["title"])
+        docs.append(r["category"])
+        if r.get("brand"):
+            docs.append(r["brand"])
+        if r.get("model"):
+            docs.append(r["model"])
+        docs.extend(r.get("tags", []))
+    suggestions = nlp.autocomplete(q, docs)
+    for s in search_index.autocomplete_suggestions(q):
+        if s not in suggestions:
+            suggestions.append(s)
+    corrected = nlp.correct_query(q)
+    if corrected and corrected != q and corrected not in suggestions:
+        suggestions.insert(0, corrected)
+    return {"suggestions": suggestions[:8]}
+
+
+def _ai_used_today(user_id: int, module: str) -> int:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row = db.query_one("SELECT used FROM ai_usage WHERE user_id = ? AND module = ? AND day = ?",
+                       (user_id, module, day))
+    return row["used"] if row else 0
+
+
+@app.get("/api/search/ai/quota")
+def ai_quota(request: Request, module: str):
+    u = require_user(request)
+    used = _ai_used_today(u["id"], module)
+    return ai_search.quota_info(module, used)
+
+
+@app.post("/api/search/ai")
+def ai_search_endpoint(data: AiSearchIn, request: Request):
+    """«Buscar con IA»: gris desactivada, verde activada, rojo no disponible (9.1).
+    Cuotas diarias: Compra-Venta 10, Vehículos 10, Viviendas y Terrenos 20, Servicios 20."""
+    u = require_user(request)
+    if data.module not in catalog.AI_SEARCH_DAILY_QUOTA:
+        raise HTTPException(400, "Módulo no válido para Buscar con IA.")
+    used = _ai_used_today(u["id"], data.module)
+    if not ai_search.check_daily_quota(data.module, used):
+        info = ai_search.quota_info(data.module, used)
+        raise HTTPException(429, f"Cuota diaria de Buscar con IA agotada ({info['daily_limit']}/día). Se renueva cada día.")
+    parsed = ai_search.parse_ai_query(data.query)
+    need_like = {
+        "id": None, "module": data.module,
+        "title": parsed.raw_query, "description": parsed.raw_query,
+        "listing_type": "alquiler" if parsed.rental else "venta",
+        "budget_max": parsed.budget_max, "city": parsed.location,
+        "brand": parsed.brands[0] if parsed.brands else None,
+        "model": " ".join(parsed.model_terms) if parsed.model_terms else None,
+        "condition": parsed.condition, "tags": parsed.keywords,
+        "complete_vehicle": data.module == "vehiculos" and parsed.exclude_parts,
+        "status": "activa", "any_category": True, "any_city": False,
+    }
+    rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0 AND module = ?", (data.module,))
+    listings = [listing_dict(r) for r in rows]
+    matches = matching.match_need_to_listings(need_like, listings, limit=30)
+    relaxed = False
+    if not matches:
+        # Fallback semántico: SOLO publicaciones que superan las condiciones obligatorias.
+        # Nunca se completan plazas con publicaciones irrelevantes (documento, Objetivo 2).
+        relaxed = True
+        candidates = smart_filter(listings, data.query)
+        matches = [c for c in candidates if matching.mandatory_checks(need_like, c).passed]
+    db.execute(
+        """INSERT INTO ai_usage (user_id, module, day, used) VALUES (?,?,?,1)
+           ON CONFLICT(user_id, module, day) DO UPDATE SET used = used + 1""",
+        (u["id"], data.module, datetime.now(timezone.utc).strftime("%Y-%m-%d")))
+    used += 1
+    log_event(u["id"], "ai_search", "search", None, data.module, None,
+              {"query": data.query, "budget": parsed.budget_max, "location": parsed.location,
+               "results": len(matches)})
+    results = [m.to_dict() for m in matches] if (matches and hasattr(matches[0], "to_dict")) else matches
+    return {
+        "state": "verde",
+        "interpretation": parsed.to_dict(),
+        "quota": ai_search.quota_info(data.module, used),
+        "total": len(results),
+        "results": results,
+        "relaxed": relaxed,
+        "note": ("No hay ofertas que cumplan todas las condiciones obligatorias; se muestran solo las que respetan tus condiciones estructuradas, ordenadas por relevancia semántica."
+                 if relaxed else
+                 "Las condiciones obligatorias se aplicaron antes de ordenar. Nunca se completan plazas con publicaciones irrelevantes."),
+    }
+
+
+@app.get("/api/synonyms")
+def synonyms_endpoint(q: str = Query(..., min_length=2), lang: str | None = None):
+    """Sinónimos y traducciones ES/EN/FR fusionados de los 3 diccionarios."""
+    code = lang if lang in ("es", "en", "fr") else nlp.detect_language(q)
+    by_source = thesaurus.synonyms(q, code)
+    return {"query": q, "language": code, "sources": by_source,
+            "merged": thesaurus.merged_synonyms(q, code), "translations": thesaurus.primary_translations(q, code),
+            "dictionaries": thesaurus.status()}
+
+
+@app.get("/api/recommendations")
+def recommendations(request: Request, limit: int = 8):
+    """Recomendaciones personalizadas (ALS implícito + contenido) para el usuario."""
+    u = require_user(request)
+    _ensure_index()
+    listings = [listing_dict(r) for r in db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")]
+    rec = ml.get_recommender(_all_events(), listings)
+    recs = rec.recommend_for_user(u["id"], listings, n=limit)
+    out = []
+    for r in recs:
+        l = next((x for x in listings if x["id"] == r["listing_id"]), None)
+        if l:
+            out.append({"listing": l, "score": r["score"], "source": r["source"]})
+    return {"mode": rec.mode, "recommendations": out}
+
+
+@app.post("/api/needs")
+def create_need(data: NeedCreate, request: Request):
+    u = require_user(request)
+    if data.module not in catalog.MODULES:
+        raise HTTPException(400, "Módulo no válido.")
+    if data.category and data.category not in catalog.CATEGORIES.get(data.module, []):
+        raise HTTPException(400, "Categoría no válida para este módulo.")
+    nid = db.execute(
+        """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
+               budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
+               wanted_offers, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (u["id"], data.module, data.category, int(data.any_category), data.listing_type, data.title,
+         data.description, data.budget_max, data.budget_min, data.city, int(data.any_city), data.brand,
+         data.model, data.condition, jd(data.tags), int(data.complete_vehicle),
+         max(1, min(10, data.wanted_offers)), db.now_iso()),
+    )
+    log_event(u["id"], "need_created", "need", nid, data.module, data.category, {"title": data.title})
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
+    rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
+    matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows],
+                                              limit=data.wanted_offers)
+    for m in matches:
+        lrow = db.query_one("SELECT * FROM listings WHERE id = ?", (m.listing["id"],))
+        notify(lrow["owner_id"], "nueva_coincidencia", "Un comprador necesita lo que ofreces",
+               f"«{data.title}» — compatibilidad {int(m.score*100)}%")
+        notify(u["id"], "nueva_coincidencia", "Oferta compatible con tu necesidad",
+               f"«{m.listing['title']}» — compatibilidad {int(m.score*100)}%")
+    uncovered = opportunities.detect_uncovered_demand(need_dict(need), [listing_dict(r) for r in rows])
+    return {"ok": True, "id": nid, "instant_matches": [m.to_dict() for m in matches],
+            "uncovered_demand": uncovered}
+
+
+@app.get("/api/needs")
+def my_needs(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM needs WHERE owner_id = ? ORDER BY created_at DESC", (u["id"],))
+    return {"results": [need_dict(n) for n in rows]}
+
+
+@app.post("/api/needs/{need_id}/request-offers")
+def request_offers(need_id: int, request: Request):
+    """Solicitar ofertas: busca exclusivamente ofertas compatibles; si se piden 3
+    y solo hay 2 compatibles, presenta 2 (nunca rellena con irrelevantes)."""
+    u = require_user(request)
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    if not need or need["owner_id"] != u["id"]:
+        raise HTTPException(404, "Necesidad no encontrada.")
+    rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
+    matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows],
+                                              limit=need["wanted_offers"])
+    db.execute("UPDATE needs SET search_signals = search_signals + 1 WHERE id = ?", (need_id,))
+    log_event(u["id"], "click", "request_offers", need_id, need["module"], need["category"])
+    return {
+        "requested": need["wanted_offers"],
+        "found": len(matches),
+        "note": (f"Se solicitaban {need['wanted_offers']} propuestas; se presentan {len(matches)} coincidencias válidas."
+                 if len(matches) < need["wanted_offers"]
+                 else "Todas las plazas cubiertas con coincidencias válidas."),
+        "offers": [m.to_dict() for m in matches],
+    }
+
+
+@app.get("/api/needs/{need_id}/matches")
+def need_matches(need_id: int, request: Request):
+    u = require_user(request)
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    if not need or need["owner_id"] != u["id"]:
+        raise HTTPException(404, "Necesidad no encontrada.")
+    rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
+    matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows], limit=10)
+    return {"results": [m.to_dict() for m in matches]}
+
+
+@app.delete("/api/needs/{need_id}")
+def delete_need(need_id: int, request: Request):
+    u = require_user(request)
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    if not need or need["owner_id"] != u["id"]:
+        raise HTTPException(404, "Necesidad no encontrada.")
+    db.execute("UPDATE needs SET status = 'cerrada' WHERE id = ?", (need_id,))
+    return {"ok": True}
+
+
+@app.post("/api/calls/check")
+def call_check(data: CallCheckIn, request: Request):
+    """Revela el teléfono SOLO con oferta activa, necesidad activa, compatibilidad
+    >= 90%, condiciones obligatorias cumplidas, sin incompatibilidades y teléfono
+    verificado (Objetivo 2)."""
+    u = require_user(request)
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (data.need_id,))
+    listing = db.query_one("SELECT * FROM listings WHERE id = ?", (data.listing_id,))
+    if not need or not listing:
+        raise HTTPException(404, "Necesidad o publicación no encontrada.")
+    seller = db.query_one("SELECT * FROM users WHERE id = ?", (listing["owner_id"],))
+    eligibility = matching.call_eligibility(need_dict(need), listing_dict(listing), bool(seller["phone_verified"]))
+    if not eligibility["eligible"]:
+        return {"eligible": False, **eligibility, "phone": None}
+    log_event(u["id"], "contact", "listing", listing["id"], listing["module"], listing["category"],
+              {"channel": "llamada"})
+    return {"eligible": True, **eligibility, "phone": seller["phone"]}

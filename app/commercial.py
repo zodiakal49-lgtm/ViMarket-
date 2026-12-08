@@ -1,0 +1,674 @@
+"""ViMarket — rutas comerciales: chat, Tiendas, oportunidades, notificaciones,
+monetización (suscripciones, promocionadas, banners, patrocinados, campañas de
+clientes potenciales con flujo de 10 pasos), Inteligencia de Mercado, Inicio
+unificado, KPIs y PWA."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db
+from .core import (app, jd, require_user, current_user, listing_dict, need_dict,
+                   log_event, notify, _all_events, STATIC_DIR)
+from .engine import analytics, catalog, intelligence, matching, ml, monetization, nlp, opportunities, plans
+
+
+class MessageCreate(BaseModel):
+    body: str
+
+
+class ConversationCreate(BaseModel):
+    with_user_id: int
+    listing_id: int | None = None
+    need_id: int | None = None
+
+
+class ShopCreate(BaseModel):
+    name: str
+    module: str
+    description: str = ""
+    identity: str = ""
+    contact: str = ""
+
+
+class ShopUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    identity: str | None = None
+    contact: str | None = None
+
+
+class SubscribeIn(BaseModel):
+    plan: str
+    period: str = "mensual"
+
+
+class BannerIn(BaseModel):
+    space: str
+    module: str | None = None
+    content_url: str = ""
+    title: str = ""
+    weeks: int = 1
+
+
+class SponsoredIn(BaseModel):
+    position: str
+    listing_id: int
+    weeks: int = 1
+
+
+class LeadPreviewIn(BaseModel):
+    product_ids: list[int]
+    package_size: int
+
+
+class LeadCampaignIn(BaseModel):
+    product_ids: list[int]
+    package_size: int
+
+
+# ---------------------------------------------------------------------------
+# Chat interno (5.5): sin archivos adjuntos, independiente de llamadas
+# ---------------------------------------------------------------------------
+
+@app.post("/api/chat/conversations")
+def create_conversation(data: ConversationCreate, request: Request):
+    u = require_user(request)
+    other = db.query_one("SELECT * FROM users WHERE id = ?", (data.with_user_id,))
+    if not other or other["id"] == u["id"]:
+        raise HTTPException(400, "Conversación no válida.")
+    conv = db.query_one(
+        """SELECT * FROM conversations WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
+           AND (listing_id IS ? OR listing_id = ?) AND (need_id IS ? OR need_id = ?)""",
+        (u["id"], other["id"], other["id"], u["id"], data.listing_id, data.listing_id, data.need_id, data.need_id))
+    if conv:
+        return {"ok": True, "conversation_id": conv["id"], "existing": True}
+    cid = db.execute(
+        "INSERT INTO conversations (user_a, user_b, listing_id, need_id, created_at, last_message_at) VALUES (?,?,?,?,?,?)",
+        (u["id"], other["id"], data.listing_id, data.need_id, db.now_iso(), db.now_iso()))
+    if data.listing_id:
+        l = db.query_one("SELECT * FROM listings WHERE id = ?", (data.listing_id,))
+        if l:
+            log_event(u["id"], "contact", "listing", data.listing_id, l["module"], l["category"], {"channel": "chat"})
+            notify(other["id"], "mensaje", "Nuevo mensaje en ViMarket",
+                   f"{u['name']} está interesado en «{l['title']}».")
+    return {"ok": True, "conversation_id": cid, "existing": False}
+
+
+@app.get("/api/chat/conversations")
+def my_conversations(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM conversations WHERE user_a = ? OR user_b = ? ORDER BY last_message_at DESC",
+                    (u["id"], u["id"]))
+    out = []
+    for c in rows:
+        other_id = c["user_b"] if c["user_a"] == u["id"] else c["user_a"]
+        other = db.query_one("SELECT name FROM users WHERE id = ?", (other_id,))
+        last = db.query_one(
+            "SELECT body, created_at FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1", (c["id"],))
+        listing_title = None
+        if c.get("listing_id"):
+            l = db.query_one("SELECT title FROM listings WHERE id = ?", (c["listing_id"],))
+            listing_title = l["title"] if l else None
+        out.append({
+            "id": c["id"], "with_user_id": other_id, "with_name": other["name"] if other else "?",
+            "listing_id": c.get("listing_id"), "listing_title": listing_title,
+            "last_message": last["body"] if last else None,
+            "last_at": last["created_at"] if last else c["created_at"],
+        })
+    return {"results": out}
+
+
+@app.post("/api/chat/conversations/{conversation_id}/messages")
+def send_message(conversation_id: int, data: MessageCreate, request: Request):
+    u = require_user(request)
+    conv = db.query_one("SELECT * FROM conversations WHERE id = ?", (conversation_id,))
+    if not conv or u["id"] not in (conv["user_a"], conv["user_b"]):
+        raise HTTPException(404, "Conversación no encontrada.")
+    if len(data.body) > 2000:
+        raise HTTPException(400, "Mensaje demasiado largo.")
+    mid = db.execute("INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?,?,?,?)",
+                     (conversation_id, u["id"], data.body, db.now_iso()))
+    db.execute("UPDATE conversations SET last_message_at = ? WHERE id = ?", (db.now_iso(), conversation_id))
+    other_id = conv["user_b"] if conv["user_a"] == u["id"] else conv["user_a"]
+    notify(other_id, "mensaje", "Nuevo mensaje en ViMarket", data.body[:80])
+    log_event(u["id"], "message", "conversation", conversation_id)
+    return {"ok": True, "id": mid}
+
+
+@app.get("/api/chat/conversations/{conversation_id}/messages")
+def get_messages(conversation_id: int, request: Request):
+    u = require_user(request)
+    conv = db.query_one("SELECT * FROM conversations WHERE id = ?", (conversation_id,))
+    if not conv or u["id"] not in (conv["user_a"], conv["user_b"]):
+        raise HTTPException(404, "Conversación no encontrada.")
+    rows = db.query("SELECT * FROM messages WHERE conversation_id = ? ORDER BY id ASC", (conversation_id,))
+    db.execute("UPDATE messages SET read = 1 WHERE conversation_id = ? AND sender_id != ?",
+               (conversation_id, u["id"]))
+    return {"results": rows}
+
+
+# ---------------------------------------------------------------------------
+# Tiendas (sección 6): vista pública y privada
+# ---------------------------------------------------------------------------
+
+@app.post("/api/shops")
+def create_shop(data: ShopCreate, request: Request):
+    u = require_user(request)
+    if data.module not in catalog.MODULES:
+        raise HTTPException(400, "Módulo no válido.")
+    mine = db.query("SELECT * FROM shops WHERE owner_id = ?", (u["id"],))
+    check = plans.check_shop_creation(u, len(mine), data.module, [s["module"] for s in mine])
+    if not check["allowed"]:
+        raise HTTPException(400, " ".join(check["reasons"]))
+    sid = db.execute(
+        "INSERT INTO shops (owner_id, name, description, module, contact, identity, created_at) VALUES (?,?,?,?,?,?,?)",
+        (u["id"], data.name, data.description, data.module, data.contact, data.identity, db.now_iso()))
+    return {"ok": True, "id": sid, "plan": check["plan"]}
+
+
+@app.get("/api/shops/{shop_id}")
+def get_shop(shop_id: int):
+    s = db.query_one("SELECT * FROM shops WHERE id = ?", (shop_id,))
+    if not s:
+        raise HTTPException(404, "Tienda no encontrada.")
+    listings = db.query("SELECT * FROM listings WHERE shop_id = ? AND status = 'activa'", (shop_id,))
+    owner = db.query_one("SELECT name, city FROM users WHERE id = ?", (s["owner_id"],))
+    return {
+        "id": s["id"], "name": s["name"], "description": s["description"], "module": s["module"],
+        "identity": s["identity"], "contact_info": "Contacto a través de las funciones de ViMarket.",
+        "owner_city": owner["city"] if owner else None,
+        "publications": [listing_dict(l) for l in listings],
+    }
+
+
+@app.patch("/api/shops/{shop_id}")
+def update_shop(shop_id: int, data: ShopUpdate, request: Request):
+    u = require_user(request)
+    s = db.query_one("SELECT * FROM shops WHERE id = ?", (shop_id,))
+    if not s or s["owner_id"] != u["id"]:
+        raise HTTPException(404, "Tienda no encontrada o sin permiso.")
+    for f in ("name", "description", "identity", "contact"):
+        v = getattr(data, f)
+        if v is not None:
+            db.execute(f"UPDATE shops SET {f} = ? WHERE id = ?", (v, shop_id))
+    return {"ok": True}
+
+
+@app.get("/api/my/shops")
+def my_shops(request: Request):
+    u = require_user(request)
+    shops = db.query("SELECT * FROM shops WHERE owner_id = ?", (u["id"],))
+    plan = plans.get_plan(u["plan"])
+    out = []
+    for s in shops:
+        listings = db.query("SELECT * FROM listings WHERE shop_id = ?", (s["id"],))
+        stats = {"publications": len(listings),
+                 "active": len([l for l in listings if l["status"] == "activa"]),
+                 "views": sum(l["views"] for l in listings),
+                 "favorites": sum(l["favorites_count"] for l in listings)}
+        out.append({**s, "stats": stats})
+    return {"results": out, "max_shops": plan["shops"], "same_module_only": plan["shop_same_module_only"]}
+
+
+@app.get("/api/shops/{shop_id}/stats")
+def shop_stats(shop_id: int, request: Request):
+    u = require_user(request)
+    s = db.query_one("SELECT * FROM shops WHERE id = ?", (shop_id,))
+    if not s or s["owner_id"] != u["id"]:
+        raise HTTPException(404, "Tienda no encontrada o sin permiso.")
+    listings = db.query("SELECT * FROM listings WHERE shop_id = ?", (shop_id,))
+    per_listing = [analytics.listing_stats(_all_events(), l["id"]) for l in listings]
+    return {"shop_id": shop_id, "listings": per_listing,
+            "totals": {"views": sum(x["views"] for x in per_listing),
+                       "clicks": sum(x["clicks"] for x in per_listing),
+                       "contacts": sum(x["contacts"] for x in per_listing),
+                       "favorites": sum(x["favorites"] for x in per_listing)}}
+
+
+# ---------------------------------------------------------------------------
+# Oportunidades comerciales (Objetivo 3) — ciclo continuo
+# ---------------------------------------------------------------------------
+
+@app.post("/api/opportunities/run")
+def run_opportunities(request: Request):
+    require_user(request)
+    return opportunities_cycle()
+
+
+def opportunities_cycle() -> dict:
+    """Ciclo del sistema de oportunidades: detecta demanda no cubierta, busca
+    necesidades compatibles con ofertas activas y distribuye oportunidades
+    respetando privacidad, consentimiento, elegibilidad, rotación y equidad.
+    Ejecutado por la ruta y por el trabajo diario (APScheduler)."""
+    needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
+    listings_rows = db.query("SELECT * FROM listings WHERE status = 'activa'")
+    needs = [need_dict(n) for n in needs_rows]
+    listings = [listing_dict(l) for l in listings_rows]
+    created = 0
+    for l in listings:
+        inst = opportunities.instant_opportunities_on_publish(
+            l, [n for n in needs if n["owner_id"] != l["owner_id"]])
+        for i in inst:
+            need_row = db.query_one("SELECT * FROM needs WHERE id = ?", (i["need_id"],))
+            if not need_row:
+                continue
+            exists = db.query_one(
+                "SELECT id FROM opportunities WHERE seller_id = ? AND type = 'necesidad_compatible' AND payload LIKE ?",
+                (l["owner_id"], f'%{i["need_id"]}%'))
+            if exists:
+                continue
+            db.execute(
+                "INSERT INTO opportunities (seller_id, type, payload, distributed_at) VALUES (?,?,?,?)",
+                (l["owner_id"], "necesidad_compatible",
+                 jd({**i, "listing_id": l["id"], "listing_title": l["title"]}), db.now_iso()))
+            created += 1
+    uncovered = [opportunities.detect_uncovered_demand(n, listings) for n in needs]
+    uncovered = [u for u in uncovered if u["uncovered"]]
+    gaps = opportunities.category_demand_gaps(needs, listings)
+    sellers = []
+    for urow in db.query("SELECT * FROM users"):
+        shop = db.query_one("SELECT name FROM shops WHERE owner_id = ?", (urow["id"],))
+        recent = db.query(
+            "SELECT distributed_at FROM opportunities WHERE seller_id = ? ORDER BY distributed_at DESC LIMIT 10",
+            (urow["id"],))
+        sellers.append({
+            "id": urow["id"], "active": True, "shop_name": shop["name"] if shop else None,
+            "consent_opportunities": bool(urow["consent_opportunities"]),
+            "equity_score": urow["equity_score"],
+            "recent_opportunity_times": [r["distributed_at"] for r in recent if r.get("distributed_at")],
+        })
+    gap_opps = [{"type": "categoria_con_demanda_no_cubierta", **g} for g in gaps[:10]]
+    distributed = opportunities.distribute_opportunities(gap_opps, sellers)
+    for d in distributed:
+        db.execute(
+            "INSERT INTO opportunities (seller_id, type, payload, distributed_at) VALUES (?,?,?,?)",
+            (d["seller_id"], d["opportunity"]["type"], jd(d["opportunity"]), d["distributed_at"]))
+        notify(d["seller_id"], "oportunidad", "Nueva oportunidad comercial detectada",
+               jd(d["opportunity"])[:140])
+        created += 1
+    rec = ml.get_recommender(_all_events(), listings)
+    ml_demand = 0
+    for l in listings[:20]:
+        for cand in rec.users_interested_in_listing(l, _all_events(), n=3):
+            buyer = db.query_one("SELECT * FROM users WHERE id = ?", (cand["user_id"],))
+            if buyer and buyer.get("consent_opportunities") and buyer["id"] != l["owner_id"]:
+                notify(buyer["id"], "nueva_coincidencia", "Oferta recomendada para ti",
+                       f"{l['title']} en {l.get('city') or 'tu zona'}")
+                ml_demand += 1
+    return {"ok": True, "opportunities_created": created, "uncovered_demand": uncovered[:10],
+            "demand_gaps": gaps[:10], "ml_recommendations_sent": ml_demand,
+            "ml_mode": rec.mode,
+            "note": "Distribución con rotación y equidad; sin datos personales de compradores."}
+
+
+@app.get("/api/opportunities")
+def my_opportunities(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM opportunities WHERE seller_id = ? ORDER BY distributed_at DESC LIMIT 50",
+                    (u["id"],))
+    return {"results": rows}
+
+
+# ---------------------------------------------------------------------------
+# Notificaciones (5.8)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/notifications")
+def get_notifications(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50", (u["id"],))
+    unread = db.query_one("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read = 0",
+                          (u["id"],))["c"]
+    return {"results": rows, "unread": unread}
+
+
+@app.post("/api/notifications/read")
+def read_notifications(request: Request):
+    u = require_user(request)
+    db.execute("UPDATE notifications SET read = 1 WHERE user_id = ?", (u["id"],))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Monetización (secciones 7 y 8)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/plans")
+def get_plans():
+    return {"plans": plans.plan_summary()}
+
+
+@app.post("/api/subscription")
+def subscription(data: SubscribeIn, request: Request):
+    """Mi plan / Cambiar de plan / Renovar (9.6)."""
+    u = require_user(request)
+    user_mut = dict(u)
+    res = monetization.subscribe(user_mut, data.plan, data.period, [], catalog.PLANS)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("reason", "No se pudo procesar la suscripción."))
+    db.execute("UPDATE users SET balance = ?, plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
+               (user_mut["balance"], user_mut["plan"], user_mut["plan_period"], user_mut["plan_expires"], u["id"]))
+    db.execute(
+        "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+        (u["id"], -res["price"], f"Suscripción {res['plan']} ({data.period})", user_mut["balance"], db.now_iso()))
+    log_event(u["id"], "click", "subscription", u["id"], meta={"plan": data.plan, "period": data.period})
+    return res
+
+
+@app.post("/api/wallet/credit")
+def wallet_credit(request: Request, amount: int = Query(...)):
+    """Recarga de saldo interno (demo). Sin métodos de pago: el saldo solo sirve
+    para contratar los servicios comerciales de ViMarket."""
+    u = require_user(request)
+    if amount <= 0 or amount > 100000:
+        raise HTTPException(400, "Cantidad de recarga demo no válida (1-100000 FCFA).")
+    user_mut = dict(u)
+    res = monetization.credit(user_mut, amount, "Recarga de saldo (demo)", [])
+    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    db.execute("INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+               (u["id"], amount, "Recarga de saldo (demo)", user_mut["balance"], db.now_iso()))
+    return res
+
+
+@app.get("/api/wallet")
+def wallet(request: Request):
+    u = require_user(request)
+    txs = db.query("SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 50", (u["id"],))
+    return {"balance": u["balance"], "currency": "FCFA",
+            "note": "Saldo interno de ViMarket para servicios comerciales. Sin comisiones ni pagos entre usuarios.",
+            "transactions": txs}
+
+
+@app.get("/api/promotions")
+def my_promotions(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM promotions WHERE user_id = ? ORDER BY id DESC", (u["id"],))
+    return {"price": catalog.PROMOTION_PRICE, "days": catalog.PROMOTION_DAYS, "results": rows}
+
+
+@app.post("/api/banners")
+def create_banner(data: BannerIn, request: Request):
+    """Banner en Inicio: 2.000 FCFA/semana; en módulo: 1.000 FCFA/semana (7.3)."""
+    u = require_user(request)
+    user_mut = dict(u)
+    res = monetization.contract_banner(user_mut, data.space, data.module, data.content_url, data.weeks, [])
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("reason", "No se pudo contratar el banner."))
+    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    bid = db.execute(
+        "INSERT INTO banners (user_id, space, module, content_url, title, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?,?,?)",
+        (u["id"], res["space"], res["module"], data.content_url, data.title, res["weeks"], res["price"],
+         res["starts"], res["ends"]))
+    res["id"] = bid
+    return res
+
+
+@app.get("/api/banners")
+def active_banners(module: str | None = None):
+    now = db.now_iso()
+    rows = db.query("SELECT * FROM banners WHERE status = 'activa' AND ends >= ?", (now,))
+    if module:
+        rows = [b for b in rows if b["space"] == "inicio" or (b["space"] == "modulo" and b["module"] == module)]
+    return {"results": [{**b, "kind": "publicidad"} for b in rows]}
+
+
+@app.get("/api/my/banners")
+def my_banners(request: Request):
+    u = require_user(request)
+    return {"results": db.query("SELECT * FROM banners WHERE user_id = ? ORDER BY id DESC", (u["id"],))}
+
+
+@app.post("/api/sponsored")
+def create_sponsored(data: SponsoredIn, request: Request):
+    """Publicidad patrocinada: máximo cuatro posiciones con tarifas diferenciadas (7.4)."""
+    u = require_user(request)
+    now = db.now_iso()
+    occupied = {}
+    for pos in catalog.SPONSORED_POSITIONS:
+        row = db.query_one("SELECT id FROM sponsored WHERE position = ? AND status = 'activa' AND ends >= ?",
+                           (pos, now))
+        occupied[pos] = row["id"] if row else None
+    listing = db.query_one("SELECT * FROM listings WHERE id = ?", (data.listing_id,))
+    if not listing or listing["owner_id"] != u["id"]:
+        raise HTTPException(404, "Selecciona una publicación tuya para patrocinar.")
+    user_mut = dict(u)
+    listing_mut = dict(listing)
+    res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, [])
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("reason", "No se pudo contratar la posición patrocinada."))
+    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    db.execute("UPDATE listings SET featured = 1 WHERE id = ?", (data.listing_id,))
+    sid = db.execute(
+        "INSERT INTO sponsored (user_id, position, listing_id, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?)",
+        (u["id"], data.position, data.listing_id, data.weeks, res["price"], now, res["ends"]))
+    res["id"] = sid
+    return res
+
+
+@app.get("/api/sponsored")
+def active_sponsored():
+    now = db.now_iso()
+    rows = db.query("SELECT * FROM sponsored WHERE status = 'activa' AND ends >= ? ORDER BY position", (now,))
+    out = []
+    for r in rows:
+        l = db.query_one("SELECT * FROM listings WHERE id = ?", (r["listing_id"],))
+        if l:
+            out.append({"position": r["position"], "listing": listing_dict(l), "kind": "publicidad"})
+    return {"results": out}
+
+
+@app.get("/api/my/sponsored")
+def my_sponsored(request: Request):
+    u = require_user(request)
+    return {"results": db.query("SELECT * FROM sponsored WHERE user_id = ? ORDER BY id DESC", (u["id"],))}
+
+
+# ---------------------------------------------------------------------------
+# Campañas de clientes potenciales (7.5) — flujo de contratación en 10 pasos
+# ---------------------------------------------------------------------------
+
+@app.get("/api/leads/steps")
+def lead_steps():
+    return {"steps": monetization.LEAD_FLOW_STEPS, "packages": catalog.LEAD_CAMPAIGN_PACKAGES,
+            "max_products": 3,
+            "principles": "No se venden bases de datos personales ni se entrega indiscriminadamente información privada de compradores."}
+
+
+@app.post("/api/leads/preview")
+def lead_preview(data: LeadPreviewIn, request: Request):
+    """Pasos 2-6: seleccionar producto(s), elegir paquete, revisar precio y criterios."""
+    u = require_user(request)
+    products = []
+    for pid in data.product_ids[:3]:
+        l = db.query_one("SELECT * FROM listings WHERE id = ? AND owner_id = ?", (pid, u["id"]))
+        if not l:
+            raise HTTPException(404, f"Producto {pid} no encontrado o no es tuyo.")
+        products.append({"id": l["id"], "title": l["title"], "module": l["module"], "category": l["category"],
+                         "brand": l["brand"], "model": l["model"]})
+    return monetization.lead_campaign_preview(products, data.package_size)
+
+
+@app.post("/api/leads/campaign")
+def lead_campaign(data: LeadCampaignIn, request: Request):
+    """Pasos 7-9: confirmar, comprobar saldo y elegibilidad, ejecutar la campaña.
+    Paso 10: consulta de resultados en GET /api/campaigns."""
+    u = require_user(request)
+    products = []
+    for pid in data.product_ids[:3]:
+        l = db.query_one("SELECT * FROM listings WHERE id = ? AND owner_id = ?", (pid, u["id"]))
+        if not l:
+            raise HTTPException(404, f"Producto {pid} no encontrado o no es tuyo.")
+        products.append({"id": l["id"], "title": l["title"], "module": l["module"], "category": l["category"],
+                         "brand": l["brand"], "model": l["model"]})
+    users = [{"id": r["id"], "consent_campaigns": bool(r["consent_campaigns"])}
+             for r in db.query("SELECT id, consent_campaigns FROM users")]
+    events = _all_events()
+    campaigns_rows = db.query("SELECT * FROM campaigns")
+    user_mut = dict(u)
+    res = monetization.execute_lead_campaign(user_mut, products, data.package_size, events, users, [], campaigns_rows)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("reason", "No se pudo ejecutar la campaña."))
+    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    campaign = res["campaign"]
+    db.execute(
+        "INSERT INTO campaigns (seller_id, products, package_size, price, status, results, reached, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (u["id"], jd(campaign["products"]), campaign["package_size"], campaign["price"],
+         campaign["status"], jd(campaign["results"]), jd(campaign["reached"]), campaign["created"]))
+    cid = db.query_one("SELECT MAX(id) AS id FROM campaigns")["id"]
+    log_event(u["id"], "click", "lead_campaign", cid,
+              meta={"price": campaign["price"], "package": campaign["package_size"]})
+    return {**res, "campaign_id": cid}
+
+
+@app.get("/api/campaigns")
+def my_campaigns(request: Request):
+    u = require_user(request)
+    rows = db.query("SELECT * FROM campaigns WHERE seller_id = ? ORDER BY id DESC", (u["id"],))
+    return {"results": rows}
+
+
+@app.post("/api/campaigns/{campaign_id}/action")
+def campaign_action(campaign_id: int, request: Request, action: str = Query(...)):
+    u = require_user(request)
+    c = db.query_one("SELECT * FROM campaigns WHERE id = ? AND seller_id = ?", (campaign_id, u["id"]))
+    if not c:
+        raise HTTPException(404, "Campaña no encontrada.")
+    if action == "eliminar":
+        db.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+        return {"ok": True, "status": "eliminada",
+                "note": "Los cambios no modifican retroactivamente una contratación ya ejecutada."}
+    status_map = {"pausar": "pausada", "reanudar": "activa"}
+    if action not in status_map:
+        raise HTTPException(400, "Acción no válida: editar, pausar, reanudar, eliminar o consultar.")
+    db.execute("UPDATE campaigns SET status = ? WHERE id = ?", (status_map[action], campaign_id))
+    return {"ok": True, "status": status_map[action],
+            "note": "Los cambios no modifican retroactivamente una contratación ya ejecutada ni producen cargos no confirmados."}
+
+
+# ---------------------------------------------------------------------------
+# Inteligencia de Mercado (7.6 / Objetivo 3)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/intelligence")
+def get_intelligence(request: Request, days: int = 7):
+    u = require_user(request)
+    level = plans.intelligence_level(u)
+    needs = [need_dict(n) for n in db.query("SELECT * FROM needs WHERE status = 'activa'")]
+    listings = [listing_dict(l) for l in db.query("SELECT * FROM listings WHERE status = 'activa'")]
+    events = _all_events()
+    result = intelligence.market_intelligence(level, needs, listings, events,
+                                              days=max(1, min(90, days)))
+    if level in ("avanzada", "business"):
+        result["behavior_segments"] = ml.behavior_segments(
+            events, owners={l["id"]: l.get("owner_id") for l in listings})
+    if level == "business":
+        result["seller_influence"] = ml.seller_influence(events, listings)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Inicio unificado (3.5) y KPIs (15)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/home")
+def home():
+    sponsored_rows = db.query(
+        "SELECT * FROM sponsored WHERE status = 'activa' AND ends >= ? ORDER BY position", (db.now_iso(),))
+    sponsored_ids = [r["listing_id"] for r in sponsored_rows]
+    all_active = db.query(
+        "SELECT * FROM listings WHERE status = 'activa' AND sold = 0 ORDER BY created_at DESC LIMIT 200")
+    results = [listing_dict(l) for l in all_active]
+    recent = [r for r in results if r["id"] not in sponsored_ids][:20]
+    promoted = [r for r in results if r["promoted"]][:10]
+    featured = [r for r in results if r["featured"] or r["promoted"]][:10]
+    banners = db.query("SELECT * FROM banners WHERE status = 'activa' AND ends >= ?", (db.now_iso(),))
+    opp_rows = db.query("SELECT * FROM opportunities ORDER BY distributed_at DESC LIMIT 6")
+    needs_open = db.query("SELECT * FROM needs WHERE status = 'activa' ORDER BY created_at DESC LIMIT 6")
+    sponsored_out = []
+    for r in sponsored_rows:
+        l = db.query_one("SELECT * FROM listings WHERE id = ?", (r["listing_id"],))
+        if l:
+            sponsored_out.append({"position": r["position"], "listing": listing_dict(l), "kind": "publicidad"})
+    return {
+        "recent": recent,
+        "promoted": promoted,
+        "featured": featured,
+        "sponsored": sponsored_out,
+        "banners": [{**b, "kind": "publicidad"} for b in banners],
+        "opportunities": opp_rows,
+        "open_needs": [need_dict(n) for n in needs_open],
+        "quick_access": {m: catalog.CATEGORIES[m][:6] for m in catalog.MODULES},
+        "module_counts": {m: db.query_one(
+            "SELECT COUNT(*) AS c FROM listings WHERE module = ? AND status = 'activa'", (m,))["c"]
+            for m in catalog.MODULES},
+    }
+
+
+@app.get("/api/kpis")
+def kpis():
+    def c(sql, params=()):
+        return db.query_one(sql, params)["c"]
+
+    now = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    trends = analytics.platform_trends(_all_events(), days=7)
+    return {
+        "usuarios_registrados": c("SELECT COUNT(*) AS c FROM users"),
+        "usuarios_activos_30d": c(
+            "SELECT COUNT(DISTINCT user_id) AS c FROM events WHERE user_id IS NOT NULL AND ts >= ?", (now,)),
+        "compradores_activos": c("SELECT COUNT(DISTINCT owner_id) AS c FROM needs WHERE status = 'activa'"),
+        "vendedores_activos": c("SELECT COUNT(DISTINCT owner_id) AS c FROM listings WHERE status = 'activa'"),
+        "publicaciones_activas": c("SELECT COUNT(*) AS c FROM listings WHERE status = 'activa'"),
+        "tiendas_creadas": c("SELECT COUNT(*) AS c FROM shops"),
+        "solicitudes_de_compra": c("SELECT COUNT(*) AS c FROM needs"),
+        "coincidencias_validas": c("SELECT COUNT(*) AS c FROM opportunities WHERE type = 'necesidad_compatible'"),
+        "ofertas_enviadas": c(
+            "SELECT COUNT(*) AS c FROM events WHERE event_type = 'click' AND target_type = 'request_offers'"),
+        "contactos_iniciados": c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'contact'"),
+        "campanas_contratadas": c("SELECT COUNT(*) AS c FROM campaigns"),
+        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan != 'gratis'"),
+        "ingresos_por_fuente": {
+            "suscripciones": -c(
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Suscripción%'"),
+            "promociones": -c(
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Promoción%'"),
+            "banners": -c(
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Banner%'"),
+            "patrocinados": -c(
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Patrocinado%'"),
+            "campanas_clientes_potenciales": -c(
+                "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Campaña%'"),
+        },
+        "retencion_y_tendencias": trends,
+        "nota": "ViMarket no cobra comisiones por ventas entre usuarios; los ingresos provienen de servicios comerciales.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# PWA estática
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return FileResponse(os.path.join(STATIC_DIR, "manifest.webmanifest"),
+                        media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def sw():
+    return FileResponse(os.path.join(STATIC_DIR, "sw.js"), media_type="application/javascript")
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

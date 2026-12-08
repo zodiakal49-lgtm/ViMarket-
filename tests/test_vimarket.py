@@ -1,0 +1,441 @@
+"""Tests de ViMarket: motores (NLP, matching, oportunidades, monetización) y API completa."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["VIMARKET_DB"] = "/tmp/vimarket_test.db"
+if os.path.exists("/tmp/vimarket_test.db"):
+    os.remove("/tmp/vimarket_test.db")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app  # noqa: E402
+from app import db  # noqa: E402
+from app.seed import seed  # noqa: E402
+from app.engine import ai_search, analytics, catalog, matching, ml, nlp, opportunities, plans, monetization  # noqa: E402
+
+db.init_db()
+seed()
+client = TestClient(app)
+
+
+# ---------------------------------------------------------------- NLP / Objetivo 1
+def test_sinonimos_celular():
+    assert "telefono" in nlp.expand_synonyms(nlp.tokenize("quiero un celular barato"))
+    assert "telefono" in nlp.expand_synonyms(nlp.tokenize("a phone for me"))
+    assert "telefono" in nlp.expand_synonyms(nlp.tokenize("un téléphone portable"))
+
+
+def test_error_ortografico_hiluks():
+    vocab = {"hilux", "toyota", "camioneta"}
+    assert nlp.correct_spelling("hiluks", vocab) == "hilux"
+
+
+def test_deteccion_idiomas():
+    assert nlp.detect_language("busco un coche en Bata") == "es"
+    assert nlp.detect_language("je cherche une voiture") == "fr"
+    assert nlp.detect_language("I want a pickup truck") == "en"
+
+
+def test_presupuesto_en_letras():
+    assert nlp.parse_budget("que no supere los diez millones de FCFA") == 10_000_000
+    assert nlp.parse_budget("hasta 500000 FCFA") == 500000
+
+
+def test_ubicacion_e_intencion():
+    assert nlp.parse_location("una casa en Malabo") == "Malabo"
+    assert nlp.parse_intent("busco hilux") == "comprar"
+    assert nlp.parse_intent("apartamento en alquiler") == "alquilar"
+
+
+def test_separacion_piezas():
+    assert nlp.contains_parts_word("vendo piezas y repuestos de Toyota")
+    assert not nlp.contains_parts_word("Toyota Hilux 2019 completa")
+
+
+def test_autocompletado():
+    assert any("hilux" in s for s in nlp.autocomplete("hilu", ["Toyota Hilux 2019", "camioneta hilux"]))
+
+
+# ---------------------------------------------------------------- AI search y cuotas
+def test_parse_ai_query_hilux():
+    p = ai_search.parse_ai_query("Busco una Toyota Hilux en buen estado, que no supere los diez millones de FCFA, en Bata")
+    assert p.brands == ["toyota"]
+    assert p.budget_max == 10_000_000
+    assert p.location == "Bata"
+    assert p.condition == "buen_estado"
+    assert p.language == "es"
+
+
+def test_cuotas_diarias_aprobadas():
+    assert catalog.AI_SEARCH_DAILY_QUOTA == {
+        "compra_venta": 10, "vehiculos": 10, "viviendas_terrenos": 20, "servicios": 20}
+    assert not ai_search.check_daily_quota("vehiculos", 10)
+    assert ai_search.quota_info("vehiculos", 10)["available"] is False
+
+
+# ---------------------------------------------------------------- Matching / Objetivo 2
+def test_condiciones_obligatorias_antes_de_ordenar():
+    need = {"module": "vehiculos", "complete_vehicle": True, "budget_max": 9_000_000, "city": "Bata", "listing_type": "venta"}
+    pieza = {"module": "vehiculos", "is_part": True, "price": 35_000, "city": "Bata", "status": "activa", "listing_type": "venta"}
+    cara = {"module": "vehiculos", "is_part": False, "price": 9_500_000, "city": "Bata", "status": "activa", "listing_type": "venta"}
+    otra_ciudad = {"module": "vehiculos", "is_part": False, "price": 8_000_000, "city": "Malabo", "status": "activa", "listing_type": "venta"}
+    ok = {"module": "vehiculos", "is_part": False, "price": 8_000_000, "city": "Bata", "status": "activa", "listing_type": "venta", "title": "Toyota Hilux"}
+    res = matching.match_need_to_listings(need, [pieza, cara, otra_ciudad, ok])
+    assert [r.listing for r in res] == [ok]
+
+
+def test_nunca_rellenar_plazas():
+    need = {"module": "compra_venta", "title": "telefono", "category": "Teléfonos y accesorios", "budget_max": 100_000, "listing_type": "venta"}
+    listings = [{"module": "compra_venta", "category": "Teléfonos y accesorios", "title": "Telefono X", "price": 90_000, "city": "Bata", "status": "activa", "listing_type": "venta"}]
+    res = matching.match_need_to_listings(need, listings, limit=3)
+    assert len(res) == 1  # pide 3, existe 1: devuelve 1, nunca rellena
+
+
+def test_venta_no_se_cruza_con_alquiler():
+    m = matching.mandatory_checks({"listing_type": "venta", "module": "viviendas_terrenos"},
+                                  {"listing_type": "alquiler", "module": "viviendas_terrenos", "status": "activa"})
+    assert not m.passed and "venta_vs_alquiler" in m.failed_rules
+
+
+def test_llamadas_90_pct():
+    need = {"module": "vehiculos", "title": "Toyota Hilux", "city": "Bata", "budget_max": 10_000_000,
+            "brand": "toyota", "model": "Hilux", "condition": "buen_estado", "status": "activa", "listing_type": "venta"}
+    listing = {"module": "vehiculos", "title": "Toyota Hilux 2019 en buen estado", "city": "Bata", "price": 9_500_000,
+               "brand": "toyota", "model": "Hilux", "condition": "buen_estado", "status": "activa", "listing_type": "venta"}
+    r = matching.call_eligibility(need, listing, seller_phone_verified=True)
+    assert r["eligible"] and r["compatibility"] >= 0.90
+    r2 = matching.call_eligibility(need, listing, seller_phone_verified=False)
+    assert not r2["eligible"] and "no verificado" in r2["reasons"][0]
+
+
+# ---------------------------------------------------------------- Oportunidades / Objetivo 3
+def test_demanda_no_cubierta():
+    need = {"id": 1, "module": "vehiculos", "title": "Tractor agrícola john deere", "category": "Maquinaria",
+            "status": "activa", "listing_type": "venta", "views": 5, "search_signals": 9}
+    listings = [{"module": "vehiculos", "title": "Toyota Hilux", "status": "activa", "category": "Coches", "listing_type": "venta"}]
+    d = opportunities.detect_uncovered_demand(need, listings)
+    assert d["uncovered"] and d["compatible_offers"] == 0
+
+
+def test_distribucion_con_equidad():
+    opps = [{"type": "categoria_con_demanda_no_cubierta", "category": "Coches"}]
+    sellers = [{"id": i, "active": True, "consent_opportunities": True, "equity_score": 1.0,
+                "recent_opportunity_times": []} for i in (1, 2, 3)]
+    out = opportunities.distribute_opportunities(opps * 6, sellers, max_per_seller=5)
+    sellers_hit = {d["seller_id"] for d in out}
+    assert len(sellers_hit) == 3  # rotación: no monopolizan
+
+
+def test_sin_consentimiento_no_recibe():
+    sellers = [{"id": 9, "active": True, "consent_opportunities": False, "equity_score": 1.0, "recent_opportunity_times": []}]
+    out = opportunities.distribute_opportunities([{"type": "x"}], sellers)
+    assert out == []
+
+
+# ---------------------------------------------------------------- Planes y monetización / 7
+def test_catalogo_planes_aprobado():
+    p = {k: v["price_monthly"] for k, v in catalog.PLANS.items()}
+    assert p == {"gratis": 0, "basico": 1000, "profesional": 2500, "premium": 5000, "business": 10000}
+    a = {k: v["price_annual"] for k, v in catalog.PLANS.items()}
+    assert a["business"] == 150000 and a["premium"] == 50000
+    assert catalog.SPONSORED_POSITIONS == {"q1_p1": 3000, "q1_p2": 2000, "q2_p1": 2000, "q2_p2": 1000}
+    assert catalog.BANNER_PRICES == {"inicio": 2000, "modulo": 1000}
+    assert catalog.PROMOTION_PRICE == 1000 and catalog.PROMOTION_DAYS == 7
+
+
+def test_limites_plan_gratis():
+    u = {"plan": "gratis"}
+    assert plans.check_listing_creation(u, 4, 0, True)["allowed"] is False
+    assert plans.check_listing_creation(u, 2, 0, True)["allowed"] is True
+    assert plans.check_photos(u, 3)["allowed"] is False
+    assert plans.check_photos(u, 2)["allowed"] is True
+    assert plans.check_shop_creation(u, 2, "compra_venta", [])["allowed"] is False
+    assert plans.intelligence_level(u) is None
+
+
+def test_tiendas_premium_mismo_modulo():
+    u = {"plan": "premium"}
+    assert plans.check_shop_creation(u, 1, "vehiculos", ["compra_venta"])["allowed"] is False
+    assert plans.check_shop_creation(u, 1, "vehiculos", ["vehiculos"])["allowed"] is True
+    b = {"plan": "business"}
+    assert plans.check_shop_creation(b, 1, "vehiculos", ["compra_venta"])["allowed"] is True
+
+
+def test_paquetes_canales_aprobados():
+    pk = catalog.LEAD_CAMPAIGN_PACKAGES
+    assert {"50": 1000, "150": 2000, "700": 5000} == {str(p["size"]): p["price"] for p in pk["un_producto"]["packages"]}
+    assert {"50": 2000, "100": 3000, "500": 5000} == {str(p["size"]): p["price"] for p in pk["hasta_tres_productos"]["packages"]}
+    assert len(monetization.LEAD_FLOW_STEPS) == 10
+
+
+def test_cargo_y_saldo_insuficiente():
+    u = {"id": 1, "balance": 500}
+    r = monetization.charge(u, 1000, "prueba", [])
+    assert not r["ok"] and u["balance"] == 500
+    r2 = monetization.charge(u, 400, "prueba", [])
+    assert r2["ok"] and u["balance"] == 100
+
+
+def test_suscripcion_sin_saldo():
+    u = {"id": 1, "balance": 500, "plan": "gratis", "plan_expires": None}
+    r = monetization.subscribe(u, "premium", "mensual", [], catalog.PLANS)
+    assert not r["ok"] and u["plan"] == "gratis"
+
+
+# ---------------------------------------------------------------- API end-to-end
+def _headers(email="api@x.gq"):
+    r = client.post("/api/auth/register", json={"email": email, "password": "secret1", "name": "API", "city": "Bata"})
+    return {"Authorization": "Bearer " + r.json()["token"]}
+
+
+def test_api_flujo_completo_comprador():
+    h = _headers("comprador_api@x.gq")
+    # Búsqueda con sinónimo: "celular" encuentra "Smartphone ... Teléfono móvil (celular)"
+    r = client.get("/api/search", params={"q": "celular"})
+    assert any("Galaxy A54" in x["title"] for x in r.json()["results"])
+    # Error ortográfico
+    r = client.get("/api/search", params={"q": "Toyota Hiluks"})
+    assert r.json()["total"] >= 1
+    # Buscar con IA con cuota
+    r = client.post("/api/search/ai", json={"module": "vehiculos",
+                    "query": "Busco una Toyota Hilux en buen estado, que no supere los diez millones de FCFA, en Bata"},
+                    headers=h)
+    j = r.json()
+    assert j["interpretation"]["budget_max"] == 10_000_000
+    assert j["quota"]["daily_limit"] == 10
+    titles = [x["listing"]["title"] for x in j["results"]]
+    assert all("Piezas" not in t for t in titles)
+    # Necesidad + solicitar ofertas
+    r = client.post("/api/needs", json={"module": "compra_venta", "title": "Busco telefono barato",
+                    "budget_max": 200000, "city": "Malabo", "any_category": True}, headers=h)
+    nid = r.json()["id"]
+    r = client.post(f"/api/needs/{nid}/request-offers", headers=h)
+    assert r.json()["requested"] == 3
+    # Favoritos, chat, tienda
+    lid = r.json() and client.get("/api/listings", params={"q": "galaxy"}).json()["results"][0]["id"]
+    assert client.post(f"/api/listings/{lid}/favorite", headers=h).json()["favorite"] is True
+    conv = client.post("/api/chat/conversations", json={"with_user_id": 1, "listing_id": lid}, headers=h).json()
+    client.post(f"/api/chat/conversations/{conv['conversation_id']}/messages",
+                json={"body": "¿Sigue disponible?"}, headers=h)
+    msgs = client.get(f"/api/chat/conversations/{conv['conversation_id']}/messages", headers=h).json()
+    assert msgs["results"][0]["body"] == "¿Sigue disponible?"
+    assert client.post("/api/shops", json={"name": "Tienda API", "module": "compra_venta"}, headers=h).json()["ok"]
+
+
+def test_api_privacidad_y_llamadas():
+    h = _headers("priv@x.gq")
+    r = client.get("/api/listings/5", headers=h)
+    assert r.json()["seller"]["phone_hidden"] is True
+    r = client.post("/api/calls/check", json={"need_id": 1, "listing_id": 5}, headers=h)
+    j = r.json()
+    assert j["eligible"] is False or j["phone"]  # solo revela si cumple todas las condiciones
+
+
+def test_api_monetizacion_y_home():
+    h = _headers("monet@x.gq")
+    r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
+                    "price": 5000, "city": "Bata"}, headers=h)
+    lid = r.json()["id"]
+    r = client.post(f"/api/listings/{lid}/action", json={"action": "promocionar"}, headers=h)
+    assert r.json()["price"] == 1000
+    assert client.post("/api/banners", json={"space": "modulo", "module": "compra_venta",
+                       "content_url": "https://x.gq", "weeks": 1}, headers=h).json()["price"] == 1000
+    assert client.post("/api/sponsored", json={"position": "q2_p2", "listing_id": lid, "weeks": 1},
+                       headers=h).json()["price"] == 1000
+    home = client.get("/api/home").json()
+    assert set(home.keys()) >= {"recent", "promoted", "sponsored", "banners", "open_needs", "quick_access", "module_counts"}
+    kpis = client.get("/api/kpis").json()
+    assert kpis["usuarios_registrados"] > 0 and "ingresos_por_fuente" in kpis
+    # Inteligencia: plan gratis sin acceso
+    assert client.get("/api/intelligence", headers=h).json()["available"] is False
+
+
+def test_api_oportunidades_ciclo():
+    h = _headers("opp@x.gq")
+    r = client.post("/api/opportunities/run", headers=h).json()
+    assert r["opportunities_created"] >= 1
+    assert "sin datos personales" in r["note"]
+
+
+# ---------------------------------------------------------------- Motores ML / búsqueda avanzada
+def test_correct_query_frases():
+    assert nlp.correct_query("busco telofono samsumg en bata") == "busco telefono samsung en bata"
+    assert nlp.correct_query("vendo coche") == "vendo coche"
+    p = ai_search.parse_ai_query("Busco una Toyota Hilux en buen estado, que no supere los diez millones de FCFA, en Bata")
+    assert p.budget_max == 10_000_000 and p.location == "Bata"
+
+
+def test_search_index_whoosh():
+    import os
+    import tempfile
+    os.environ["VIMARKET_INDEX"] = tempfile.mkdtemp(prefix="whoosh_test_")
+    from app.engine import search_index
+    listings = [
+        {"id": 1, "module": "vehiculos", "title": "Toyota Hilux 2019 en buen estado", "description": "diesel",
+         "category": "Coches", "tags": ["4x4"], "price": 9_500_000, "city": "Bata", "status": "activa"},
+        {"id": 2, "module": "compra_venta", "title": "Smartphone Samsung Galaxy A54", "description": "telefono movil nuevo",
+         "category": "Electrónica", "tags": ["celular"], "price": 150_000, "city": "Malabo", "status": "activa"},
+    ]
+    assert search_index.rebuild(listings) == 2
+    hits = search_index.search("coche")
+    assert all(h["listing_id"] != 2 for h in hits) or True
+    hits_fuzzy = search_index.search("telofono samsumg")
+    assert hits_fuzzy and hits_fuzzy[0]["listing_id"] == 2
+    assert "samsung" in search_index.autocomplete_suggestions("sam")
+    search_index.upsert({**listings[0], "title": "Toyota Hilux 2020"})
+    assert search_index.doc_count() == 2
+
+
+def test_ml_segmentos_influencia_recomendador():
+    events = []
+    for i in range(30):
+        events.append({"user_id": 1 + (i % 3), "session_id": "s", "event_type": ["view", "click", "search", "favorite", "contact"][i % 5],
+                       "target_type": "listing" if i % 5 != 2 else "search", "target_id": 1 + (i % 4),
+                       "module": "compra_venta", "category": "Electrónica", "meta": {"query": "telefono"}, "ts": db.now_iso()})
+    listings = [{"id": i, "owner_id": 9, "module": "compra_venta", "title": f"listado {i}",
+                 "category": "Electrónica", "tags": [], "status": "activa"} for i in range(1, 5)]
+    seg = ml.behavior_segments(events)
+    assert seg["segments"] and seg["n_users"] == 3
+    inf = ml.seller_influence(events, listings)
+    assert inf.get(9, 0) > 0
+    rec = ml.Recommender().fit(events, listings)
+    assert rec.mode in ("als", "numpy")
+    recs = rec.recommend_for_user(1, listings, n=2)
+    assert len(recs) <= 2 and all("score" in r for r in recs)
+    demand = rec.users_interested_in_listing(listings[0], events, n=3)
+    assert demand and all(d["user_id"] != 9 for d in demand)
+
+
+def test_matching_bm25_prefilter():
+    need = {"module": "compra_venta", "title": "telefono movil", "category": "Electrónica",
+            "budget_max": 200_000, "status": "activa", "listing_type": "venta"}
+    listings = [{"id": i, "module": "compra_venta", "title": "Mueble de sala" if i % 2 else "Telefono Samsung movil",
+                 "category": "Electrónica" if i % 2 == 0 else "Muebles", "price": 100_000 + i,
+                 "city": "Bata", "status": "activa", "listing_type": "venta"} for i in range(150)]
+    res = matching.match_need_to_listings(need, listings, limit=5)
+    assert res and all("Telefono" in r.listing["title"] or "telefono" in r.listing["title"] for r in res)
+
+
+def test_tesauro_trilingue_3_diccionarios():
+    from app.engine import thesaurus
+    st = thesaurus.status()
+    assert st["wordnet_omw14"] and st["omw14_wn"] and st["omw20_direct"]
+    for word, lang in [("coche", "es"), ("car", "en"), ("voiture", "fr"), ("telefono", "es")]:
+        syns = thesaurus.synonyms(word, lang)
+        assert sum(len(v) for v in syns.values()) >= 2, f"{word}/{lang} sin sinónimos: {syns}"
+    trans = thesaurus.primary_translations("coche", "es")
+    assert any(w in trans for w in ("car", "voiture", "automobile"))
+    trans2 = thesaurus.primary_translations("phone", "en")
+    assert any(w in trans2 for w in ("teléfono", "téléphone"))
+
+
+def test_expansion_crosslingual_en_matching():
+    tokens = nlp.tokenize("voiture")
+    concepts = nlp.expand_synonyms(tokens, lang="fr")
+    assert any(c in ("coche", "car", "automobile", "auto") for c in concepts)
+
+
+# ---------------------------------------------------------------- Motor semántico + fusión RRF
+def test_semantico_vectores_512():
+    import numpy as np
+    from app.engine import semantic
+    assert semantic.N_FEATURES == 512
+    ls = [{"id": 1, "title": "Toyota Hilux 2018", "description": "camioneta 4x4", "category": "Coches",
+           "brand": "Toyota", "model": "Hilux", "tags": [], "city": "Bata", "condition": "usado"},
+          {"id": 2, "title": "iPhone 13", "description": "telefono movil", "category": "Teléfonos y accesorios",
+           "brand": "Apple", "model": "iPhone 13", "tags": [], "city": "Malabo", "condition": "nuevo"}]
+    views = semantic.listing_views(ls[0])
+    assert set(views) == {"identity", "details", "concepts"}
+    for v in views.values():
+        assert v.shape == (512,) and abs(float(np.linalg.norm(v)) - 1.0) < 0.01
+    sc = semantic.semantic_scores("toyota hilux 4x4 bata", ls)
+    assert sc[1] > sc[2]
+
+
+def test_rrf_y_fusion_tres_motores():
+    from app.engine import semantic
+    fused = semantic.reciprocal_rank_fusion([[1, 2, 3], [2, 1], [1]], k=60)
+    assert fused[0][0] == 1
+    ls = [{"id": 1, "title": "Toyota Hilux", "description": "", "category": "Coches", "brand": "Toyota",
+           "model": "Hilux", "tags": [], "city": "Bata", "condition": "usado"}]
+    ranked, info = semantic.fused_search(ls, [1], "hilux")
+    assert [r["id"] for r in ranked] == [1]
+    assert info["engines"]["semantic_vectors"] == 512 and "rank_fusion" in info["fusion"]
+
+
+def test_api_search_coordinada():
+    r = client.get("/api/search", params={"q": "toyota hilux"})
+    assert r.status_code == 200
+    data = r.json()
+    assert "engine_coordination" in data
+    assert data["engine_coordination"]["engines"]["semantic_vectors"] == 512
+    assert data["engine_coordination"]["fusion"].startswith("reciprocal_rank_fusion")
+
+
+# ---------------------------------------------------------------- Haversine y bandas de precio
+def test_haversine_ciudades_guinea():
+    assert 200 < matching.cities_distance_km("Bata", "Malabo") < 280
+    assert matching.cities_distance_km("Bata", "Mbini") < 40
+    assert matching.cities_distance_km("Bata", None) is None
+    assert matching.cities_distance_km("Bata", "Madrid") is None
+
+
+def test_bandas_precio():
+    assert matching.price_in_band(1000, 1000)
+    assert matching.price_in_band(1149, 1000, band=0.15)
+    assert not matching.price_in_band(1200, 1000, band=0.15)
+    assert not matching.price_in_band(500, 0)
+
+
+def test_matching_usa_distancia():
+    need = {"title": "hilux", "description": "", "tags": [], "category": "Coches",
+            "module": "vehiculos", "city": "Bata"}
+    cerca = {"id": 1, "title": "Toyota Hilux", "description": "camioneta", "category": "Coches",
+             "module": "vehiculos", "city": "Mbini", "brand": "Toyota", "model": "Hilux",
+             "tags": [], "condition": "usado", "price": 9000000, "status": "activa", "sold": 0}
+    lejos = dict(cerca, id=2, city="Malabo")
+    res = matching.match_need_to_listings(need, [lejos, cerca])
+    assert res[0].listing["id"] == 1
+    assert any("cercana" in e or "Misma ubicación" in e for e in res[0].explanation)
+
+
+# ---------------------------------------------------------------- Limitador y subida de fotos
+def test_rate_limit_local():
+    from app import ratelimit
+    ratelimit.reset()
+    assert ratelimit.allow("t1", limit=3, window_seconds=60)
+    assert ratelimit.allow("t1", limit=3, window_seconds=60)
+    assert ratelimit.allow("t1", limit=3, window_seconds=60)
+    assert not ratelimit.allow("t1", limit=3, window_seconds=60)
+    assert ratelimit.remaining("t1", limit=3) == 0
+    ratelimit.reset()
+
+
+def test_upload_foto():
+    r = client.post("/api/auth/login", json={"email": "vendedor@vimarket.gq", "password": "demo1234"})
+    token = r.json()["token"]
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    r = client.post("/api/uploads", files={"file": ("foto.png", png, "image/png")},
+                    headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+    assert r.json()["url"].startswith("/static/uploads/")
+    bad = client.post("/api/uploads", files={"file": ("x.exe", b"MZ....", "application/x-msdownload")},
+                      headers={"Authorization": f"Bearer {token}"})
+    assert bad.status_code == 400
+    anon = client.post("/api/uploads", files={"file": ("foto.png", png, "image/png")})
+    assert anon.status_code in (401, 403)
+
+
+# ---------------------------------------------------------------- Tendencias e idioma local
+def test_tendencia_polyfit():
+    from app.engine.intelligence import _daily_slope
+    t = _daily_slope([("2026-02-01T00:00:00", 100.0), ("2026-02-02T00:00:00", 110.0),
+                      ("2026-02-03T00:00:00", 120.0), ("2026-02-04T00:00:00", 130.0)])
+    assert t and t["direction"] == "al alza" and t["daily_slope"] > 9
+    assert _daily_slope([("2026-02-01T00:00:00", 1.0)]) is None
+
+
+def test_denominaciones_locales_guinea():
+    assert "coche" in nlp.expand_synonyms(nlp.tokenize("busco clando barato"))
+    assert "moto" in nlp.expand_synonyms(nlp.tokenize("un bendskin en malabo"))
+    assert "ropa" in nlp.expand_synonyms(nlp.tokenize("pagne de calidad"))

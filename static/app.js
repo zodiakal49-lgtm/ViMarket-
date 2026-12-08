@@ -1,0 +1,757 @@
+/* ViMarket PWA — capa de cliente */
+const $ = (s) => document.querySelector(s);
+const state = { token: localStorage.getItem('token') || null, user: null, catalog: null, aiOn: false, currentModule: null, conv: null };
+
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const res = await fetch(path, { ...opts, headers });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(body.detail || 'Error'), { status: res.status, body });
+  return body;
+}
+
+function fmt(n) { return n == null ? '—' : Number(n).toLocaleString('es-GQ') + ' FCFA'; }
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function err(e) { alert(typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail || e.message)); }
+
+async function init() {
+  state.catalog = await api('/api/catalog');
+  if (state.token) { try { state.user = await api('/api/auth/me'); } catch { state.token = null; localStorage.removeItem('token'); } }
+  renderUserbox();
+  if (!location.hash) location.hash = '#/home';
+  route();
+  window.addEventListener('hashchange', route);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+function renderUserbox() {
+  const box = $('#userbox');
+  if (state.user) {
+    box.innerHTML = `<span class="muted" style="color:#dff2e5">${esc(state.user.name)} · ${state.user.plan} · ${fmt(state.user.balance)}</span>
+      <button class="btn" onclick="go('account')">Mi cuenta</button>
+      <button class="btn" onclick="logout()">Salir</button>`;
+  } else {
+    box.innerHTML = `<button class="btn" onclick="authModal('login')">Entrar</button>
+      <button class="btn" onclick="authModal('register')">Crear cuenta</button>`;
+  }
+}
+
+async function logout() { await api('/api/auth/logout', { method: 'POST' }); state.token = null; state.user = null; localStorage.removeItem('token'); renderUserbox(); go('home'); }
+
+function go(view, arg) {
+  if (view === 'module') location.hash = '#/module/' + arg;
+  else location.hash = '#/' + view;
+}
+
+function route() {
+  const h = location.hash.replace('#/', '') || 'home';
+  const [name, arg] = h.split('/');
+  closeModal();
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('active', b.dataset.nav === (name === 'module' ? arg : name)));
+  if (name === 'home') viewHome();
+  else if (name === 'module') viewModule(arg);
+  else if (name === 'search') viewSearchResults();
+  else if (name === 'publish') viewPublish();
+  else if (name === 'needs') viewNeeds();
+  else if (name === 'chat') viewChat();
+  else if (name === 'account') viewAccount();
+  else if (name === 'commercial') viewCommercial();
+  else viewHome();
+}
+
+/* ---------- Inicio unificado (3.5) ---------- */
+async function viewHome() {
+  const v = $('#view');
+  v.innerHTML = '<p class="muted">Cargando ViMarket…</p>';
+  const [home, banners] = await Promise.all([api('/api/home'), api('/api/banners')]);
+  const names = state.catalog.modules;
+  let html = `<h1>Inicio — un mercado unificado</h1>
+    <div class="chips">${Object.keys(names).map(m => `<button class="chip" onclick="go('module','${m}')">${names[m]} (${home.module_counts[m]})</button>`).join('')}</div>`;
+  html += banners.results.map(b => `<div class="panel" style="background:#fff3cd"><span class="tag ad">Publicidad</span> <b>${esc(b.title || 'Banner')}</b> — ${esc(b.content_url || '')}</div>`).join('');
+  if (home.open_needs.length) html += `<h2>Oportunidades relevantes: necesidades abiertas</h2><div class="grid">${home.open_needs.map(n => `
+    <div class="card" onclick="needModal(${n.id})"><div class="body"><div class="title">🔎 ${esc(n.title)}</div>
+    <div class="meta">${names[n.module]}${n.city ? ' · ' + esc(n.city) : ''}${n.budget_max ? ' · hasta ' + fmt(n.budget_max) : ''}</div></div></div>`).join('')}</div>`;
+  if (home.sponsored.length) html += `<h2>Anuncios patrocinados</h2><div class="grid">${home.sponsored.map(s => card(s.listing, true))}</div>`;
+  if (home.promoted.length) html += `<h2>Publicaciones promocionadas</h2><div class="grid">${home.promoted.map(l => card(l, true))}</div>`;
+  html += `<h2>Publicaciones recientes</h2><div class="grid" id="recent">${home.recent.map(l => card(l)).join('')}</div>`;
+  html += `<h2>Accesos rápidos</h2><div class="chips">${Object.entries(home.quick_access).map(([m, cats]) => cats.map(c => `<button class="chip" onclick="go('module','${m}')">${names[m]}: ${esc(c)}</button>`).join('')).join('')}</div>`;
+  v.innerHTML = html;
+}
+
+function card(l, isAd = false) {
+  const names = state.catalog.modules;
+  return `<div class="card" onclick="listingModal(${l.id})">
+    <div class="ph">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[l.module] || '📦'}</div>
+    <div class="body"><div class="title">${esc(l.title)}</div>
+    ${isAd ? '<span class="tag ad">Publicidad</span>' : ''}${l.promoted ? '<span class="tag">Promocionada</span>' : ''}
+    <div class="price">${fmt(l.price)}${l.listing_type === 'alquiler' ? ' /mes' : ''}</div>
+    <div class="meta">${names[l.module]} · ${esc(l.city || '')}</div></div></div>`;
+}
+
+/* ---------- Módulos ---------- */
+async function viewModule(m) {
+  state.currentModule = m;
+  const names = state.catalog.modules;
+  const v = $('#view');
+  const cats = state.catalog.categories[m];
+  const banners = (await api('/api/banners?module=' + m)).results;
+  let html = `<h1>${names[m]}</h1>`;
+  html += banners.filter(b => b.space === 'modulo').map(b => `<div class="panel" style="background:#fff3cd"><span class="tag ad">Publicidad</span> <b>${esc(b.title || 'Banner')}</b> — ${esc(b.content_url || '')}</div>`).join('');
+  html += `<div class="row">
+    <button class="btn2" onclick="viewPublish(${JSON.stringify(m)})">Publicar</button>
+    <button class="btn2 sec" onclick="go('needs')">Solicitar ofertas</button>
+    ${state.user ? `<button class="btn2 sec" onclick="aiQuotaInfo('${m}')">Cuota Buscar con IA</button>` : ''}
+  </div>
+  <div class="chips">${cats.map(c => `<button class="chip" onclick="loadModuleListings('${m}','${esc(c)}')">${esc(c)}</button>`).join('')}</div>
+  <div id="moduleListings"><p class="muted">Cargando…</p></div>`;
+  v.innerHTML = html;
+  loadModuleListings(m);
+}
+
+async function loadModuleListings(m, category) {
+  const params = new URLSearchParams({ module: m });
+  if (category) params.set('category', category);
+  const data = await api('/api/listings?' + params);
+  $('#moduleListings').innerHTML = `<h2>${category ? esc(category) : 'Todas las publicaciones'} <span class="muted">(${data.total})</span>
+     <button class="btn2 sec" style="margin-left:10px" onclick="loadModuleListings('${m}')">Ver todos</button></h2>
+     ${data.results.length ? `<div class="grid">${data.results.map(l => card(l)).join('')}</div>` : '<p class="muted">Aún no hay publicaciones aquí. ¡Sé el primero en publicar!</p>'}`;
+}
+
+/* ---------- Búsqueda ---------- */
+let acTimer = null;
+function autocompleteBox(val) {
+  clearTimeout(acTimer);
+  if (!val || val.length < 1) { $('#acBox').classList.add('hidden'); return; }
+  acTimer = setTimeout(async () => {
+    const params = new URLSearchParams({ q: val });
+    if (state.currentModule) params.set('module', state.currentModule);
+    const data = await api('/api/autocomplete?' + params);
+    const box = $('#acBox');
+    if (!data.suggestions.length) { box.classList.add('hidden'); return; }
+    box.innerHTML = data.suggestions.map(s => `<div onclick="$('#q').value='${esc(s)}';$('#acBox').classList.add('hidden');doSearch()">${esc(s)}</div>`).join('');
+    box.classList.remove('hidden');
+  }, 220);
+}
+
+async function doSearch() {
+  const q = $('#q').value.trim();
+  if (!q) return;
+  $('#acBox').classList.add('hidden');
+  if (state.aiOn && state.user) return doAiSearch(q);
+  location.hash = '#/search';
+  sessionStorage.setItem('lastSearch', q);
+  await viewSearchResults();
+}
+
+function searchCorrected() {
+  const term = sessionStorage.getItem('lastCorrected') || '';
+  if (!term) return;
+  const q = $('#q');
+  if (q) q.value = term;
+  sessionStorage.setItem('lastSearch', term);
+  doSearch();
+}
+
+async function viewSearchResults() {
+  const q = sessionStorage.getItem('lastSearch') || '';
+  const v = $('#view');
+  v.innerHTML = '<p class="muted">Buscando…</p>';
+  const params = new URLSearchParams({ q });
+  if (state.currentModule) params.set('module', state.currentModule);
+  const data = await api('/api/search?' + params);
+  sessionStorage.setItem('lastCorrected', data.corrected || '');
+  const itp = data.interpreted;
+  const names = state.catalog.modules;
+  const eng = data.engine_coordination;
+  $('#view').innerHTML = `<h1>Búsqueda: «${esc(q)}»</h1>
+    ${data.corrected ? `<div class="panel">¿Quisiste decir <b>${esc(data.corrected)}</b>? <button class="btn2 sec" onclick="searchCorrected()">Buscar corregido</button></div>` : ''}
+    ${eng ? `<div class="panel muted">🔍 3 motores coordinados por fusión RRF: filtro local (${eng.engines.local}) · Whoosh BM25F (${eng.engines.whoosh_bm25f}) · semántico ${eng.engines.semantic_vectors}d (${Object.keys(eng.semantic_scores || {}).length} con señal)</div>` : ''}
+    <div class="panel"><b>Cómo lo he interpretado:</b>
+      idioma <span class="tag">${itp.language}</span>
+      ${itp.concepts.length ? `conceptos ${itp.concepts.map(c => `<span class="tag">${esc(c)}</span>`).join('')}` : ''}
+      ${itp.intent ? `intención <span class="tag">${itp.intent}</span>` : ''}
+      ${itp.brands.length ? `marcas ${itp.brands.map(b => `<span class="tag">${esc(b)}</span>`).join('')}` : ''}
+      ${itp.budget ? `presupuesto <span class="tag">${fmt(itp.budget)}</span>` : ''}
+      ${itp.location ? `ubicación <span class="tag">${esc(itp.location)}</span>` : ''}
+    </div>
+    ${data.results.length ? `<div class="grid">${data.results.map(l => card(l)).join('')}</div>` :
+      '<p class="muted">Sin resultados. Prueba sinónimos u otro término; el buscador tolera errores ortográficos y entiende ES/FR/EN.</p>'}`;
+}
+
+async function toggleAI() {
+  const btn = $('#aiToggle');
+  if (!state.user) { alert('Inicia sesión para usar Buscar con IA.'); btn.className = 'btn btn-ai na'; return; }
+  state.aiOn = !state.aiOn;
+  btn.className = 'btn btn-ai ' + (state.aiOn ? 'on' : 'off');
+  btn.title = state.aiOn ? 'Buscar con IA: activada (verde)' : 'Buscar con IA: desactivada (gris)';
+  if (state.aiOn && state.currentModule) await aiQuotaInfo(state.currentModule);
+  else $('#quotaBar').classList.add('hidden');
+}
+
+async function aiQuotaInfo(m) {
+  if (!state.user) return;
+  const q = await api('/api/search/ai/quota?module=' + m);
+  const bar = $('#quotaBar');
+  bar.classList.remove('hidden');
+  const color = q.available ? '#0e7c3a' : '#c0392b';
+  bar.innerHTML = `<b>Buscar con IA</b> · ${state.catalog.modules[m]} — cuota diaria: <b style="color:${color}">${q.remaining}/${q.daily_limit} disponibles</b> ${q.available ? '' : ' · No disponible hasta mañana'}`;
+  $('#aiToggle').className = 'btn btn-ai ' + (q.available ? (state.aiOn ? 'on' : 'off') : 'na');
+}
+
+async function doAiSearch(q) {
+  const m = state.currentModule || 'compra_venta';
+  const v = $('#view');
+  v.innerHTML = '<p class="muted">Interpretando tu necesidad con IA…</p>';
+  try {
+    const data = await api('/api/search/ai', { method: 'POST', body: JSON.stringify({ module: m, query: q }) });
+    sessionStorage.setItem('lastAi', JSON.stringify(data));
+    location.hash = '#/search';
+    renderAi(data);
+  } catch (e) {
+    if (e.status === 429) { alert(e.message); aiQuotaInfo(m); viewModule(m); }
+    else err(e);
+  }
+}
+
+function renderAi(data) {
+  const p = data.interpretation;
+  const names = state.catalog.modules;
+  $('#view').innerHTML = `<h1>Buscar con IA — ${names[p.raw_query ? state.currentModule : state.currentModule] || ''}</h1>
+   <div class="panel"><b>He identificado:</b>
+     ${p.brands.length ? `marca/modelo ${p.brands.map(b => `<span class="tag">${esc(b)}</span>`).join('')}` : ''}
+     ${p.budget_max ? `<span class="tag">presupuesto máximo ${fmt(p.budget_max)}</span>` : ''}
+     ${p.location ? `<span class="tag">ubicación ${esc(p.location)}</span>` : ''}
+     ${p.condition ? `<span class="tag">estado: ${p.condition}</span>` : ''}
+     ${p.rental ? '<span class="tag">alquiler</span>' : ''}
+     ${p.exclude_parts ? '<span class="tag">excluye piezas/repuestos (solo producto completo)</span>' : ''}
+     <div class="quota-bar" style="margin-top:8px;border:none;background:#fff8e1">Cuota restante hoy: ${data.quota.remaining}/${data.quota.daily_limit}</div>
+   </div>
+   <div class="${data.relaxed ? 'warnbox' : 'explain'}">${esc(data.note)}</div>
+   ${data.results.length ? `<div class="grid">${data.results.map(r => {
+      if (r.listing && r.explanation) return matchCard(r);
+      return card(r);
+   }).join('')}</div>` : '<p class="muted">Ninguna oferta cumple las condiciones obligatorias. Se ha registrado como demanda no cubierta: los vendedores recibirán esta oportunidad.</p>'}`;
+}
+
+function matchCard(r) {
+  const l = r.listing;
+  return `<div class="card" onclick="listingModal(${l.id})">
+    <div class="ph">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[l.module] || '📦'}</div>
+    <div class="body"><div class="title">${esc(l.title)}</div>
+      <div class="matchbar"><i style="width:${Math.round(r.score * 100)}%"></i></div>
+      <div class="meta">Compatibilidad ${Math.round(r.score * 100)}% · ${esc(l.city || '')} · ${fmt(l.price)}</div>
+      <div class="explain">${r.explanation.slice(0, 3).map(e => '✓ ' + esc(e)).join('<br>')}</div>
+    </div></div>`;
+}
+
+/* ---------- Publicar (5.2) ---------- */
+async function viewPublish(preModule) {
+  if (!state.user) return authModal('register');
+  const cat = state.catalog;
+  const m = preModule || 'compra_venta';
+  const v = $('#view');
+  v.innerHTML = `<h1>Publicar</h1>
+  <div class="panel">
+    <label>Módulo</label><select id="f_module" onchange="publishCats()">${Object.keys(cat.modules).map(k => `<option value="${k}" ${k === m ? 'selected' : ''}>${cat.modules[k]}</option>`).join('')}</select>
+    <label>Categoría</label><select id="f_category"></select>
+    <label id="lt_label">Tipo</label><select id="f_type"></select>
+    <label>Título</label><input id="f_title" placeholder="Ej: Toyota Hilux 2019 en buen estado">
+    <label>Descripción</label><textarea id="f_desc" rows="3" placeholder="Describe características, estado, marca, modelo…"></textarea>
+    <label>Precio (FCFA)</label><input id="f_price" type="number" min="0">
+    <label>Ubicación</label><select id="f_city">${cat.cities.map(c => `<option>${c}</option>`).join('')}</select>
+    <label id="brandlabel">Marca</label><input id="f_brand" placeholder="Opcional (vehículos, teléfonos…)">
+    <label>Modelo</label><input id="f_model" placeholder="Opcional">
+    <label>Estado</label><select id="f_cond"><option value="">—</option><option value="nuevo">Nuevo</option><option value="usado">Usado</option><option value="buen_estado">Buen estado</option></select>
+    <label>Fotografías (según tu plan)</label><input id="f_photos_files" type="file" accept="image/jpeg,image/png,image/webp" multiple onchange="uploadPhotos(this)">
+    <div id="photosPreview" class="muted">Sin fotos subidas todavía.</div>
+    <label>Fotografías por URL (opcional)</label><input id="f_photos" placeholder="url1, url2">
+    <label>Etiquetas (sinónimos locales, separadas por comas)</label><input id="f_tags" placeholder="ej: celular, telefono, smartphone">
+    <div class="row" style="margin-top:14px"><button class="btn2" onclick="submitListing()">Publicar</button>
+    <span class="muted" id="planHint"></span></div>
+  </div>`;
+  publishCats();
+  const plan = cat.plans.find(p => p.key === state.user.plan);
+  $('#planHint').textContent = `Plan ${plan.name}: ${plan.photos_per_listing} fotos/publicación, ${plan.active_listings} activas, ${plan.shops} Tienda(s)`;
+}
+
+const _uploadedPhotoURLs = [];
+
+async function uploadPhotos(input) {
+  if (!input.files || !input.files.length) return;
+  for (const f of input.files) {
+    const fd = new FormData();
+    fd.append('file', f);
+    try {
+      const r = await fetch('/api/uploads', { method: 'POST', headers: { Authorization: 'Bearer ' + state.token }, body: fd });
+      if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || ('Error ' + r.status)); }
+      const data = await r.json();
+      _uploadedPhotoURLs.push(data.url);
+      $('#photosPreview').innerHTML = 'Subidas: ' + _uploadedPhotoURLs.length + ' foto(s) ✓';
+    } catch (e) { alert('No se pudo subir ' + f.name + ': ' + e.message); }
+  }
+  input.value = '';
+}
+
+async function publishCats() {
+  const m = $('#f_module').value;
+  $('#f_category').innerHTML = state.catalog.categories[m].map(c => `<option>${esc(c)}</option>`).join('');
+  $('#f_type').innerHTML = state.catalog.listing_types[m].map(t => `<option value="${t}">${t === 'venta' ? 'Venta' : t === 'alquiler' ? 'Alquiler' : 'Oferta de servicio'}</option>`).join('');
+}
+
+async function submitListing() {
+  try {
+    const body = {
+      module: $('#f_module').value, category: $('#f_category').value, listing_type: $('#f_type').value,
+      title: $('#f_title').value, description: $('#f_desc').value,
+      price: parseFloat($('#f_price').value) || null, city: $('#f_city').value,
+      photos: [..._uploadedPhotoURLs, ...$('#f_photos').value.split(',').map(s => s.trim()).filter(Boolean)],
+      tags: $('#f_tags').value.split(',').map(s => s.trim()).filter(Boolean),
+      brand: $('#f_brand').value || null, model: $('#f_model').value || null, condition: $('#f_cond').value || null,
+    };
+    const data = await api('/api/listings', { method: 'POST', body: JSON.stringify(body) });
+    alert(`Publicación creada. El sistema detectó ${data.instant_matches.length} necesidad(es) compatible(s) al instante.`);
+    go('module', body.module);
+  } catch (e) { err(e); }
+}
+
+/* ---------- Detalle de publicación ---------- */
+async function listingModal(id) {
+  try {
+    const l = await api('/api/listings/' + id);
+    const mine = state.user && state.user.id === l.owner_id;
+    openModal(`<h2>${esc(l.title)} ${l.promoted ? '<span class="tag">Promocionada</span>' : ''} ${l.is_publicidad ? '<span class="tag ad">Publicidad</span>' : ''}</h2>
+      <p class="muted">${state.catalog.modules[l.module]} · ${esc(l.category)} · ${esc(l.city)} · ${esc(l.status)}</p>
+      <p style="font-size:1.4rem;color:var(--green);font-weight:800">${fmt(l.price)}${l.listing_type === 'alquiler' ? ' /mes' : ''}</p>
+      <p>${esc(l.description)}</p>
+      ${l.brand ? `<p><b>Marca:</b> ${esc(l.brand)} ${l.model ? '· <b>Modelo:</b> ' + esc(l.model) : ''} ${l.condition ? '· <b>Estado:</b> ' + esc(l.condition) : ''}</p>` : ''}
+      ${l.shop ? `<p>🏪 Tienda: <b>${esc(l.shop.name)}</b></p>` : ''}
+      <p class="muted">👤 Vendedor: ${esc(l.seller.name)} · 📍 ${esc(l.seller.city)} · <b>Teléfono protegido</b> (${esc(l.seller.phone_hidden ? 'no visible públicamente' : '')})</p>
+      <div class="row" style="margin-top:14px">
+        ${mine ? `
+          <button class="btn2 sec" onclick="listingAction(${id},'promocionar')">Promocionar (1.000 FCFA/7 días)</button>
+          <button class="btn2 sec" onclick="listingStats(${id})">Ver estadísticas</button>
+          <button class="btn2 sec" onclick="listingAction(${id},'pausar')">Pausar</button>
+          <button class="btn2 sec" onclick="listingAction(${id},'reactivar')">Reactivar</button>
+          <button class="btn2 warn" onclick="listingAction(${id},'eliminar')">Eliminar</button>
+        ` : state.user ? `
+          <button class="btn2" onclick="favorite(${id},this)">☆ Favoritos</button>
+          <button class="btn2" onclick="contactSeller(${l.owner_id},${id})">Contactar / Enviar mensaje</button>
+        ` : `<button class="btn2" onclick="authModal('login')">Entrar para contactar</button>`}
+      </div>`);
+    if (mine) $('#modalCard').insertAdjacentHTML('beforeend', '<p class="muted" style="margin-top:10px">Las promociones no alteran la compatibilidad del matching.</p>');
+  } catch (e) { err(e); }
+}
+
+async function favorite(id, btn) {
+  try { const r = await api(`/api/listings/${id}/favorite`, { method: 'POST' }); btn.textContent = r.favorite ? '★ Favoritos' : '☆ Favoritos'; }
+  catch (e) { err(e); }
+}
+
+async function listingAction(id, action) {
+  try {
+    const r = await api(`/api/listings/${id}/action`, { method: 'POST', body: JSON.stringify({ action }) });
+    if (action === 'promocionar') alert(`Promoción activa hasta ${new Date(r.promoted_until).toLocaleDateString()} · Cobro ${fmt(r.price)} · Saldo: ${fmt(r.balance)}`);
+    else alert('Hecho: ' + r.status);
+    closeModal(); route();
+  } catch (e) { err(e); }
+}
+
+async function listingStats(id) {
+  try {
+    const s = await api(`/api/listings/${id}/stats`);
+    openModal(`<h2>Estadísticas</h2><table><tr><th>Vistas</th><th>Clics</th><th>Favoritos</th><th>Contactos</th><th>CTR</th></tr>
+      <tr><td>${s.views}</td><td>${s.clicks}</td><td>${s.favorites}</td><td>${s.contacts}</td><td>${(s.ctr * 100).toFixed(1)}%</td></tr></table>`);
+  } catch (e) { err(e); }
+}
+
+async function contactSeller(sellerId, listingId) {
+  try {
+    const r = await api('/api/chat/conversations', { method: 'POST', body: JSON.stringify({ with_user_id: sellerId, listing_id: listingId }) });
+    state.conv = r.conversation_id;
+    go('chat');
+  } catch (e) { err(e); }
+}
+
+/* ---------- Necesidades de compra / solicitar ofertas (5.3) ---------- */
+async function viewNeeds() {
+  const v = $('#view');
+  if (!state.user) { v.innerHTML = needForm(); return; }
+  const [mine, notif] = await Promise.all([api('/api/needs'), api('/api/notifications')]);
+  v.innerHTML = `<h1>Necesidades de compra y solicitudes de ofertas</h1>
+    ${needForm()}
+    <h2>Mis solicitudes (${mine.results.length})</h2>
+    ${mine.results.map(n => `<div class="panel">
+      <b>${esc(n.title)}</b> <span class="tag">${state.catalog.modules[n.module]}</span> <span class="tag">${n.status}</span>
+      <div class="muted">${n.city ? '📍 ' + esc(n.city) + ' · ' : ''}${n.budget_max ? 'hasta ' + fmt(n.budget_max) : ''} · ${n.wanted_offers} propuestas solicitadas</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn2" onclick="requestOffers(${n.id})">Solicitar ofertas</button>
+        <button class="btn2 sec" onclick="needMatches(${n.id})">Ver coincidencias</button>
+        <button class="btn2 warn" onclick="closeNeed(${n.id})">Cerrar</button>
+      </div></div>`).join('') || '<p class="muted">No tienes solicitudes todavía.</p>'}
+    <h2>Notificaciones (${notif.unread} sin leer)</h2>
+    ${notif.results.slice(0, 8).map(n => `<div class="panel" style="padding:10px 14px"><b>${esc(n.title)}</b> <span class="muted">${new Date(n.created_at).toLocaleString()}</span><br><span class="muted">${esc(n.body)}</span></div>`).join('')}
+    <button class="btn2 sec" onclick="api('/api/notifications/read',{method:'POST'}).then(route)">Marcar todo como leído</button>`;
+}
+
+function needForm() {
+  const cat = state.catalog;
+  return `<div class="panel"><h3>Solicitar ofertas: describe lo que buscas</h3>
+    <label>Módulo</label><select id="n_module" onchange="needCats()">${Object.keys(cat.modules).map(k => `<option value="${k}">${cat.modules[k]}</option>`).join('')}</select>
+    <label>Categoría</label><select id="n_category"></select>
+    <label>Tipo</label><select id="n_type"><option value="venta">Comprar (venta)</option><option value="alquiler">Alquilar</option><option value="oferta_servicio">Contratar un servicio</option></select>
+    <label>¿Qué necesitas?</label><input id="n_title" placeholder="Ej: Busco una Toyota Hilux en buen estado en Bata">
+    <label>Detalles y condiciones importantes</label><textarea id="n_desc" rows="2"></textarea>
+    <div class="row"><div style="flex:1;min-width:140px"><label>Presupuesto máximo (FCFA)</label><input id="n_bmax" type="number"></div>
+    <div style="flex:1;min-width:140px"><label>Presupuesto mínimo</label><input id="n_bmin" type="number"></div>
+    <div style="flex:1;min-width:140px"><label>Ubicación</label><select id="n_city"><option value="">Cualquiera</option>${cat.cities.map(c => `<option>${c}</option>`).join('')}</select></div>
+    <div style="flex:1;min-width:140px"><label>Propuestas deseadas</label><input id="n_offers" type="number" value="3" min="1" max="10"></div></div>
+    <label>Marca / Modelo (opcional)</label><div class="row"><input id="n_brand" placeholder="Marca"><input id="n_model" placeholder="Modelo"></div>
+    <div class="row" style="margin-top:12px"><button class="btn2" onclick="submitNeed()">Registrar necesidad y buscar coincidencias</button></div>
+  </div>`;
+}
+
+async function needCats() { $('#n_category').innerHTML = '<option value="">Cualquiera</option>' + state.catalog.categories[$('#n_module').value].map(c => `<option>${esc(c)}</option>`).join(''); }
+
+async function submitNeed() {
+  if (!state.user) return authModal('login');
+  try {
+    const body = {
+      module: $('#n_module').value, category: $('#n_category').value || null, listing_type: $('#n_type').value,
+      title: $('#n_title').value, description: $('#n_desc').value,
+      budget_max: parseFloat($('#n_bmax').value) || null, budget_min: parseFloat($('#n_bmin').value) || null,
+      city: $('#n_city').value || null, any_city: !$('#n_city').value, any_category: !$('#n_category').value,
+      brand: $('#n_brand').value || null, model: $('#n_model').value || null,
+      wanted_offers: parseInt($('#n_offers').value) || 3,
+      complete_vehicle: $('#n_module').value === 'vehiculos',
+    };
+    const r = await api('/api/needs', { method: 'POST', body: JSON.stringify(body) });
+    const unc = r.uncovered_demand;
+    let msg = `Necesidad registrada. Coincidencias válidas inmediatas: ${r.instant_matches.length}.\n`;
+    msg += unc.uncovered ? `⚠️ Demanda no cubierta (${unc.compatible_offers} ofertas compatibles): el sistema generará oportunidades para vendedores.` : 'La demanda está razonablemente cubierta.';
+    alert(msg);
+    viewNeeds();
+  } catch (e) { err(e); }
+}
+
+async function requestOffers(id) {
+  try {
+    const r = await api(`/api/needs/${id}/request-offers`, { method: 'POST' });
+    openModal(`<h2>Ofertas recibidas</h2><p class="muted">${esc(r.note)}</p>
+      ${r.offers.length ? r.offers.map(o => matchCard(o)).join('') : '<p class="muted">Todavía no hay ofertas compatibles. Tu necesidad está registrada como demanda: los vendedores con ofertas compatibles recibirán una alerta.</p>'}`);
+  } catch (e) { err(e); }
+}
+
+async function needMatches(id) {
+  try {
+    const r = await api(`/api/needs/${id}/matches`);
+    openModal(`<h2>Coincidencias válidas (Ver coincidencia)</h2>
+      ${r.results.length ? r.results.map(o => matchCard(o)).join('') : '<p class="muted">Sin coincidencias válidas todavía.</p>'}`);
+  } catch (e) { err(e); }
+}
+
+async function needModal(id) {
+  if (!state.user) return authModal('login');
+  const r = await api('/api/needs');
+  const n = r.results.find(x => x.id === id);
+  if (!n) { alert('Esta necesidad pertenece a otro usuario. Registra la tuya desde Solicitudes.'); return; }
+  openModal(`<h2>${esc(n.title)}</h2><p class="muted">${state.catalog.modules[n.module]} · ${esc(n.city || 'cualquier ubicación')} · hasta ${fmt(n.budget_max)}</p><p>${esc(n.description)}</p>`);
+}
+
+async function closeNeed(id) { await api('/api/needs/' + id, { method: 'DELETE' }); viewNeeds(); }
+
+/* ---------- Chat (5.5) ---------- */
+async function viewChat() {
+  const v = $('#view');
+  if (!state.user) { v.innerHTML = '<h1>Chat</h1><p class="muted">Inicia sesión para ver tus conversaciones. El chat funciona sin habilitar llamadas y sin archivos adjuntos.</p>'; return; }
+  const r = await api('/api/chat/conversations');
+  v.innerHTML = `<h1>Mis conversaciones</h1>
+   <div class="grid" style="grid-template-columns:1fr 2fr">
+    <div class="panel">${r.results.map(c => `<div style="padding:8px 0;border-bottom:1px solid #eef2f4;cursor:pointer" onclick="openConv(${c.id},'${esc(c.with_name)}')">
+      <b>${esc(c.with_name)}</b><br><span class="muted">${c.listing_title ? 're: ' + esc(c.listing_title) : ''}<br>${esc(c.last_message || '')}</span></div>`).join('') || '<p class="muted">Sin conversaciones. Contacta a un vendedor desde una publicación.</p>'}</div>
+    <div class="panel" id="convPanel"><p class="muted">Selecciona una conversación.</p></div>
+   </div>`;
+}
+
+async function openConv(id, name) {
+  state.conv = id;
+  const r = await api(`/api/chat/conversations/${id}/messages`);
+  const me = state.user.id;
+  $('#convPanel').innerHTML = `<h3>Chat con ${esc(name)} <span class="muted">(dentro de ViMarket, sin archivos adjuntos)</span></h3>
+    <div class="chatwrap" id="msgs">${r.results.map(m => `<div class="msg ${m.sender_id === me ? 'me' : 'them'}">${esc(m.body)}</div>`).join('')}</div>
+    <div class="row" style="margin-top:10px"><input id="msgInput" placeholder="Escribe un mensaje…" onkeydown="if(event.key==='Enter')sendMsg()">
+    <button class="btn2" onclick="sendMsg()">Enviar</button></div>`;
+  const w = $('#msgs'); w.scrollTop = w.scrollHeight;
+}
+
+async function sendMsg() {
+  const body = $('#msgInput').value.trim();
+  if (!body || !state.conv) return;
+  await api(`/api/chat/conversations/${state.conv}/messages`, { method: 'POST', body: JSON.stringify({ body }) });
+  openConv(state.conv, $('#convPanel h3').textContent.replace('Chat con ', '').split(' ')[0]);
+}
+
+/* ---------- Cuenta (9.6) ---------- */
+async function viewAccount() {
+  const v = $('#view');
+  if (!state.user) return authModal('login');
+  const u = state.user;
+  const [favs, shops, opps] = await Promise.all([api('/api/favorites'), api('/api/my/shops'), api('/api/opportunities')]);
+  v.innerHTML = `<h1>Mi cuenta</h1>
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
+   <div class="panel"><h3>👤 Datos personales</h3>
+     <p><b>${esc(u.name)}</b> (${esc(u.email)})</p>
+     <p class="muted">Tipo: ${u.user_type} · Ciudad: ${esc(u.city)}</p>
+     <p>Teléfono: ${esc(u.phone || '—')} ${u.phone_verified ? '✅ verificado' : '⚠️ sin verificar <button class="btn2 sec" onclick="verifyPhone()">Verificar</button>'}</p>
+     <h3 style="margin-top:14px">Consentimientos</h3>
+     <label><input type="checkbox" id="c_opp" ${u.consent_opportunities ? 'checked' : ''} onchange="setConsent()"> Recibir oportunidades comerciales</label>
+     <label><input type="checkbox" id="c_camp" ${u.consent_campaigns ? 'checked' : ''} onchange="setConsent()"> Participar en campañas de clientes potenciales (anónimo)</label>
+     <div class="row" style="margin-top:10px"><button class="btn2 sec" onclick="logout()">Cerrar sesión</button></div>
+   </div>
+   <div class="panel"><h3>💳 Mi plan</h3>
+     <p>Plan actual: <b>${u.plan}</b>${u.plan_expires ? ' · vence ' + new Date(u.plan_expires).toLocaleDateString() : ''}</p>
+     <p>Saldo interno: <b>${fmt(u.balance)}</b> <span class="muted">(solo para servicios ViMarket; sin métodos de pago)</span></p>
+     <div class="row"><input id="creditAmt" type="number" placeholder="Recarga demo (FCFA)" style="max-width:180px"><button class="btn2 sec" onclick="credit()">Recargar</button></div>
+     <table><tr><th>Plan</th><th>Mensual</th><th>Anual</th><th>Tiendas</th><th>Inteligencia</th></tr>
+     ${state.catalog.plans.map(p => `<tr><td>${p.name}${p.key === u.plan ? ' ✅' : ''}</td><td>${fmt(p.price_monthly)}</td><td>${fmt(p.price_annual)}</td><td>${p.shops}</td><td>${p.market_intelligence || '—'}</td>
+       <td><button class="btn2 sec" onclick="subscribe('${p.key}')">${p.key === u.plan ? 'Renovar' : 'Cambiar'}</button></td></tr>`).join('')}</table>
+   </div>
+   <div class="panel"><h3>🏪 Mis Tiendas (${shops.results.length}/${shops.max_shops})</h3>
+     ${shops.results.map(s => `<p><b>${esc(s.name)}</b> · ${state.catalog.modules[s.module]} · ${s.stats.active} activas · ${s.stats.views} vistas
+       <button class="btn2 sec" onclick="shopModal(${s.id})">Ver Tienda</button></p>`).join('')}
+     <div class="row" style="margin-top:8px"><input id="shopName" placeholder="Nombre comercial" style="max-width:170px">
+     <select id="shopModule" style="max-width:170px">${Object.entries(state.catalog.modules).map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select>
+     <button class="btn2" onclick="createShop()">Crear Tienda</button></div>
+     ${shops.same_module_only ? '<p class="muted">Tu plan permite Tiendas solo dentro del mismo módulo.</p>' : ''}
+   </div>
+   <div class="panel"><h3>⭐ Mis favoritos (${favs.results.length})</h3>
+     ${favs.results.slice(0, 6).map(l => `<p style="cursor:pointer" onclick="listingModal(${l.id})">· ${esc(l.title)} — ${fmt(l.price)}</p>`).join('') || '<p class="muted">Sin favoritos.</p>'}
+   </div>
+   <div class="panel"><h3>💡 Oportunidades recibidas (${opps.results.length})</h3>
+     ${opps.results.slice(0, 6).map(o => `<p>· <b>${esc(o.type)}</b>: <span class="muted">${esc((o.payload && (o.payload.need_title || o.payload.category)) || JSON.stringify(o.payload).slice(0, 90))}</span></p>`).join('') || '<p class="muted">El sistema trabaja cada día para traerte oportunidades.</p>'}
+     <button class="btn2 sec" onclick="runOpportunities()">Ejecutar ciclo de oportunidades ahora</button>
+   </div>
+   <div class="panel"><h3>📊 Área comercial</h3>
+     <p class="muted">Promociones, banners, posiciones patrocinadas, campañas de clientes potenciales e Inteligencia de Mercado.</p>
+     <div class="row" style="margin-top:8px"><button class="btn2" onclick="go('commercial')">Abrir área comercial</button>
+     <button class="btn2 sec" onclick="viewIntelligence()">Inteligencia de Mercado</button></div>
+   </div>
+  </div>`;
+}
+
+async function setConsent() {
+  const u = await api('/api/auth/consent', { method: 'POST', body: JSON.stringify({ consent_opportunities: $('#c_opp').checked, consent_campaigns: $('#c_camp').checked }) });
+  state.user = u.user;
+  alert('Consentimientos actualizados. Las oportunidades y campañas respetan siempre tu consentimiento.');
+}
+
+async function verifyPhone() {
+  const code = prompt('Código de verificación (demo: 1234):');
+  if (!code) return;
+  try { await api('/api/auth/verify-phone', { method: 'POST', body: JSON.stringify({ code }) }); state.user.phone_verified = true; alert('Teléfono verificado. Condición necesaria para habilitar llamadas.'); viewAccount(); }
+  catch (e) { err(e); }
+}
+
+async function credit() {
+  try { const r = await api('/api/wallet/credit?amount=' + ($('#creditAmt').value || 10000), { method: 'POST' }); state.user.balance = r.balance; renderUserbox(); viewAccount(); }
+  catch (e) { err(e); }
+}
+
+async function subscribe(plan) {
+  try {
+    const r = await api('/api/subscription', { method: 'POST', body: JSON.stringify({ plan, period: 'mensual' }) });
+    state.user = await api('/api/auth/me');
+    alert(`Plan ${r.plan} activo. Precio: ${fmt(r.price)} · Saldo: ${fmt(r.balance)}`);
+    renderUserbox(); viewAccount();
+  } catch (e) { err(e); }
+}
+
+async function createShop() {
+  try {
+    const r = await api('/api/shops', { method: 'POST', body: JSON.stringify({ name: $('#shopName').value || 'Mi Tienda', module: $('#shopModule').value }) });
+    alert('Tienda creada (plan ' + r.plan + ').');
+    viewAccount();
+  } catch (e) { err(e); }
+}
+
+async function shopModal(id) {
+  const s = await api('/api/shops/' + id);
+  openModal(`<h2>🏪 ${esc(s.name)}</h2><p class="muted">${state.catalog.modules[s.module]} · ${esc(s.owner_city || '')}</p>
+    <p>${esc(s.description)}</p><p class="muted">${esc(s.contact_info)}</p>
+    <div class="grid">${s.publications.map(l => card(l)).join('')}</div>`);
+}
+
+async function runOpportunities() {
+  try {
+    const r = await api('/api/opportunities/run', { method: 'POST' });
+    alert(`Ciclo de oportunidades ejecutado: ${r.opportunities_created} nuevas oportunidades distribuidas con equidad y privacidad.\nDemanda no cubierta detectada: ${r.uncovered_demand.length}`);
+    viewAccount();
+  } catch (e) { err(e); }
+}
+
+/* ---------- Área comercial (7 y 8) ---------- */
+async function viewCommercial() {
+  const v = $('#view');
+  if (!state.user) return authModal('login');
+  const [mine, promos, banners, spons, camps, leads] = await Promise.all([
+    api('/api/listings?owner_id=' + state.user.id), api('/api/promotions'), api('/api/my/banners'),
+    api('/api/my/sponsored'), api('/api/campaigns'), api('/api/leads/steps')]);
+  const myIds = mine.results.map(l => l.id);
+  v.innerHTML = `<h1>Área comercial</h1>
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+   <div class="panel"><h3>📣 Publicaciones promocionadas</h3>
+    <p class="muted">${fmt(state.catalog.promotion.price)} por publicación durante ${state.catalog.promotion.days} días. Semanales según plan. Siempre identificadas como promocionadas; no alteran la compatibilidad.</p>
+    <label>Selecciona la publicación</label>
+    <select id="promoListing">${mine.results.map(l => `<option value="${l.id}">${esc(l.title)} ${l.promoted ? '(ya promocionada)' : ''}</option>`).join('')}</select>
+    <div class="row" style="margin-top:10px"><button class="btn2" onclick="promoSelected()">Promocionar</button>
+    <span class="muted">${promos.results.length} contratación(es)</span></div>
+   </div>
+   <div class="panel"><h3>🖼️ Banners publicitarios</h3>
+    <p class="muted">Inicio: ${fmt(state.catalog.banners.inicio)}/semana · Módulo: ${fmt(state.catalog.banners.modulo)}/semana. Identificados como publicidad.</p>
+    <div class="row"><select id="bnSpace"><option value="inicio">Inicio</option><option value="modulo">Módulo</option></select>
+    <select id="bnModule">${Object.entries(state.catalog.modules).map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></div>
+    <label>Contenido (URL o texto)</label><input id="bnUrl">
+    <div class="row" style="margin-top:8px"><button class="btn2" onclick="buyBanner()">Contratar banner</button>
+    <span class="muted">${banners.results.length} activo(s)</span></div>
+   </div>
+   <div class="panel"><h3>📍 Publicidad patrocinada</h3>
+    <p class="muted">Máximo 4 posiciones: ${Object.entries(state.catalog.sponsored_positions).map(([k, p]) => k + ' ' + fmt(p)).join(' · ')} (semana).</p>
+    <div class="row"><select id="spPos">${Object.keys(state.catalog.sponsored_positions).map(k => `<option>${k}</option>`).join('')}</select>
+    <select id="spListing">${mine.results.map(l => `<option value="${l.id}">${esc(l.title)}</option>`).join('')}</select>
+    <button class="btn2" onclick="buySponsored()">Patrocinar</button></div>
+    <p class="muted" style="margin-top:6px">${spons.results.length} posición(es) contratada(s).</p>
+   </div>
+   <div class="panel"><h3>🎯 Campañas de clientes potenciales</h3>
+    <p class="muted">Flujo de ${leads.steps.length} pasos: ${leads.steps.slice(0, 4).join(' → ')}… Máx. 3 productos. Con consentimiento y privacidad: nunca se venden bases de datos.</p>
+    <label>Productos (hasta 3): mantén Ctrl/Cmd para varios</label>
+    <select id="leadProducts" multiple size="4">${mine.results.map(l => `<option value="${l.id}">${esc(l.title)}</option>`).join('')}</select>
+    <label>Paquete</label>
+    <select id="leadPkg"><option value="50">50 clientes potenciales</option><option value="150">150</option><option value="700">700</option><option value="100">100 (multi-producto)</option><option value="500">500 (multi-producto)</option></select>
+    <div class="row" style="margin-top:8px"><button class="btn2 sec" onclick="leadPreview()">Revisar precio y criterios</button>
+    <button class="btn2" onclick="leadLaunch()">Lanzar Oferta</button></div>
+    <div id="leadPreviewBox"></div>
+    <h3 style="margin-top:12px">Mis campañas (${camps.results.length})</h3>
+    ${camps.results.map(c => `<p>#${c.id} · ${c.package_size} contactos · ${fmt(c.price)} · <b>${c.status}</b> · alcanzados: ${(c.results && c.results.clientes_potenciales_alcanzados) || 0}
+      <button class="btn2 sec" onclick="campaignAction(${c.id},'pausar')">Pausar</button>
+      <button class="btn2 sec" onclick="campaignAction(${c.id},'reanudar')">Reanudar</button>
+      <button class="btn2 warn" onclick="campaignAction(${c.id},'eliminar')">Eliminar</button></p>`).join('')}
+   </div>
+  </div>`;
+}
+
+async function promoSelected() {
+  try { const id = $('#promoListing').value; await listingAction(id, 'promocionar'); } catch (e) { err(e); }
+}
+
+async function buyBanner() {
+  try {
+    const space = $('#bnSpace').value;
+    const r = await api('/api/banners', { method: 'POST', body: JSON.stringify({ space, module: space === 'modulo' ? $('#bnModule').value : null, content_url: $('#bnUrl').value, title: 'Banner ' + state.user.name, weeks: 1 }) });
+    state.user.balance = r.balance; renderUserbox();
+    alert(`Banner contratado (${r.kind}). Precio: ${fmt(r.price)} · Saldo: ${fmt(r.balance)}`);
+  } catch (e) { err(e); }
+}
+
+async function buySponsored() {
+  try {
+    const r = await api('/api/sponsored', { method: 'POST', body: JSON.stringify({ position: $('#spPos').value, listing_id: parseInt($('#spListing').value), weeks: 1 }) });
+    state.user.balance = r.balance; renderUserbox();
+    alert(`Posición ${r.position} contratada (${r.kind}). Precio: ${fmt(r.price)}`);
+  } catch (e) { err(e); }
+}
+
+async function leadPreview() {
+  try {
+    const ids = [...$('#leadProducts').selectedOptions].map(o => parseInt(o.value));
+    const r = await api('/api/leads/preview', { method: 'POST', body: JSON.stringify({ product_ids: ids, package_size: parseInt($('#leadPkg').value) }) });
+    $('#leadPreviewBox').innerHTML = `<div class="explain"><b>Precio: ${fmt(r.price)}</b> · ${r.package_size} clientes potenciales
+      <br>Criterios: ${r.criteria.map(c => '✓ ' + esc(c)).join(' · ')}<br><span class="muted">${esc(r.privacy)}</span></div>`;
+  } catch (e) { err(e); }
+}
+
+async function leadLaunch() {
+  try {
+    const ids = [...$('#leadProducts').selectedOptions].map(o => parseInt(o.value));
+    const r = await api('/api/leads/campaign', { method: 'POST', body: JSON.stringify({ product_ids: ids, package_size: parseInt($('#leadPkg').value) }) });
+    state.user.balance = r.balance; renderUserbox();
+    const res = r.campaign.results;
+    alert(`Campaña ejecutada (pasos 7-9).\nClientes potenciales alcanzados: ${res.clientes_potenciales_alcanzados}/${r.campaign.package_size}\nElegibles con consentimiento: ${res.elegibles_con_consentimiento}\nCandidatos evaluados: ${res.candidatos_evaluados}\nIdentidad siempre protegida. Paso 10: consulta resultados aquí.`);
+    viewCommercial();
+  } catch (e) { err(e); }
+}
+
+async function campaignAction(id, action) {
+  try { const r = await api(`/api/campaigns/${id}/action?action=${action}`, { method: 'POST' }); alert('Estado: ' + r.status + '\n' + r.note); viewCommercial(); }
+  catch (e) { err(e); }
+}
+
+/* ---------- Inteligencia de Mercado ---------- */
+async function viewIntelligence() {
+  try {
+    const data = await api('/api/intelligence');
+    if (!data.available) { openModal(`<h2>Inteligencia de Mercado</h2><p>${esc(data.message)}</p>`); return; }
+    const b = data.basica || {};
+    let html = `<h2>Inteligencia de Mercado — nivel ${data.level}</h2>
+      <div class="panel"><h3>Nivel Básica</h3>
+      <b>Términos más buscados:</b> ${(b.top_search_terms || []).map(([t, n]) => `<span class="tag">${esc(t)} (${n})</span>`).join('')}
+      <br><b>Demanda por categoría:</b> ${(b.demand_by_category || []).map(([t, n]) => `<span class="tag">${esc(t || '—')}: ${n}</span>`).join('')}</div>`;
+    const av = data.avanzada;
+    if (av) html += `<div class="panel"><h3>Nivel Avanzada</h3>
+      <b>Rangos de precio por categoría:</b><table><tr><th>Categoría</th><th>Mín</th><th>Media</th><th>Máx</th><th>Ofertas</th></tr>
+      ${Object.entries(av.price_stats_by_category || {}).slice(0, 8).map(([k, s]) => `<tr><td>${esc(k)}</td><td>${fmt(s.min)}</td><td>${fmt(s.avg)}</td><td>${fmt(s.max)}</td><td>${s.count}</td></tr>`).join('')}</table>
+      <b>Tendencia (búsquedas últimos días):</b> ${(av.trends.top_search_terms || []).slice(0, 5).map(([t, n]) => `<span class="tag">${esc(t)} (${n})</span>`).join('')}</div>`;
+    const bz = data.business;
+    if (bz) html += `<div class="panel"><h3>Nivel Business</h3>
+      <b>Demanda no cubierta (${bz.uncovered_demand_count}):</b> ${bz.uncovered_demand.slice(0, 5).map(u => `<div class="explain">${esc(u.need_title || '')} — ${u.compatible_offers} ofertas compatibles · ${u.demand_signals} señales</div>`).join('')}
+      <b>Huecos de mercado:</b> ${(bz.demand_gaps || []).map(g => `<span class="tag">${esc(g.category || '—')}: demanda ${g.demand} vs oferta ${g.supply}</span>`).join('')}
+      <p class="muted">${esc(bz.privacy_note)}</p></div>`;
+    openModal(html);
+  } catch (e) { err(e); }
+}
+
+/* ---------- Auth modal ---------- */
+function authModal(mode) {
+  if (mode === 'login') {
+    openModal(`<h2>Entrar en ViMarket</h2>
+      <label>Email</label><input id="a_email" type="email">
+      <label>Contraseña</label><input id="a_pass" type="password">
+      <div class="row" style="margin-top:12px"><button class="btn2" onclick="doLogin()">Entrar</button>
+      <button class="btn2 sec" onclick="authModal('register')">Crear cuenta</button></div>
+      <p class="muted" style="margin-top:10px">Demo: vendedor@vimarket.gq / demo1234</p>`);
+  } else {
+    openModal(`<h2>Crear cuenta</h2>
+      <div class="row"><div style="flex:1"><label>Nombre</label><input id="a_name"></div>
+      <div style="flex:1"><label>Ciudad</label><select id="a_city">${state.catalog.cities.map(c => `<option>${c}</option>`).join('')}</select></div></div>
+      <label>Email</label><input id="a_email" type="email">
+      <label>Contraseña (mín. 6)</label><input id="a_pass" type="password">
+      <label>Teléfono</label><input id="a_phone" placeholder="Opcional; verifica luego para habilitar llamadas">
+      <label>Perfil</label><select id="a_type"><option value="particular">Particular</option><option value="comerciante">Comerciante / Empresa</option><option value="profesional">Profesional independiente</option></select>
+      <div class="row" style="margin-top:12px"><button class="btn2" onclick="doRegister()">Crear cuenta</button>
+      <button class="btn2 sec" onclick="authModal('login')">Ya tengo cuenta</button></div>`);
+  }
+}
+
+async function doLogin() {
+  try {
+    const r = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: $('#a_email').value, password: $('#a_pass').value }) });
+    state.token = r.token; state.user = r.user; localStorage.setItem('token', r.token);
+    closeModal(); renderUserbox(); go('home');
+  } catch (e) { err(e); }
+}
+
+async function doRegister() {
+  try {
+    const r = await api('/api/auth/register', { method: 'POST', body: JSON.stringify({
+      email: $('#a_email').value, password: $('#a_pass').value, name: $('#a_name').value,
+      city: $('#a_city').value, phone: $('#a_phone').value, user_type: $('#a_type').value }) });
+    state.token = r.token; state.user = r.user; localStorage.setItem('token', r.token);
+    closeModal(); renderUserbox(); go('home');
+    alert('Cuenta creada. Bienvenido a ViMarket: encuentra, conecta y descubre oportunidades.');
+  } catch (e) { err(e); }
+}
+
+/* ---------- Modal helpers ---------- */
+function openModal(html) { $('#modalCard').innerHTML = '<button class="modal-close" onclick="closeModal()">✕</button>' + html; $('#modal').classList.remove('hidden'); }
+function closeModal() { $('#modal') && $('#modal').classList.add('hidden'); }
+
+init();

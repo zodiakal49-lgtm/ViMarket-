@@ -1,0 +1,292 @@
+"""Monetización y contrataciones (documento: secciones 7 y 8).
+
+Fuentes de ingresos: (1) Suscripciones, (2) Publicaciones promocionadas,
+(3) Banners publicitarios, (4) Posiciones patrocinadas (máximo 4),
+(5) Campañas de clientes potenciales + Inteligencia de Mercado.
+
+- Sin comisiones por ventas entre usuarios, sin escrow, sin pagos entre
+  compradores y vendedores, sin compra/revenda (documento 12 y 17).
+- El saldo es interno de la plataforma para contratar servicios de ViMarket;
+  no existen métodos de pago externos ni cobros a terceros.
+- Principio de selección: no se contrata una promoción sin seleccionar primero
+  la publicación / el espacio / el contenido.
+- Administración de contrataciones: editar, pausar, reanudar, eliminar,
+  consultar y crear nueva. Los cambios no modifican retroactivamente una
+  contratación ya ejecutada ni producen cargos no confirmados.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from . import analytics
+from .catalog import (
+    BANNER_PRICES, LEAD_CAMPAIGN_PACKAGES, PROMOTION_DAYS, PROMOTION_PRICE,
+    SPONSORED_POSITIONS,
+)
+
+
+# ---------------------------------------------------------------------------
+# Saldo y cargos (interno, sin métodos de pago)
+# ---------------------------------------------------------------------------
+
+def balance_of(user: dict) -> int:
+    return int(user.get("balance", 0))
+
+
+def charge(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
+    """Cobro confirmado sobre el saldo interno. Solo carga si hay saldo."""
+    current = balance_of(user)
+    if current < amount:
+        return {"ok": False, "reason": f"Saldo insuficiente ({current} FCFA disponibles, {amount} FCFA requeridos).", "balance": current}
+    user["balance"] = current - amount
+    entry = {
+        "user_id": user.get("id"),
+        "amount": -amount,
+        "concept": concept,
+        "balance_after": user["balance"],
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "confirmed": True,
+    }
+    ledger.append(entry)
+    return {"ok": True, "balance": user["balance"], "entry": entry}
+
+
+def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
+    user["balance"] = balance_of(user) + int(amount)
+    entry = {
+        "user_id": user.get("id"),
+        "amount": int(amount),
+        "concept": concept,
+        "balance_after": user["balance"],
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "confirmed": True,
+    }
+    ledger.append(entry)
+    return {"ok": True, "balance": user["balance"], "entry": entry}
+
+
+# ---------------------------------------------------------------------------
+# Suscripciones (7.1)
+# ---------------------------------------------------------------------------
+
+def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
+              price_map: dict) -> dict:
+    """Cambia/renueva el plan. Precio mensual o anual del catálogo aprobado."""
+    plan_key = (plan_key or "").lower()
+    if plan_key not in price_map:
+        return {"ok": False, "reason": "Plan no existe en el catálogo aprobado."}
+    plan = price_map[plan_key]
+    price = plan["price_monthly"] if period == "mensual" else plan["price_annual"]
+    if plan_key == user.get("plan") and user.get("plan_expires"):
+        return {"ok": False, "reason": "Ya tienes este plan activo. Usa Renovar."}
+    if price > 0:
+        res = charge(user, price, f"Suscripción {plan['name']} ({period})", ledger)
+        if not res["ok"]:
+            return res
+    days = 30 if period == "mensual" else 365
+    user["plan"] = plan_key
+    user["plan_period"] = period
+    user["plan_expires"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+    return {"ok": True, "plan": plan["name"], "price": price, "expires": user["plan_expires"], "balance": user["balance"]}
+
+
+# ---------------------------------------------------------------------------
+# Publicaciones promocionadas (7.2)
+# ---------------------------------------------------------------------------
+
+def contract_promotion(user: dict, listing: dict, ledger: list[dict],
+                       week_promotions_count: int) -> dict:
+    """Selección obligatoria de la publicación; 1.000 FCFA por 7 días;
+    identificación clara como promocionada; no altera la compatibilidad."""
+    if not listing:
+        return {"ok": False, "reason": "Debes seleccionar primero la publicación que deseas promocionar."}
+    if listing.get("promoted_until") and datetime.fromisoformat(listing["promoted_until"]) > datetime.now(timezone.utc):
+        return {"ok": False, "reason": "Esta publicación ya está promocionada."}
+    result = {
+        "ok": True,
+        "price": PROMOTION_PRICE,
+        "days": PROMOTION_DAYS,
+        "listing_id": listing.get("id"),
+        "identified_as": "promocionada",
+    }
+    res = charge(user, PROMOTION_PRICE, f"Promoción publicación #{listing.get('id')} ({PROMOTION_DAYS} días)", ledger)
+    if not res["ok"]:
+        result.update({"ok": False, "reason": res["reason"]})
+        return result
+    listing["promoted_until"] = (datetime.now(timezone.utc) + timedelta(days=PROMOTION_DAYS)).isoformat()
+    listing["promoted"] = True
+    result["promoted_until"] = listing["promoted_until"]
+    result["balance"] = user["balance"]
+    result["week_promotions_count"] = week_promotions_count + 1
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Banners publicitarios (7.3)
+# ---------------------------------------------------------------------------
+
+def contract_banner(user: dict, space: str, module: str | None, content_url: str,
+                    weeks: int, ledger: list[dict]) -> dict:
+    """Banner en Inicio (2.000 FCFA/semana) o en un módulo (1.000 FCFA/semana).
+    Selecciona el espacio, asocia el contenido y define el período. Identificado
+    claramente como publicidad."""
+    if space not in BANNER_PRICES:
+        return {"ok": False, "reason": "Espacio publicitario no válido (inicio o módulo)."}
+    if space == "modulo" and module not in ["compra_venta", "viviendas_terrenos", "vehiculos", "servicios"]:
+        return {"ok": False, "reason": "Selecciona el módulo del banner."}
+    if not content_url and not module:
+        return {"ok": False, "reason": "Debes asociar el contenido del banner."}
+    price = BANNER_PRICES[space] * max(1, int(weeks))
+    res = charge(user, price, f"Banner {space}" + (f" {module}" if module else "") + f" ({weeks} semana(s))", ledger)
+    if not res["ok"]:
+        return res
+    return {
+        "ok": True, "space": space, "module": module, "price": price,
+        "weeks": weeks, "kind": "publicidad", "balance": user["balance"],
+        "starts": datetime.now(timezone.utc).isoformat(),
+        "ends": (datetime.now(timezone.utc) + timedelta(weeks=max(1, int(weeks)))).isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Publicidad patrocinada (7.4): máximo cuatro posiciones q1_p1, q1_p2, q2_p1, q2_p2
+# ---------------------------------------------------------------------------
+
+def contract_sponsored(user: dict, position: str, listing: dict, weeks: int,
+                       occupied: dict[str, int | None], ledger: list[dict]) -> dict:
+    """Posición patrocinada con tarifa diferenciada, identificada como publicidad
+    y diferenciada de los resultados orgánicos. Se elige la publicación primero."""
+    if position not in SPONSORED_POSITIONS:
+        return {"ok": False, "reason": "Posición no válida. Usa q1_p1, q1_p2, q2_p1 o q2_p2."}
+    if not listing:
+        return {"ok": False, "reason": "Debes elegir primero la publicación o contenido de la posición."}
+    if occupied.get(position):
+        return {"ok": False, "reason": f"La posición {position} ya está ocupada."}
+    price = SPONSORED_POSITIONS[position] * max(1, int(weeks))
+    res = charge(user, price, f"Patrocinado {position} ({weeks} semana(s))", ledger)
+    if not res["ok"]:
+        return res
+    return {
+        "ok": True, "position": position, "listing_id": listing.get("id"),
+        "price": price, "kind": "publicidad", "balance": user["balance"],
+        "ends": (datetime.now(timezone.utc) + timedelta(weeks=max(1, int(weeks)))).isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Campañas de clientes potenciales (7.5) — flujo de contratación en 10 pasos
+# ---------------------------------------------------------------------------
+
+LEAD_FLOW_STEPS = [
+    "Entrar en Clientes potenciales",
+    "Seleccionar un producto",
+    "Añadir hasta un máximo de tres productos",
+    "Elegir el paquete",
+    "Revisar el precio",
+    "Consultar los criterios de la campaña",
+    "Confirmar la contratación",
+    "Comprobación de saldo y elegibilidad por ViMarket",
+    "Ejecución de la campaña",
+    "Consulta de resultados",
+]
+
+
+def lead_package_options(n_products: int) -> dict:
+    mode = "un_producto" if n_products <= 1 else "hasta_tres_productos"
+    return LEAD_CAMPAIGN_PACKAGES[mode]
+
+
+def lead_campaign_preview(products: list[dict], package_size: int) -> dict:
+    """Pasos 4-6: elegir paquete, revisar precio y consultar criterios."""
+    if not products or len(products) > 3:
+        return {"ok": False, "reason": "Selecciona entre 1 y un máximo de 3 productos."}
+    mode = lead_package_options(len(products))
+    if len(products) > mode["max_products"]:
+        return {"ok": False, "reason": f"Este modo admite hasta {mode['max_products']} producto(s)."}
+    pkg = next((p for p in mode["packages"] if p["size"] == package_size), None)
+    if not pkg:
+        return {"ok": False, "reason": "Paquete no válido para este modo.", "available": mode["packages"]}
+    return {
+        "ok": True,
+        "products": [p.get("id") for p in products],
+        "package_size": pkg["size"],
+        "price": pkg["price"],
+        "criteria": [
+            "Consentimiento previo del comprador",
+            "Coincidencia de módulo",
+            "Categoría compatible",
+            "Producto/marca/modelo compatible cuando corresponda",
+            "Actividad de búsqueda (señales durante un día y visitas a más de cinco vendedores)",
+            "Revisión de elegibilidad",
+            "Comprobación del saldo antes de iniciar la campaña",
+        ],
+        "privacy": "No se venden bases de datos personales ni se revela la identidad del comprador sin autorización.",
+        "steps": LEAD_FLOW_STEPS,
+    }
+
+
+def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
+                          events: list[dict], users: list[dict], ledger: list[dict],
+                          campaign_store: list[dict]) -> dict:
+    """Pasos 7-9: confirmar, comprobar saldo y elegibilidad, y ejecutar la campaña.
+    Paso 10 (consulta de resultados) queda disponible en campaign['results']."""
+    preview = lead_campaign_preview(products, package_size)
+    if not preview.get("ok"):
+        return preview
+
+    # Comprobación de saldo (paso 8a)
+    if balance_of(user) < preview["price"]:
+        return {"ok": False, "reason": f"Saldo insuficiente. La campaña cuesta {preview['price']} FCFA y tienes {balance_of(user)} FCFA.", "step": 8}
+
+    # Elegibilidad de compradores con consentimiento previo (paso 8b)
+    consent_users = {u.get("id") for u in users if u.get("consent_campaigns", False)}
+    candidates = analytics.lead_candidates(events, products, window_days=1, min_sellers_viewed=5)
+    eligible = [c for c in candidates if c["user_id"] in consent_users]
+
+    # Cobro confirmado (paso 8c)
+    res = charge(user, preview["price"], f"Campaña clientes potenciales ({preview['package_size']} contactos)", ledger)
+    if not res["ok"]:
+        return res
+
+    # Ejecución (paso 9): distribución respetando consentimiento y privacidad
+    reached = eligible[: preview["package_size"]]
+    campaign = {
+        "id": len(campaign_store) + 1,
+        "seller_id": user.get("id"),
+        "products": preview["products"],
+        "package_size": preview["package_size"],
+        "price": preview["price"],
+        "status": "activa",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "reached": [
+            {
+                "anonymous_ref": f"potencial-{c['user_id']}",
+                "signals": c["signals"],
+                "privacy": "identidad protegida; contacto solo vía ViMarket y con consentimiento",
+            }
+            for c in reached
+        ],
+        "results": {
+            "clientes_potenciales_alcanzados": len(reached),
+            "paquete": preview["package_size"],
+            "elegibles_con_consentimiento": len(eligible),
+            "candidatos_evaluados": len(candidates),
+        },
+    }
+    campaign_store.append(campaign)
+    campaign["results"]["step10"] = "Consulta de resultados disponible en tu área comercial."
+    return {"ok": True, "campaign": campaign, "balance": user["balance"]}
+
+
+def campaign_admin_actions(campaign: dict, action: str) -> dict:
+    """Editar, pausar, reanudar, eliminar, consultar. Los cambios no modifican
+    retroactivamente una contratación ya ejecutada ni producen cargos no confirmados."""
+    if action == "pausar":
+        campaign["status"] = "pausada"
+    elif action == "reanudar":
+        campaign["status"] = "activa"
+    elif action == "eliminar":
+        campaign["status"] = "eliminada"
+    elif action == "editar":
+        pass
+    return {"ok": True, "status": campaign["status"], "note": "Los cambios no afectan a la ejecución ya realizada ni generan cargos no confirmados."}
