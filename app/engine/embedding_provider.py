@@ -6,10 +6,15 @@ disponible. Este adaptador:
 
 - Se activa SOLO con VIMARKET_EMBEDDING_URL y VIMARKET_EMBEDDING_API_KEY.
 - Envía POST JSON {"model": ..., "texts": [...]} y espera {"embeddings": [[...]]}.
-- Normaliza a 512 dimensiones (truncado tipo MRL si el proveedor devuelve más).
+- EXIGE exactamente 512 dimensiones por embedding (nunca trunca ni rellena:
+  dimensiones incorrectas se rechazan con EmbeddingDimensionError).
 - NUNCA mezcla espacios vectoriales: si el proveedor falla, se desactiva para
   todo el proceso, se limpian las cachés de vectores y todo el sistema pasa
   de forma coherente al fallback textual (HashingVectorizer) hasta reiniciar.
+- Cada espacio vectorial queda identificado por space_id() (proveedor, modelo,
+  versión del modelo, versión del esquema y dimensiones); los vectores
+  persistidos guardan ese identificador, por lo que los espacios nunca se
+  comparan entre sí y la reindexación al cambiar de proveedor es detectable.
 
 Variables (ver docs/EXTERNAL_SERVICES_SETUP.md):
 - VIMARKET_EMBEDDING_URL      endpoint del servicio de embeddings (obligatoria)
@@ -32,6 +37,9 @@ from functools import lru_cache
 import numpy as np
 
 MODEL_APPROVED = "embeddinggemma-2"
+PROVIDER_NAME = "embeddinggemma"
+FALLBACK_PROVIDER = "hashing_512"
+SCHEMA_VERSION = "2"
 _ATTEMPTS = 2
 
 
@@ -153,12 +161,43 @@ def _provider_vectors(texts: tuple[str, ...]) -> tuple[np.ndarray, ...] | None:
     return tuple(embed_batch(list(texts)) or []) or None
 
 
+def model_version() -> str:
+    """Versión del modelo en uso (configurable al contratar el proveedor)."""
+    return os.environ.get("VIMARKET_EMBEDDING_MODEL_VERSION", "1").strip() or "1"
+
+
+def space_id() -> str:
+    """Identificador inequívoco del espacio vectorial actual:
+    proveedor:modelo:versión:esquema:dimensiones. Los vectores persistidos
+    guardan este identificador; embeddings de espacios distintos NUNCA se
+    comparan entre sí (ni fallback con EmbeddingGemma)."""
+    c = _config()
+    if available():
+        return f"{PROVIDER_NAME}:{c['model']}:{model_version()}:esquema{SCHEMA_VERSION}:{c['dim']}"
+    return f"{FALLBACK_PROVIDER}:hashingvectorizer:1:esquema{SCHEMA_VERSION}:{c['dim']}"
+
+
+def provider_meta() -> dict:
+    """Metadatos completos del espacio vectorial actual (se persisten por fila)."""
+    c = _config()
+    return {
+        "provider": PROVIDER_NAME if available() else FALLBACK_PROVIDER,
+        "model": c["model"] if available() else "hashingvectorizer",
+        "model_version": model_version() if available() else "1",
+        "schema_version": SCHEMA_VERSION,
+        "dim": c["dim"],
+    }
+
+
 def provider_status() -> dict:
     c = _config()
     return {
-        "provider": "proveedor_externo" if available() else "texto_hashing",
+        "provider": PROVIDER_NAME if available() else FALLBACK_PROVIDER,
         "model": c["model"] if configured() else None,
+        "model_version": model_version(),
+        "schema_version": SCHEMA_VERSION,
         "dim": c["dim"],
+        "space_id": space_id(),
         "fallback": "hashing_512",
         "configured": configured(),
         "available": available(),

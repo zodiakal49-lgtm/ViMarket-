@@ -106,6 +106,42 @@ def list_scheduled(request: Request):
     return {"results": rows}
 
 
+@app.get("/api/automations/overview")
+def automations_overview(request: Request):
+    """Panel del propietario: programaciones, reglas de sustitución, cuotas
+    semanales independientes, próximas ejecuciones e historial con errores."""
+    u = require_user(request)
+    pubs = db.query("SELECT * FROM scheduled_publications WHERE owner_id = ? ORDER BY run_at", (u["id"],))
+    subs = db.query("SELECT * FROM substitution_rules WHERE owner_id = ? ORDER BY id DESC", (u["id"],))
+    mine = db.query(
+        "SELECT id, title, price, module, category, status FROM listings "
+        "WHERE owner_id = ? AND status = 'activa' ORDER BY id DESC LIMIT 100", (u["id"],))
+    historial = db.query(
+        "SELECT kind, ref_id, status, detail, created_at FROM automation_log "
+        "WHERE owner_id = ? ORDER BY id DESC LIMIT 20", (u["id"],))
+    has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
+    week = plans.week_window_start().isoformat()
+
+    def quota(kind: str) -> dict:
+        used = db.query_one(
+            "SELECT COUNT(*) AS c FROM automation_log WHERE owner_id = ? AND kind = ? "
+            "AND status = 'ejecutada' AND created_at >= ?", (u["id"], kind, week))["c"]
+        pending = 0
+        if kind == "publicaciones":
+            pending = db.query_one(
+                "SELECT COUNT(*) AS c FROM scheduled_publications WHERE owner_id = ? "
+                "AND status IN ('programada','fallida') AND created_at >= ?",
+                (u["id"], week))["c"]
+        chk = plans.check_automation_quota(u, kind, used + pending, has_shop)
+        return {"usadas": used, "pendientes": pending, "limite": chk["limit"],
+                "permitido": chk["allowed"], "motivo": chk["reason"]}
+
+    return {"publicaciones": pubs, "sustituciones": subs, "mis_publicaciones": mine,
+            "historial": historial,
+            "cuotas": {"publicaciones": quota("publicaciones"),
+                       "sustituciones": quota("sustituciones")}}
+
+
 @app.patch("/api/automations/publications/{pub_id}")
 def update_scheduled(pub_id: int, data: dict, request: Request):
     u = require_user(request)

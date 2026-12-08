@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS listings (
     views INTEGER DEFAULT 0,
     clicks INTEGER DEFAULT 0,
     favorites_count INTEGER DEFAULT 0,
+    embedding_state TEXT,
+    embedding_provider TEXT,
+    embedding_meta TEXT,
     created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS needs (
@@ -127,6 +130,9 @@ CREATE TABLE IF NOT EXISTS needs (
     search_signals INTEGER DEFAULT 0,
     views INTEGER DEFAULT 0,
     wanted_offers INTEGER DEFAULT 3,
+    embedding_state TEXT,
+    embedding_provider TEXT,
+    embedding_meta TEXT,
     created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS conversations (
@@ -560,25 +566,37 @@ MIGRATION_PLAN_CATALOG = "v1_catalogo_planes_2025"
 
 
 def migrate_old_plans_once() -> bool:
-    """Migración VERSIONADA y de una sola ejecución: sustituye los planes del
-    catálogo ANTIGUO por el catálogo oficial (PROMPT MAESTRO) preservando datos:
-    gratis->sin_tienda, basico->basica, profesional->premium,
+    """Migración VERSIONADA, ATÓMICA y de una sola ejecución: sustituye los
+    planes del catálogo ANTIGUO por el catálogo oficial (PROMPT MAESTRO)
+    preservando datos: gratis->sin_tienda, basico->basica, profesional->premium,
     premium->business, business->empresarial.
 
-    Se registra en la tabla `migrations`; los arranques posteriores NO vuelven
-    a transformar planes (un usuario con 'premium' o 'business' del catálogo
-    NUEVO conserva su plan)."""
-    if not record_migration(MIGRATION_PLAN_CATALOG):
-        return False
-    execute("""UPDATE users SET plan = CASE plan
-        WHEN 'gratis' THEN 'sin_tienda'
-        WHEN 'basico' THEN 'basica'
-        WHEN 'profesional' THEN 'premium'
-        WHEN 'premium' THEN 'business'
-        WHEN 'business' THEN 'empresarial'
-        ELSE plan END
-        WHERE plan IN ('gratis','basico','profesional','premium','business')""")
-    return True
+    El registro en `migrations` y la transformación de planes se ejecutan en la
+    MISMA transacción: si el proceso se interrumpe a mitad, todo se revierte y
+    el siguiente arranque la aplica completa. Con dos instancias simultáneas,
+    la segunda obtiene una violación UNIQUE sobre `migrations` y aborta sin
+    transformar nada (BEGIN IMMEDIATE en SQLite; INSERT en PostgreSQL).
+    Los arranques posteriores NO vuelven a transformar planes: un usuario con
+    'premium' o 'business' del catálogo NUEVO conserva su plan."""
+    try:
+        with atomic() as conn:
+            conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                (MIGRATION_PLAN_CATALOG, now_iso()))
+            conn.execute("""UPDATE users SET plan = CASE plan
+                WHEN 'gratis' THEN 'sin_tienda'
+                WHEN 'basico' THEN 'basica'
+                WHEN 'profesional' THEN 'premium'
+                WHEN 'premium' THEN 'business'
+                WHEN 'business' THEN 'empresarial'
+                ELSE plan END
+                WHERE plan IN ('gratis','basico','profesional','premium','business')""")
+        return True
+    except Exception as exc:
+        msg = str(exc).upper()
+        if "UNIQUE" in msg or "DUPLICATE" in msg:
+            return False
+        raise
 
 
 def init_db() -> None:
@@ -599,6 +617,11 @@ def init_db() -> None:
     scols = {r[1] for r in conn.execute("PRAGMA table_info(scheduled_publications)").fetchall()}
     if "claimed_at" not in scols:
         conn.execute("ALTER TABLE scheduled_publications ADD COLUMN claimed_at TEXT")
+    for table in ("listings", "needs"):
+        vcols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col in ("embedding_state", "embedding_provider", "embedding_meta"):
+            if col not in vcols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
     conn.commit()
     conn.close()
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)
@@ -629,17 +652,6 @@ def atomic():
         if hasattr(conn, "_in_atomic"):
             conn._in_atomic = False
         conn.close()
-
-
-def record_migration(name: str) -> bool:
-    """Registra una migración aplicada (idempotente). Devuelve True si se aplicó."""
-    try:
-        execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)", (name, now_iso()))
-        return True
-    except Exception as exc:
-        if "UNIQUE" in str(exc).upper() or "DUPLICATE" in str(exc).upper():
-            return False
-        raise
 
 
 def now_iso() -> str:

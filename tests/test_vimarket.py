@@ -521,12 +521,12 @@ def test_catalogo_planes_reglas_aprobadas():
     assert p["premium"]["photos_per_listing"] == 5 and p["business"]["photos_per_listing"] == 8
     assert p["empresarial"]["photos_per_listing"] == 20
     assert p["premium"]["shops"] == 1 and p["business"]["shops"] == 2 and p["empresarial"]["shops"] == 4
-    assert p["business"]["market_intelligence"] == "profesional"
+    assert p["business"]["market_intelligence"] == "avanzada"
     assert p["empresarial"]["market_intelligence"] == "empresarial"
     assert p["premium"]["market_intelligence"] == "basica"
     assert p["business"]["auto_publications_per_week"] == 3 and p["business"]["auto_substitutions_per_week"] == 3
     assert p["empresarial"]["auto_publications_per_week"] == 10 and p["empresarial"]["auto_substitutions_per_week"] == 10
-    assert catalog.INTELLIGENCE_LEVELS == ["basica", "profesional", "empresarial"]
+    assert catalog.INTELLIGENCE_LEVELS == ["basica", "avanzada", "empresarial"]
 
 
 def test_password_scrypt_y_migracion_sha256():

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 import os
 
 from . import analytics_external, db, obs, ratelimit, sms, storage
-from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
+from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
@@ -615,42 +615,100 @@ def create_listing(data: ListingCreate, request: Request):
 def _sync_listing_vectors(listing: dict) -> bool:
     """Genera y persiste los 3 vectores (512) + combinado (1536) en pgvector.
     Solo con backend PostgreSQL; con SQLite el fallback semántico en memoria
-    sigue funcionando. Los textos nunca incluyen el precio."""
+    sigue funcionando. Los textos nunca incluyen el precio. Un fallo queda
+    registrado y la publicación se marca como 'error' para reindexación: nunca
+    se informa como sincronizado un vector que no se guardó."""
+    if not listing or not listing.get("id") or not vector_store.pg_available():
+        return False
     try:
-        if not vector_store.pg_available():
-            return False
         views = semantic.listing_views(listing)
         return vector_store.sync_listing(listing["id"], views)
-    except Exception:
+    except Exception as exc:
+        db.execute("UPDATE listings SET embedding_state = 'error' WHERE id = ?", (listing["id"],))
+        observability.record("core", "sync_listing_vectors", resource=listing["id"],
+                             result=observability.ERROR_SINCRONIZACION, error=exc)
         return False
 
 
 def _sync_need_vectors(need: dict) -> bool:
     """Sincroniza los 3 vectores (512) de una necesidad en pgvector.
     Los text-builders usan title/description/tags/category/city/brand/model,
-    que son exactamente los campos de una necesidad."""
+    que son exactamente los campos de una necesidad. Un fallo de persistencia
+    se registra y la necesidad queda marcada 'error' (reindexación posterior)."""
+    if not need or not need.get("id") or not vector_store.pg_available():
+        return False
     try:
-        if not vector_store.pg_available():
-            return False
         views = semantic.listing_views(need)
         return vector_store.sync_need(need["id"], views)
-    except Exception:
+    except Exception as exc:
+        db.execute("UPDATE needs SET embedding_state = 'error' WHERE id = ?", (need["id"],))
+        observability.record("core", "sync_need_vectors", resource=need["id"],
+                             result=observability.ERROR_SINCRONIZACION, error=exc)
         return False
 
 
-def _pgvector_query_order(q: str, module: str | None = None) -> list[int]:
-    """Ranking vectorial real (HNSW cosine) para el RRF de la búsqueda.
+def _pgvector_query_orders(q: str, module: str | None = None) -> tuple[list[int], dict]:
+    """Las CUATRO estrategias vectoriales aprobadas (HNSW cosine, pgvector),
+    fusionadas con RRF (ranking por posición: sin sesgo de escalas):
 
-    La consulta genera un vector de 512 dimensiones y se compara SIEMPRE con
-    una columna de 512 (identidad). La columna combinada de 1536 queda
-    reservada para el diseño aprobado; nunca se compara con un vector de 512
-    (dimensiones incompatibles)."""
+    1. Identidad: consulta tal cual contra embedding_identity (512).
+    2. Características: consulta ampliada contra embedding_details (512).
+    3. Intención: conceptos expandidos contra embedding_concepts (512).
+    4. Combinado: concatenación de las tres representaciones de la consulta
+       (1536) contra embedding_combined (1536). Nunca tres copias del mismo
+       embedding: cada representación de la consulta tiene contenido propio.
+
+    Dimensiones: un vector de 512 SOLO se compara con su columna de 512; el
+    combinado de 1536 solo con la columna combinada. Sin padding ni truncado.
+    Todas las búsquedas filtran por el espacio vectorial actual, de modo que
+    nunca se mezclan embeddings de proveedores distintos.
+
+    Devuelve (ids fusionados, info por estrategia). Un fallo de una estrategia
+    queda registrado y NO contamina a las demás; los filtros duros del matching
+    se siguen aplicando después (la recuperación vectorial solo propone
+    candidatos)."""
+    from .engine import embedding_provider
+    info: dict = {"estrategias": {}, "espacio": embedding_provider.space_id()}
+    if not vector_store.pg_available():
+        info["estrategias"]["backend"] = observability.NO_DISPONIBLE
+        return [], info
     try:
-        qv = semantic.query_vector(q)
-        hits = vector_store.search_similar(qv, kind="identity", module=module, limit=50)
-        return [h["id"] for h in hits]
-    except Exception:
-        return []
+        views = semantic.query_views(q)
+    except Exception as exc:
+        observability.record("busqueda", "query_views", result=observability.ERROR_CONSULTA,
+                             error=exc)
+        info["estrategias"]["consulta"] = f"error:{type(exc).__name__}"
+        return [], info
+    rankings: list[list[int]] = []
+    for kind in ("identity", "details", "concepts"):
+        try:
+            hits = vector_store.search_similar(views[kind], kind=kind, module=module,
+                                               limit=50, space_id=info["espacio"])
+            rankings.append([h["id"] for h in hits])
+            info["estrategias"][kind] = "ok"
+        except Exception as exc:
+            info["estrategias"][kind] = f"error:{type(exc).__name__}"
+            observability.record("busqueda", f"vector_{kind}", provider=info["espacio"],
+                                 result=observability.ERROR_CONSULTA, error=exc)
+    try:
+        combined = vector_store.combined_vector(views)
+        if combined is None:
+            raise vector_store.VectorSyncError("Consulta combinada inválida.")
+        hits = vector_store.search_similar(combined, kind="combined", module=module,
+                                           limit=50, space_id=info["espacio"])
+        rankings.append([h["id"] for h in hits])
+        info["estrategias"]["combined"] = "ok"
+    except Exception as exc:
+        info["estrategias"]["combined"] = f"error:{type(exc).__name__}"
+        observability.record("busqueda", "vector_combined", provider=info["espacio"],
+                             result=observability.ERROR_CONSULTA, error=exc)
+    fused = semantic.reciprocal_rank_fusion(rankings)
+    return [lid for lid, _ in fused], info
+
+
+def _pgvector_query_order(q: str, module: str | None = None) -> list[int]:
+    orders, _ = _pgvector_query_orders(q, module)
+    return orders
 
 
 def _query_wants_complete_vehicle(q: str) -> bool:
@@ -969,7 +1027,7 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
         if orama_order:
             extra.append(orama_order)
     if vector_store.pg_available():
-        vec_order = _pgvector_query_order(q_corrected or q, module=module)
+        vec_order, vec_info = _pgvector_query_orders(q_corrected or q, module=module)
         if vec_order:
             extra.append(vec_order)
     results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q,
@@ -979,6 +1037,8 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
                   {"query": q, "results": len(results[:limit])})
         for need in db.query("SELECT * FROM needs WHERE owner_id = ?", (u["id"],)):
             db.execute("UPDATE needs SET search_signals = search_signals + 1 WHERE id = ?", (need["id"],))
+    engine_info["vector_pg"] = {"estrategias": vec_info["estrategias"],
+                                "espacio": vec_info["espacio"]} if vector_store.pg_available() else {"estrategias": {"backend": "sqlite"}}
     return {
         "query": q,
         "corrected": q_corrected if q_corrected != q else None,

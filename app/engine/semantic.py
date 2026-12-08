@@ -79,14 +79,25 @@ def _cached_vectors(identity: str, details: str, concepts: str) -> tuple[np.ndar
     )
 
 
+def query_views(q: str) -> dict[str, np.ndarray]:
+    """Las tres representaciones de una CONSULTA, cada una con su propio
+    contenido semántico (espejo de listing_views):
+    - identity: la consulta tal cual (título/marca/modelo del comprador).
+    - details: consulta ampliada con sinónimos (características y contexto).
+    - concepts: términos expandidos ordenados (intención conceptual).
+    Nunca se generan tres copias del mismo embedding: el vector combinado de
+    consulta (1536) concatena estas tres representaciones distintas."""
+    from . import nlp
+    expanded = sorted(nlp.expand_synonyms(nlp.tokenize(q)))
+    identity = (q or "").strip()
+    details = (" ".join(expanded) + " " + identity).strip()
+    concepts = " ".join(expanded)
+    identity_v, details_v, concepts_v = _cached_vectors(identity, details, concepts)
+    return {"identity": identity_v, "details": details_v, "concepts": concepts_v}
+
+
 def query_vector(q: str) -> np.ndarray:
-    from . import nlp, embedding_provider
-    expanded = " ".join(sorted(nlp.expand_synonyms(nlp.tokenize(q)))) + " " + q
-    if embedding_provider.available():
-        embs = embedding_provider.embed_batch([expanded])
-        if embs is not None:
-            return embs[0]
-    return _vectorizer().transform([expanded]).toarray()[0]
+    return query_views(q)["details"]
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:

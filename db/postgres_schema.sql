@@ -134,7 +134,10 @@ ALTER TABLE listings
     ADD COLUMN IF NOT EXISTS embedding_identity  vector(512),
     ADD COLUMN IF NOT EXISTS embedding_details   vector(512),
     ADD COLUMN IF NOT EXISTS embedding_concepts  vector(512),
-    ADD COLUMN IF NOT EXISTS embedding_combined  vector(1536);
+    ADD COLUMN IF NOT EXISTS embedding_combined  vector(1536),
+    ADD COLUMN IF NOT EXISTS embedding_state    TEXT,
+    ADD COLUMN IF NOT EXISTS embedding_provider TEXT,
+    ADD COLUMN IF NOT EXISTS embedding_meta     TEXT;
 
 -- Índices HNSW (búsqueda aproximada de vecinos; el precio se filtra aparte,
 -- nunca entra en el texto de los embeddings).
@@ -179,7 +182,10 @@ CREATE INDEX IF NOT EXISTS idx_needs_module_status ON needs(module, status);
 ALTER TABLE needs
     ADD COLUMN IF NOT EXISTS embedding_identity vector(512),
     ADD COLUMN IF NOT EXISTS embedding_details  vector(512),
-    ADD COLUMN IF NOT EXISTS embedding_concepts vector(512);
+    ADD COLUMN IF NOT EXISTS embedding_concepts vector(512),
+    ADD COLUMN IF NOT EXISTS embedding_state    TEXT,
+    ADD COLUMN IF NOT EXISTS embedding_provider TEXT,
+    ADD COLUMN IF NOT EXISTS embedding_meta     TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_needs_emb_identity
     ON needs USING hnsw (embedding_identity vector_cosine_ops) WITH (m = 16, ef_construction = 64);

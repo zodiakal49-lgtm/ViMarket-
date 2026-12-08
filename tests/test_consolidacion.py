@@ -244,7 +244,7 @@ def test_intelligence_niveles_y_permisos():
     r = client.get("/api/intelligence", headers=h)
     assert r.status_code == 200
     data = r.json()
-    assert data["nivel"] == "profesional"
+    assert data["nivel"] == "avanzada"
     assert "comparador_precios" in data
     email_p = "intel_prem@x.gq"
     hp = _headers(email_p)

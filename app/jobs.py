@@ -99,7 +99,7 @@ def reembed_cycle() -> dict:
     calculan localmente. El precio nunca entra en los textos.
     """
     from app import db
-    from app.engine import semantic, embedding_provider
+    from app.engine import semantic, embedding_provider, vector_store
     rows = db.query(
         "SELECT id, title, description, tags, category, module FROM listings WHERE status = 'activa'")
     processed = 0
@@ -110,9 +110,11 @@ def reembed_cycle() -> dict:
                    "module": row["module"] or ""}
         semantic.listing_views(listing)
         processed += 1
+    reindex = vector_store.reindex_stale(limit=50) if vector_store.pg_available() else {"backend": "sqlite", "reindexadas": 0}
     return {"publicaciones": processed,
-            "proveedor": "externo" if embedding_provider.available() else "hashing_local",
-            "vectores_por_publicacion": 3}
+            "proveedor": embedding_provider.space_id(),
+            "vectores_por_publicacion": 3,
+            "reindexacion": reindex}
 
 
 def orphan_cleanup_cycle() -> dict:

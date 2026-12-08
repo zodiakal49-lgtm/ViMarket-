@@ -221,7 +221,7 @@ def test_inteligencia_gating_backend_por_niveles():
     h_pro = _headers("int_pro@x.gq")
     assert client.post("/api/subscription", json={"plan": "business", "period": "mensual"}, headers=h_pro).json()["ok"]
     r_pro = client.get("/api/intelligence", headers=h_pro).json()
-    assert r_pro["nivel"] == "profesional" and "comparador_precios" in r_pro
+    assert r_pro["nivel"] == "avanzada" and "comparador_precios" in r_pro
     assert "panel_consolidado" not in r_pro
     h_emp = _headers("int_emp@x.gq")
     assert client.post("/api/subscription", json={"plan": "empresarial", "period": "mensual"}, headers=h_emp).json()["ok"]
@@ -233,7 +233,7 @@ def test_inteligencia_gating_backend_por_niveles():
 def test_inteligencia_datos_reales_y_muestras():
     from app.engine import intelligence
     panel = intelligence.market_intelligence(
-        "profesional",
+        "avanzada",
         [{"category": "Coches", "city": "Bata"}],
         [{"id": 1, "user_id": 7, "category": "Coches", "module": "vehiculos", "price": 100,
           "status": "activa", "city": "Bata"}],

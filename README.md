@@ -41,18 +41,20 @@ ver **[docs/EXTERNAL_SERVICES_SETUP.md](docs/EXTERNAL_SERVICES_SETUP.md)**.
 
 ## Arquitectura
 
-- **Backend**: FastAPI + Pydantic, SQLite (persistencia real), APScheduler (motor de relaciones cada 10 min + ciclo diario 06:00 + refresco horario del índice + caducidad diaria de publicaciones, todo registrado en `job_runs`). Esquema PostgreSQL + pgvector/HNSW preparado en `db/postgres_schema.sql`.
-- **Búsqueda coordinada**: Whoosh BM25F + filtro inteligente local + motor semántico (3 vectores de 512 dimensiones, HashingVectorizer) fusionados por Reciprocal Rank Fusion. Corrección ortográfica (SymSpell), sinónimos trilingües (3 diccionarios + expresiones locales), autocompletado con productos sugeridos (tipo Amazon), precios y ubicaciones en lenguaje natural.
-- **Matching**: filtros obligatorios antes de puntuar (módulo, categoría, marca verificable, presupuesto, ubicación por distancia Haversine, vehículo completo vs repuesto), umbral 0.55 y llamadas solo con ≥ 0.90 + teléfono verificado.
-- **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP.
-- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Profesional 3, Premium 5, Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
+- **Backend**: FastAPI + Pydantic, SQLite o PostgreSQL real (`VIMARKET_DATABASE_URL`) con esquema idéntico y transacciones atómicas (`db.atomic()`, claims con rowcount). Migraciones VERSIONADAS en la tabla `migrations`: se aplican una sola vez, en la MISMA transacción que su transformación (una interrupción revierte todo; dos instancias simultáneas no duplican). APScheduler (motor de relaciones cada 10 min + ciclo diario 06:00 + refresco horario del índice + caducidad diaria de publicaciones, todo registrado en `job_runs`). pgvector/HNSW en `db/postgres_schema.sql`.
+- **Búsqueda coordinada**: Whoosh BM25F + filtro inteligente local + Orama v3 (fallback si el servicio Node no responde) + motor semántico con CUATRO estrategias vectoriales (Identidad, Características e Intención de 512 dimensiones cada una + Combinado de 1.536 por concatenación; sin padding ni truncado, dimensiones incompatibles = error visible) fusionadas por Reciprocal Rank Fusion. Corrección ortográfica (SymSpell), sinónimos trilingües (3 diccionarios + expresiones locales), autocompletado con productos sugeridos (tipo Amazon), precios y ubicaciones en lenguaje natural.
+- **Matching**: filtros obligatorios antes de puntuar (módulo, categoría, marca verificable, presupuesto min/max — una oferta sin precio no pasa un filtro de presupuesto —, ubicación por distancia Haversine, vehículo completo vs repuesto), umbral 0.55 y llamadas solo con ≥ 0.90 + teléfono verificado.
+- **Observabilidad**: `app/engine/observability.py` registra cada operación de motor (sync vectorial, búsquedas pgvector, indexación) distinguiendo éxito, sin resultados, servicio no disponible, error dimensional, de persistencia o de consulta; estado por fila (`embedding_state`) y reindexación selectiva de filas obsoletas (`stale_vector_rows()`).
+- **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Business 3/semana, Empresarial 10/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
+- **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP; "Sin Tienda" es una modalidad de publicación, no una suscripción (rechazada en `/api/payments/request`); los pagos calculan el importe desde el catálogo central y son idempotentes.
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Básica 1, Premium 2, Business 4 por semana; Empresarial pendiente de configuración comercial), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Estructura
 
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
-- `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus
-- `static/` — PWA vanilla · `tests/` — 54 tests (pytest)
+- `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
+- `static/` — PWA vanilla · `tests/` — 129 tests (pytest; PostgreSQL real con pgserver)
 
 100% gratuito y local: sin servicios de pago obligatorios ni comisiones entre usuarios.

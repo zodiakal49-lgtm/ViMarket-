@@ -425,12 +425,27 @@ def payment_request(data: PaymentRequestIn, request: Request):
         raise HTTPException(400, "Método de pago no válido. Usa muni_dinero o banco.")
     amount, concept = None, None
     if data.kind == "suscripcion":
-        plan = catalog.PLANS.get(data.plan or "")
+        plan = catalog.PLANS.get((data.plan or "").lower())
         if not plan:
             raise HTTPException(400, "Plan no válido.")
+        if plan.get("is_mode"):
+            raise HTTPException(400, "Sin Tienda es una modalidad de publicación, no una suscripción: "
+                                     "no genera pagos. Publica sin Tienda o contrata un plan de Tienda.")
         if data.period not in ("mensual", "anual"):
             raise HTTPException(400, "Período no válido.")
         amount = plan["price_annual"] if data.period == "anual" else plan["price_monthly"]
+        if amount is None or amount <= 0:
+            raise HTTPException(400, f"El plan {plan['name']} es gratuito: suscríbete directamente "
+                                     "desde tu cuenta; no requiere solicitud de pago.")
+        if u.get("plan") == data.plan and u.get("plan_expires"):
+            raise HTTPException(400, "Ya tienes este plan activo. Usa Renovar cuando caduque.")
+        dup = db.query_one(
+            "SELECT id, reference FROM payment_requests WHERE user_id = ? AND kind = 'suscripcion' "
+            "AND plan = ? AND period = ? AND status = 'pendiente'",
+            (u["id"], data.plan, data.period))
+        if dup:
+            raise HTTPException(400, f"Ya tienes una solicitud pendiente para este plan "
+                                     f"(referencia {dup['reference']}).")
         concept = f"Suscripción {plan['name']} ({data.period})"
     elif data.kind == "saldo":
         if not data.amount or data.amount <= 0 or data.amount > 500000:
@@ -740,7 +755,7 @@ def get_intelligence(request: Request, days: int = 7):
                                               user_shops=user_shops)
     result["available"] = bool(level)
     result["nivel_suscrito"] = level
-    if plans.has_intelligence(u, "profesional"):
+    if plans.has_intelligence(u, "avanzada"):
         result["behavior_segments"] = ml.behavior_segments(
             events, owners={l["id"]: l.get("owner_id") for l in listings})
         result["seller_influence"] = ml.seller_influence(events, listings)

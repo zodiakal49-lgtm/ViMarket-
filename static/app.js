@@ -57,6 +57,7 @@ function route() {
   else if (name === 'chat') viewChat();
   else if (name === 'account') viewAccount();
   else if (name === 'commercial') viewCommercial();
+  else if (name === 'automations') viewAutomations();
   else viewHome();
 }
 
@@ -580,7 +581,8 @@ async function viewAccount() {
    <div class="panel"><h3>📊 Área comercial</h3>
      <p class="muted">Promociones, banners, posiciones patrocinadas, campañas de clientes potenciales e Inteligencia de Mercado.</p>
      <div class="row" style="margin-top:8px"><button class="btn2" onclick="go('commercial')">Abrir área comercial</button>
-     <button class="btn2 sec" onclick="viewIntelligence()">Inteligencia de Mercado</button></div>
+     <button class="btn2 sec" onclick="viewIntelligence()">Inteligencia de Mercado</button>
+     <button class="btn2 sec" onclick="go('automations')">Automatizaciones</button></div>
    </div>
   </div>`;
 }
@@ -839,3 +841,127 @@ function openModal(html) { $('#modalCard').innerHTML = '<button class="modal-clo
 function closeModal() { $('#modal') && $('#modal').classList.add('hidden'); }
 
 init();
+
+/* ---------- Automatizaciones (publicaciones programadas y sustituciones) ---------- */
+function _pay(p) { if (p == null) return null; const o = typeof p === 'string' ? JSON.parse(p) : p; return o; }
+
+async function viewAutomations() {
+  const v = $('#view');
+  if (!state.user) return authModal('login');
+  let d;
+  try { d = await api('/api/automations/overview'); } catch (e) { return err(e); }
+  const qp = d.cuotas.publicaciones, qs = d.cuotas.sustituciones;
+  const modName = k => (state.catalog.modules[k] || k);
+  v.innerHTML = `<h1>⚙️ Automatizaciones</h1>
+  <p class="muted">Publicaciones y sustituciones que tú preparas y autorizas: el sistema las ejecuta por ti en la fecha o condición elegidas. Disponible en Tienda Business (3/semana) y Tienda Empresarial (10/semana), con cuotas independientes.</p>
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+   <div class="panel"><h3>📅 Publicaciones programadas</h3>
+     <p class="muted">Cuota semanal: ${qp.usadas + qp.pendientes}/${qp.limite} (${qp.pendientes} pendientes)</p>
+     ${d.publicaciones.length ? d.publicaciones.map(p => {
+        const pay = _pay(p.payload) || {};
+        return `<div class="panel" style="margin:6px 0"><b>${esc(pay.title || '—')}</b> · ${esc(modName(pay.module || ''))} · ${fmt(pay.price)}
+          <p class="muted">Estado: ${esc(p.status)} · Ejecución: ${p.run_at ? new Date(p.run_at).toLocaleString() : '—'}${p.error ? ' · Error: ' + esc(p.error) : ''}</p>
+          <div class="row">
+            ${p.status === 'programada' ? `<button class="btn2 sec" onclick="reschedulePub(${p.id})">Reprogramar</button>
+            <button class="btn2 sec" onclick="cancelPub(${p.id})">Cancelar</button>` : ''}
+            ${p.status === 'fallida' ? `<button class="btn2" onclick="retryPub(${p.id})">Reintentar</button>` : ''}
+          </div></div>`; }).join('') : '<p class="muted">No tienes publicaciones programadas.</p>'}
+     <h4 style="margin-top:10px">Programar nueva</h4>
+     ${qp.permitido ? automationPubForm(d.mis_publicaciones, d.publicaciones) : `<p class="muted">⚠️ ${esc(qp.motivo || 'Tu plan no incluye publicaciones automáticas.')}</p>`}
+   </div>
+   <div class="panel"><h3>🔁 Sustituciones automáticas</h3>
+     <p class="muted">Cuota semanal: ${qs.usadas}/${qs.limite}</p>
+     ${d.sustituciones.length ? d.sustituciones.map(r => {
+        const pay = _pay(r.replacement_payload) || {};
+        return `<div class="panel" style="margin:6px 0"><b>Reemplaza publicación #${r.old_listing_id}</b>
+          <p class="muted">Nueva: ${esc(pay.title || '—')} · Condición: ${esc(r.condition)} · ${r.active ? '✅ activa' : '⏸️ pausada'}
+          · Última ejecución: ${esc(r.last_status || '—')}${r.last_error ? ' · Error: ' + esc(r.last_error) : ''}</p>
+          <div class="row">
+            <button class="btn2 sec" onclick="toggleRule(${r.id},${r.active ? 0 : 1})">${r.active ? 'Pausar' : 'Reactivar'}</button>
+            <button class="btn2 sec" onclick="runRule(${r.id})">Ejecutar ahora</button>
+            <button class="btn2 sec" onclick="deleteRule(${r.id})">Eliminar</button>
+          </div></div>`; }).join('') : '<p class="muted">No tienes reglas de sustitución.</p>'}
+     <h4 style="margin-top:10px">Crear sustitución</h4>
+     ${qs.permitido ? automationSubForm(d.mis_publicaciones) : `<p class="muted">⚠️ ${esc(qs.motivo || 'Tu plan no incluye sustituciones automáticas.')}</p>`}
+   </div>
+   <div class="panel"><h3>🕘 Historial y errores</h3>
+     ${d.historial.length ? `<table><tr><th>Tipo</th><th>Ref.</th><th>Estado</th><th>Fecha</th></tr>
+       ${d.historial.map(h => `<tr><td>${esc(h.kind)}</td><td>#${h.ref_id ?? '—'}</td><td>${esc(h.status)}</td><td class="muted">${h.created_at ? new Date(h.created_at).toLocaleString() : '—'}</td></tr>`).join('')}</table>
+       ${d.historial.some(h => h.status === 'fallida') ? '<p class="muted">Los fallos se pueden reintentar desde cada tarjeta una vez corregido el problema.</p>' : ''}`
+       : '<p class="muted">Aún no hay ejecuciones registradas.</p>'}
+   </div>
+  </div>`;
+}
+
+function automationPubForm(mine, pubs) {
+  return `<div class="row">
+    <select id="au_base" style="max-width:220px"><option value="">— Partir de una publicación tuya —</option>
+      ${mine.map(l => `<option value="${l.id}" data-p='${esc(JSON.stringify(l))}'>${esc(l.title)}</option>`).join('')}</select>
+    <input id="au_when" type="datetime-local" style="max-width:190px">
+    <button class="btn2" onclick="schedulePub()">Programar</button></div>
+  <p class="muted">La publicación se crea con los datos de la elegida y pasará por el mismo pipeline que una publicación normal (validación, límites, índices y vectores).</p>`;
+}
+
+function automationSubForm(mine) {
+  return `<div class="row">
+    <select id="su_old" style="max-width:220px"><option value="">— Publicación a sustituir —</option>
+      ${mine.map(l => `<option value="${l.id}">${esc(l.title)}</option>`).join('')}</select>
+    <input id="su_title" placeholder="Título del reemplazo" style="max-width:190px">
+    <input id="su_price" type="number" placeholder="Precio FCFA" style="max-width:120px">
+    <select id="su_condition"><option value="caducidad">Al caducar</option><option value="retiro">Al retirar</option><option value="indisponible">Al marcarse no disponible</option><option value="manual">Manual</option></select>
+    <button class="btn2" onclick="createSub()">Crear regla</button></div>`;
+}
+
+async function schedulePub() {
+  const sel = $('#au_base'), when = $('#au_when').value;
+  if (!sel.value) return alert('Elige una publicación base para programar.');
+  if (!when) return alert('Elige la fecha y hora de publicación.');
+  const base = JSON.parse(sel.selectedOptions[0].dataset.p);
+  const body = { payload: { module: base.module, category: base.category, listing_type: 'venta',
+    title: base.title, description: '', city: base.city || '', price: base.price,
+    tags: [], photos: [], attributes: {} }, run_at: new Date(when).toISOString() };
+  try { await api('/api/automations/publications', { method: 'POST', body: JSON.stringify(body) });
+    alert('Publicación programada.'); viewAutomations(); } catch (e) { err(e); }
+}
+
+async function reschedulePub(id) {
+  const when = prompt('Nueva fecha y hora (AAAA-MM-DD HH:MM):');
+  if (!when) return;
+  try { await api('/api/automations/publications/' + id, { method: 'PATCH', body: JSON.stringify({ run_at: new Date(when).toISOString() }) });
+    viewAutomations(); } catch (e) { err(e); }
+}
+
+async function cancelPub(id) {
+  try { await api('/api/automations/publications/' + id, { method: 'DELETE' }); viewAutomations(); } catch (e) { err(e); }
+}
+
+async function retryPub(id) {
+  try { const r = await api('/api/automations/publications/' + id + '/retry', { method: 'POST' });
+    alert(r.status === 'ejecutada' ? 'Publicación ejecutada correctamente.' : 'El reintento falló: ' + (r.error || r.status)); viewAutomations(); } catch (e) { err(e); }
+}
+
+async function createSub() {
+  const oldId = $('#su_old').value, title = $('#su_title').value.trim(), price = parseInt($('#su_price').value, 10);
+  if (!oldId || !title) return alert('Elige la publicación a sustituir y el título del reemplazo.');
+  const mine = (await api('/api/automations/overview')).mis_publicaciones.find(l => l.id == oldId);
+  const body = { old_listing_id: parseInt(oldId, 10), condition: $('#su_condition').value,
+    replacement_payload: { module: mine.module, category: mine.category, listing_type: 'venta',
+      title, description: '', city: mine.city || '', price: isNaN(price) ? null : price,
+      tags: [], photos: [], attributes: {} } };
+  try { await api('/api/automations/substitutions', { method: 'POST', body: JSON.stringify(body) });
+    alert('Regla de sustitución creada.'); viewAutomations(); } catch (e) { err(e); }
+}
+
+async function toggleRule(id, active) {
+  try { await api('/api/automations/substitutions/' + id, { method: 'PATCH', body: JSON.stringify({ active: !!active }) });
+    viewAutomations(); } catch (e) { err(e); }
+}
+
+async function runRule(id) {
+  try { const r = await api('/api/automations/substitutions/' + id + '/run', { method: 'POST' });
+    alert(r.status === 'ejecutada' ? 'Sustitución ejecutada.' : 'No se pudo ejecutar: ' + (r.error || r.status || '')); viewAutomations(); } catch (e) { err(e); }
+}
+
+async function deleteRule(id) {
+  try { await api('/api/automations/substitutions/' + id, { method: 'DELETE' }); viewAutomations(); } catch (e) { err(e); }
+}

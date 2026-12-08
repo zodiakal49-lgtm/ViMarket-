@@ -136,10 +136,28 @@ Características, Intención + RRF). El estado se consulta en
    VIMARKET_EMBEDDING_MODEL=<id-del-modelo-en-tu-proveedor>
    VIMARKET_EMBEDDING_DIM=512
    ```
-3. Reinicia. Si el proveedor devuelve más de 512 dimensiones, el adaptador trunca
-   (estilo MRL); si falla, se desactiva para todo el proceso, se limpian las
-   cachés de vectores y el sistema cae de forma coherente al fallback textual
-   (nunca mezcla espacios vectoriales).
+3. Reinicia. El adaptador EXIGE exactamente 512 dimensiones por representación:
+   si el proveedor devuelve 511, 513 o cualquier otra dimensión, el embedding se
+   RECHAZA (nunca se trunca ni se rellena). Si el proveedor falla, se desactiva
+   para todo el proceso, se limpian las cachés de vectores y el sistema cae de
+   forma coherente al fallback textual (nunca mezcla espacios vectoriales:
+   cada fila persistida guarda su `space_id` — proveedor:modelo:versión:esquema:dim —
+   y las búsquedas solo comparan vectores del mismo espacio).
+
+**Arquitectura vectorial aprobada (PROMPT CORRECTIVO 2):** tres representaciones
+independientes de 512 dimensiones (Identidad, Características, Intención) y un
+vector COMBINADO de 1.536 dimensiones obtenido por CONCATENACIÓN (512+512+512);
+no es un segundo modelo. Un vector de consulta de 512 solo se compara con su
+columna de 512; el combinado de 1.536 solo con `embedding_combined`. La
+recuperación usa las CUATRO estrategias (identidad, características, intención y
+combinada) fusionadas por RRF (`app/core.py::_pgvector_query_orders`), y una
+dimensión incompatible lanza error — nunca una lista vacía silenciosa.
+Los fallos de sincronización/búsqueda quedan registrados en el sistema de
+observabilidad (`app/engine/observability.py`, eventos en memoria y log
+`vimarket.motores`), distinguiendo éxito, sin resultados, servicio no disponible,
+error de configuración/credenciales, error dimensional y error de persistencia.
+El estado por fila (`embedding_state`: sincronizado/pendiente/error) permite
+reindexar solo lo necesario (`vector_store.stale_vector_rows()` / `reindex_stale()`).
 4. **Precio excluido de los embeddings:** los textos vectorizados
    (`semantic.py`) no incluyen `price`; el precio se aplica con filtros y
    reglas (presupuesto obligatorio en matching y búsqueda).

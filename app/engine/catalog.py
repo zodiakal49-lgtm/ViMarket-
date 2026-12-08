@@ -64,7 +64,7 @@ PLANS = {
         "shops": 2,
         "shop_same_module_only": True,
         "promotions_free_per_week": 4,
-        "market_intelligence": "profesional",
+        "market_intelligence": "avanzada",
         "auto_publications_per_week": 3,
         "auto_substitutions_per_week": 3,
     },
@@ -196,9 +196,9 @@ LEAD_CAMPAIGN_PACKAGES = {
 }
 
 # Niveles de Inteligencia de Mercado (PROMPT MAESTRO sección 6): Básica,
-# Profesional y Empresarial. Asignación: Premium->Básica, Business->Profesional,
-# Empresarial->Empresarial.
-INTELLIGENCE_LEVELS = ["basica", "profesional", "empresarial"]
+# Avanzada y Empresarial. Asignación: Premium->Básica, Business->Avanzada,
+# Empresarial->Empresarial. (El nombre de un plan nunca es un nivel.)
+INTELLIGENCE_LEVELS = ["basica", "avanzada", "empresarial"]
 
 # Compatibilidad mínima para habilitar llamadas (documento: Objetivo 2)
 CALL_COMPATIBILITY_THRESHOLD = 0.90
