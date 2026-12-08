@@ -1381,8 +1381,8 @@ app.get('/sw.js', (_req, res) => {
 
 app.use('/static', express.static(STATIC_DIR));
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
-const HOST = process.env.HOST || '0.0.0.0';
+const PORT = 3000;
+const HOST = '0.0.0.0';
 
 app.listen(PORT, HOST, () => {
   console.log(`ViMarket server running at http://${HOST}:${PORT}`);
