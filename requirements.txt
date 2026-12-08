@@ -1,6 +1,7 @@
 # ViMarket — 100% software libre y gratuito. Sin servicios de pago.
 fastapi>=0.110
 uvicorn>=0.29
+python-multipart>=0.0.9  # subida de fotografias (multipart/form-data, requerido por FastAPI)
 pydantic>=2.6
 
 # Objetivo 1 — Búsqueda inteligente
