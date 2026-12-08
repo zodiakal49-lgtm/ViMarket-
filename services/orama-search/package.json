@@ -1,0 +1,10 @@
+{
+  "name": "vimarket-orama-search",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Microservicio Orama v3 de ViMarket: índice de publicaciones con BM25, filtros por módulo y autocompletado. Interopera con el backend FastAPI por HTTP interno (token compartido). Arranque: VIMARKET_INTERNAL_TOKEN=... node server.js",
+  "dependencies": {
+    "@orama/orama": "^3.1.18"
+  }
+}

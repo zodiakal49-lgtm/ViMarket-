@@ -11,36 +11,8 @@ from datetime import datetime, timezone
 from app import db
 
 
-def _run_job(name: str, fn) -> None:
-    """Persistencia y trazabilidad de cada ejecución (tabla job_runs).
-    Un fallo queda registrado y no detiene el siguiente ciclo (idempotencia)."""
-    from datetime import datetime
-    started = datetime.now(timezone.utc).isoformat()
-    rid = db.execute(
-        "INSERT INTO job_runs (job_name, started_at, ok) VALUES (?,?,0)", (name, started))
-    try:
-        result = fn()
-        db.execute(
-            "UPDATE job_runs SET finished_at = ?, ok = 1, result = ? WHERE id = ?",
-            (datetime.now(timezone.utc).isoformat(), str(result)[:400], rid))
-    except Exception as exc:
-        db.execute(
-            "UPDATE job_runs SET finished_at = ?, ok = 0, error = ? WHERE id = ?",
-            (datetime.now(timezone.utc).isoformat(), str(exc)[:400], rid))
-        print(f"[scheduler] error en {name}:", exc)
-
-
-def expiry_cycle() -> dict:
-    """Marca como 'expirada' las publicaciones activas caducadas (VIMARKET_LISTING_DAYS)."""
-    from datetime import datetime
-    now = datetime.now(timezone.utc).isoformat()
-    cur = db.query_one(
-        "SELECT COUNT(*) AS c FROM listings WHERE status = 'activa' AND expires_at IS NOT NULL AND expires_at < ?",
-        (now,))
-    db.execute(
-        "UPDATE listings SET status = 'expirada' WHERE status = 'activa' AND expires_at IS NOT NULL AND expires_at < ?",
-        (now,))
-    return {"expiradas": cur["c"]}
+from app.jobs import (run_job as _run_job, expiry_cycle, orphan_cleanup_cycle,
+                      reminder_cycle, relation_engine_cycle, reembed_cycle)
 
 
 def start_scheduler():
@@ -63,12 +35,7 @@ def start_scheduler():
         return None
     from app.core import _ensure_index
     from app.engine import ml
-
-    def relation_engine_cycle():
-        from app.commercial import opportunities_cycle
-        result = opportunities_cycle()
-        print("[motor-relaciones] ciclo:", result.get("opportunities_created"),
-              "oportunidades creadas,", result.get("ml_recommendations_sent", 0), "recomendaciones ML")
+    from app.jobs import distribution_cycle, index_refresh_cycle
 
     def daily_cycle():
         _ensure_index()
@@ -81,10 +48,18 @@ def start_scheduler():
     sched.add_job(lambda: _run_job("motor_relaciones_continuo", relation_engine_cycle),
                   "interval", minutes=10,
                   id="motor_relaciones_continuo", max_instances=1, coalesce=True)
-    sched.add_job(lambda: _run_job("refresco_indice", _ensure_index),
+    sched.add_job(lambda: _run_job("recordatorios_caducidad", reminder_cycle),
+                  "cron", hour=7, minute=0, id="recordatorios_caducidad")
+    sched.add_job(lambda: _run_job("refresco_indice", index_refresh_cycle),
                   "interval", hours=1, id="refresco_indice")
+    sched.add_job(lambda: _run_job("distribucion_oportunidades", distribution_cycle),
+                  "cron", minute=0, id="distribucion_oportunidades")
     sched.add_job(lambda: _run_job("expiracion_publicaciones", expiry_cycle),
                   "cron", hour=5, minute=0, id="expiracion_publicaciones")
+    sched.add_job(lambda: _run_job("reembed_publicaciones", reembed_cycle),
+                  "cron", hour=5, minute=30, id="reembed_publicaciones")
+    sched.add_job(lambda: _run_job("limpieza_huerfanos", orphan_cleanup_cycle),
+                  "cron", hour=4, minute=30, id="limpieza_huerfanos")
     sched.start()
     return sched
 
@@ -100,8 +75,11 @@ def main():
     from app.seed import seed
     from app.engine import catalog
     if "--seed" in sys.argv:
-        result = seed()
-        print("Base de datos lista:", result)
+        if not catalog.DEMO_MODE:
+            print("--seed ignorado: los datos de demostración solo se crean con VIMARKET_DEMO=1.")
+        else:
+            result = seed()
+            print("Base de datos lista:", result)
     elif catalog.DEMO_MODE:
         result = seed()
         print("Base de datos lista (modo demo):", result)

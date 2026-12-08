@@ -118,20 +118,27 @@ def reciprocal_rank_fusion(rankings: list[list[int]], k: int = RRF_K) -> list[tu
 
 
 def fused_search(base_results: list[dict], whoosh_ranked: list[int],
-                 query: str, limit: int = 30) -> tuple[list[dict], dict]:
-    """Coordina los tres motores: filtro inteligente local, Whoosh BM25F y
-    motor semántico local, mediante RRF. Devuelve (resultados ordenados, info)."""
+                 query: str, limit: int = 30,
+                 extra_rankings: list[list[int]] | None = None) -> tuple[list[dict], dict]:
+    """Coordina los motores de recuperación: filtro inteligente local, Whoosh
+    BM25F, motor semántico local y (si está disponible) Orama v3, mediante RRF.
+    Devuelve (resultados ordenados, info)."""
     base_order = [r["id"] for r in base_results if r.get("id") is not None]
     semantic = semantic_scores(query, base_results)
     semantic_order = [lid for lid, _ in sorted(semantic.items(), key=lambda kv: (-kv[1], kv[0]))
                       if semantic[lid] > 0.01]
-    fused = reciprocal_rank_fusion([base_order, whoosh_ranked, semantic_order])
+    rankings = [base_order, whoosh_ranked, semantic_order]
+    orama_online = False
+    if extra_rankings:
+        rankings.extend(extra_rankings)
+        orama_online = True
+    fused = reciprocal_rank_fusion(rankings)
     order = {lid: (pos, score) for pos, (lid, score) in enumerate(fused)}
     ranked = [r for r in base_results if r["id"] in order]
     ranked.sort(key=lambda r: order[r["id"]][0])
     info = {
         "engines": {"local": len(base_order), "whoosh_bm25f": len(whoosh_ranked),
-                    "semantic_vectors": N_FEATURES},
+                    "semantic_vectors": N_FEATURES, "orama": orama_online},
         "semantic_scores": {str(k): round(v, 4) for k, v in semantic.items()
                             if v > 0.05},
         "fusion": "reciprocal_rank_fusion(k=%d)" % RRF_K,

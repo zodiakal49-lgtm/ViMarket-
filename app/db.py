@@ -7,6 +7,11 @@ import sqlite3
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("VIMARKET_DB", os.path.join(os.path.dirname(__file__), "..", "vimarket.db"))
+POSTGRES_URL = os.environ.get("VIMARKET_DATABASE_URL", "").strip()
+
+
+def backend() -> str:
+    return "postgres" if POSTGRES_URL else "sqlite"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -21,7 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     plan TEXT DEFAULT 'gratis',
     plan_period TEXT,
     plan_expires TEXT,
-    balance INTEGER DEFAULT 50000,
+    balance INTEGER DEFAULT 0,
     consent_opportunities INTEGER DEFAULT 1,
     consent_campaigns INTEGER DEFAULT 0,
     equity_score REAL DEFAULT 1.0,
@@ -272,6 +277,31 @@ def init_db() -> None:
         conn.execute("ALTER TABLE listings ADD COLUMN expires_at TEXT")
     conn.commit()
     conn.close()
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def atomic():
+    """Transacción atómica (BEGIN IMMEDIATE en SQLite): bloquea la escritura
+    desde el inicio, garantizando que lecturas y escrituras dentro del bloque
+    ven un estado consistente y que confirmaciones simultáneas se serialicen.
+    Uso:
+        with db.atomic() as conn:
+            row = conn.execute("SELECT ...", (...)).fetchone()
+            ...
+    Cualquier excepción hace ROLLBACK."""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def record_migration(name: str) -> bool:

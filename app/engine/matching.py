@@ -103,6 +103,8 @@ def mandatory_checks(need: dict, listing: dict) -> MandatoryCheck:
             failed.append("venta_vs_alquiler")
         if need["listing_type"] == "alquiler" and listing["listing_type"] == "venta":
             failed.append("alquiler_vs_venta")
+    elif need.get("listing_type") and not listing.get("listing_type"):
+        failed.append("listing_type_no_verificable")
     if need.get("category") and listing.get("category"):
         if need["category"] != listing["category"] and not need.get("any_category"):
             failed.append("categoria")

@@ -12,11 +12,15 @@ externa). Este documento NO contiene secretos reales.
 | Bancos | Confirmación manual por administración. Igual que Muni Dinero | MANUAL OPERATIVO (sin API) |
 | PostgreSQL / Supabase | `DATABASE_URL` (psql/Supabase) + esquema `db/postgres_schema.sql` | PREPARADA — PENDIENTE DE BASE DE DATOS |
 | pgvector + HNSW | Incluidos en `db/postgres_schema.sql` (extensión `vector`) | PREPARADA — PENDIENTE DE BASE DE DATOS |
+| Orama v3 (microservicio Node) | Arrancar `services/orama-search/server.js` con `VIMARKET_INTERNAL_TOKEN`; en la app: `VIMARKET_ORAMA_URL` (+ opcional `VIMARKET_ORAMA_PORT`, `VIMARKET_ORAMA_TIMEOUT`) | IMPLEMENTADA Y VERIFICADA (probada en vivo; sin URL se usa el BM25 interno) |
+| Upstash Redis (rate limiting) | `VIMARKET_UPSTASH_REDIS_REST_URL`, `VIMARKET_UPSTASH_REDIS_REST_TOKEN` | IMPLEMENTADA (API REST oficial; sin credenciales funciona el limitador local) |
+| pg-boss (colas) | `services/jobs-worker/` con `VIMARKET_DATABASE_URL` + `VIMARKET_INTERNAL_TOKEN` + `VIMARKET_API_URL` | IMPLEMENTADA — REQUIERE POSTGRESQL (sin esa variable el worker se detiene con error claro) |
+| Token interno (`VIMARKET_INTERNAL_TOKEN`) | Variable compartida por Orama y el worker; autoriza `/api/internal/jobs/*` | IMPLEMENTADA Y VERIFICADA (sin token los endpoints internos quedan desactivados, 403) |
 | Embeddings (EmbeddingGemma 2) | `VIMARKET_EMBEDDING_URL`, `VIMARKET_EMBEDDING_API_KEY`, opcional `VIMARKET_EMBEDDING_MODEL`, `VIMARKET_EMBEDDING_DIM`, `VIMARKET_EMBEDDING_TIMEOUT` | PREPARADA — PENDIENTE DE CLAVE (fallback textual activo) |
 | Cloudflare R2 (fotografías) | `VIMARKET_STORAGE=r2`, `VIMARKET_R2_ENDPOINT`, `VIMARKET_R2_BUCKET`, `VIMARKET_R2_ACCESS_KEY_ID`, `VIMARKET_R2_SECRET_ACCESS_KEY`, opcional `VIMARKET_R2_PUBLIC_BASE` | PREPARADA — PENDIENTE DE CLAVE (backend local activo) |
 | Sentry (errores) | `VIMARKET_SENTRY_DSN`, opcional `VIMARKET_SENTRY_TRACES_RATE`, `VIMARKET_ENV` | PREPARADA — PENDIENTE DE CLAVE |
-| PostHog (analítica) | Requiere decisión de privacidad/consentimiento y cliente HTTP con su API oficial | PENDIENTE (con motivo: no se simulan analíticas de terceros) |
-| Metabase (análisis comercial) | Servicio aparte; se conecta a PostgreSQL cuando exista | PENDIENTE (depende de PostgreSQL) |
+| PostHog (analítica) | `VIMARKET_POSTHOG_API_KEY`, opcional `VIMARKET_POSTHOG_HOST` (default https://eu.i.posthog.com) | PREPARADA — PENDIENTE DE CLAVE (SDK oficial posthog instalado; sin clave no se envía ningún evento) |
+| Metabase (análisis comercial) | Despliegue reproducible en `deploy/metabase/` (docker-compose + `analytics_views.sql`), conexión SOLO LECTURA a PostgreSQL | PREPARADA — PENDIENTE DE POSTGRESQL |
 | Resend (correo) | Requiere cuenta con remitente verificado; sin caso de uso activo aún (notificaciones son internas del chat) | PENDIENTE (con motivo) |
 
 ---
@@ -152,3 +156,77 @@ validación por magic bytes, límite de 5 MB y borrado autorizado.
    EmbeddingGemma 2) — opcional, el fallback textual funciona.
 5. `VIMARKET_SENTRY_DSN` — opcional.
 6. `DATABASE_URL` de PostgreSQL/Supabase — para la migración de producción.
+
+---
+
+## Orama v3 — microservicio de búsqueda (implementado y verificado)
+
+Función: motor de búsqueda textual BM25 + tolerancia a erratas sobre las cuatro
+módulos, integrado al RRF (Reciprocal Rank Fusion) de la app.
+
+- Código: `services/orama-search/server.js` (Node 22, `@orama/orama ^3`).
+- Arranque: `VIMARKET_INTERNAL_TOKEN=<token> node services/orama-search/server.js`
+  (escucha SOLO en 127.0.0.1:8710; autenticación Bearer obligatoria).
+- En la app: `VIMARKET_ORAMA_URL=http://127.0.0.1:8710` y el mismo
+  `VIMARKET_INTERNAL_TOKEN`.
+- Verificación: `GET /api/health` → `integrations.orama.engine == "orama_v3_node"`;
+  en una búsqueda, `engine_coordination.engines.orama == true`.
+- Sin URL o con el servicio caído: fallback automático al BM25 interno
+  (`engine == "fallback_bm25_interno"`). Verificado en pruebas E2E.
+
+## Upstash Redis — rate limiting distribuido (implementado)
+
+Función: límite de peticiones compartido entre instancias vía API REST oficial
+de Upstash (pipeline INCR + EXPIRE NX, ventana fija). Incluye circuit breaker
+(30 s) y fallback local por proceso si Upstash no responde.
+
+- Variables: `VIMARKET_UPSTASH_REDIS_REST_URL`, `VIMARKET_UPSTASH_REDIS_REST_TOKEN`
+  (Upstash Console → tu base de datos → REST API).
+- Sin credenciales: limitador local (ventana deslizante), mismo comportamiento.
+- Verificación: `GET /api/health` → `integrations.ratelimit.mode`:
+  `upstash` (distribuido) o `local`.
+
+## PostHog — analítica de producto (implementada, pendiente de clave)
+
+Función: eventos de producto (registro, login, búsqueda, búsqueda IA, vistas,
+clics, publicación, favoritos, mensajes, suscripciones, pagos, promociones,
+campañas, contacto) SIN datos personales.
+
+- Privacidad garantizada en código (`app/analytics_external.py`): lista blanca
+  de 17 tipos de evento; se eliminan claves sensibles (teléfono, email,
+  contraseña, consultas, textos, referencias…); solo valores numéricos/bool o
+  strings ≤ 64 caracteres; identificadores pseudonimizados (`user-<id>`).
+- Variables: `VIMARKET_POSTHOG_API_KEY` (PostHog → Settings → Project API keys,
+  clave `phc_...`), opcional `VIMARKET_POSTHOG_HOST` (EU por defecto).
+- Sin clave: no se envía NINGÚN evento (verificado).
+
+## pg-boss — colas persistentes (implementado, requiere PostgreSQL)
+
+Función: trabajos programados de larga duración con persistencia, reintentos e
+idempotencia (recordatorios de caducidad, expiración de publicaciones, motor de
+relaciones, distribución de oportunidades, refresco de índices, re-embeddings).
+
+- Código: `services/jobs-worker/` (Node 22, `pg-boss ^10`).
+- Requiere: `VIMARKET_DATABASE_URL` (PostgreSQL/Supabase), `VIMARKET_API_URL`
+  (URL de la API ViMarket) y `VIMARKET_INTERNAL_TOKEN`.
+- Sin `VIMARKET_DATABASE_URL` el worker se detiene con un error claro: nunca
+  simula ejecuciones.
+- Los trabajos llaman a `POST /api/internal/jobs/<nombre>` de la API, que exige
+  `Authorization: Bearer <VIMARKET_INTERNAL_TOKEN>` y registra cada ejecución en
+  la tabla `job_runs` (trazabilidad e idempotencia).
+- Nota: en un solo servidor, el scheduler interno (APScheduler) ya ejecuta estos
+  ciclos; pg-boss es la vía de escalado con varias instancias.
+
+## Metabase — análisis comercial (preparado, requiere PostgreSQL)
+
+- Despliegue: `deploy/metabase/docker-compose.yml` (imagen oficial `metabase/metabase`,
+  puerto solo local 127.0.0.1:3030, credenciales de la BD de aplicación por variables).
+- Vistas de negocio listas: `deploy/metabase/analytics_views.sql`
+  (conversión búsqueda→contacto, ingresos por suscripciones/publicidad,
+  rendimiento de módulos, actividad de vendedores, campañas, demanda no
+  cubierta, crecimiento, trazabilidad de tareas).
+- Seguridad: crear un usuario PostgreSQL de SOLO LECTURA para Metabase
+  (instrucciones en el propio docker-compose.yml). Nunca exponer públicamente
+  sin autenticación.
+- Verificación: tras `docker compose up -d`, `GET http://127.0.0.1:3030/api/health`
+  debe responder `{"status":"ok"}`.

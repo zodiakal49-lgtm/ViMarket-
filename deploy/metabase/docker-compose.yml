@@ -1,0 +1,43 @@
+# Metabase para analitica comercial de ViMarket.
+#
+# Requiere PostgreSQL/Supabase (VIMARKET_DATABASE_URL). El contenedor de
+# Metabase necesita su propia base de datos de aplicacion (MDB_APP_DB) y se
+# conecta al PostgreSQL de ViMarket en modo SOLO LECTURA mediante un usuario
+# dedicado (VIMARKET_PG_READONLY_USER / VIMARKET_PG_READONLY_PASSWORD).
+#
+# Despliegue:
+#   1. Crear el usuario de solo lectura en PostgreSQL:
+#        CREATE USER metabase_ro WITH PASSWORD '<password>';
+#        GRANT CONNECT ON DATABASE vimarket TO metabase_ro;
+#        GRANT USAGE ON SCHEMA public TO metabase_ro;
+#        GRANT SELECT ON ALL TABLES IN SCHEMA public TO metabase_ro;
+#        ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO metabase_ro;
+#   2. Cargar las vistas de negocio: psql ... -f analytics_views.sql
+#   3. docker compose up -d
+#   4. Abrir la interfaz y completar el asistente inicial (credenciales admin
+#      de Metabase por variables de entorno, no publicadas en el repositorio).
+#
+# Nunca exponer el puerto publicamente sin autenticacion y control de acceso.
+
+services:
+  metabase:
+    image: metabase/metabase:v0.52.7
+    container_name: vimarket-metabase
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3030:3000"
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_DBNAME: ${MDB_APP_DB:-metabaseappdb}
+      MB_DB_PORT: 5432
+      MB_DB_USER: ${MDB_APP_DB_USER}
+      MB_DB_PASS: ${MDB_APP_DB_PASS}
+      MB_DB_HOST: ${MDB_APP_DB_HOST}
+      MB_SITE_URL: ${MB_SITE_URL}
+      MB_ANON_TRACKING_ENABLED: "false"
+    depends_on: []
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5

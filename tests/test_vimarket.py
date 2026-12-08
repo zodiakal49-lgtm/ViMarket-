@@ -825,3 +825,157 @@ def test_produccion_sin_datos_demo():
         catalog.DEMO_MODE = old
     finally:
         db.DB_PATH = old_db_path
+
+
+# ---------------------------------------------------------------- Ronda 3: consolidacion
+def test_confirmacion_pago_simultanea_idempotente():
+    """Dos administradores confirman el mismo pago a la vez: exactamente una
+    confirmacion tiene exito y el saldo se acredita una sola vez."""
+    import threading
+    from fastapi.testclient import TestClient as _TC
+    h_user = _headers("concurrencia@x.gq")
+    r = client.post("/api/payments/request", json={"kind": "saldo", "amount": 20000, "method": "muni_dinero"},
+                    headers=h_user)
+    pid = r.json()["payment_id"]
+    h_admin = client.post("/api/auth/login", json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
+    ha = {"Authorization": "Bearer " + h_admin["token"]}
+    uid = db.query_one("SELECT id FROM users WHERE email = 'concurrencia@x.gq'")["id"]
+    saldo_antes = db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"]
+
+    outcomes = []
+
+    def _confirm():
+        c = _TC(app)
+        try:
+            outcomes.append(c.post("/api/admin/payments/%d/confirm" % pid, headers=ha).status_code)
+        except Exception as exc:
+            outcomes.append(500)
+
+    threads = [threading.Thread(target=_confirm) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert outcomes.count(200) == 1
+    saldo_despues = db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"]
+    assert saldo_despues - saldo_antes == 20000
+
+
+def test_matching_listing_type_no_verificable():
+    """Necesidad exige alquiler y la publicacion no declara listing_type: rechazo."""
+    from app.engine import matching as m
+    need = {"module": "viviendas_terrenos", "category": "Alquiler", "listing_type": "alquiler",
+            "title": "Piso en alquiler", "city": "Bata"}
+    listing = {"module": "viviendas_terrenos", "category": "Alquiler", "title": "Piso amplio",
+               "listing_type": None, "status": "activa", "city": "Bata"}
+    chk = m.mandatory_checks(need, listing)
+    assert not chk.passed
+    assert "listing_type_no_verificable" in chk.failed_rules
+    assert m.match_need_to_listings(need, [listing]) == []
+
+
+def test_seed_produccion_no_crea_datos():
+    """seed() sin modo demo no crea usuarios ni anuncios de demostracion."""
+    from app.engine import catalog
+    from app import seed as seed_mod
+    old_db_path, old_demo = db.DB_PATH, catalog.DEMO_MODE
+    db.DB_PATH = "/tmp/vimarket_seed_prod_test.db"
+    if os.path.exists(db.DB_PATH):
+        os.remove(db.DB_PATH)
+    db.init_db()
+    catalog.DEMO_MODE = False
+    try:
+        res = seed_mod.seed()
+        assert res["demo"] is False
+        assert db.query_one("SELECT COUNT(*) AS c FROM users")["c"] == 0
+        assert db.query_one("SELECT COUNT(*) AS c FROM listings")["c"] == 0
+    finally:
+        db.DB_PATH = old_db_path
+        catalog.DEMO_MODE = old_demo
+        if os.path.exists("/tmp/vimarket_seed_prod_test.db"):
+            os.remove("/tmp/vimarket_seed_prod_test.db")
+
+
+def test_orama_client_fallback_sin_servicio():
+    """Sin VIMARKET_ORAMA_URL el cliente no esta disponible y search devuelve []: BM25 interno."""
+    from app.engine import orama_client
+    old = os.environ.pop("VIMARKET_ORAMA_URL", None)
+    try:
+        assert orama_client.available() is False
+        assert orama_client.search("Samsung Galaxy") == []
+        st = orama_client.status()
+        assert st["configured"] is False and st["engine"] == "fallback_bm25_interno"
+    finally:
+        if old is not None:
+            os.environ["VIMARKET_ORAMA_URL"] = old
+
+
+def test_ratelimit_local_sin_upstash():
+    """Sin credenciales Upstash, el limite funciona en modo local."""
+    from app import ratelimit
+    old_url = os.environ.pop("VIMARKET_UPSTASH_REDIS_REST_URL", None)
+    old_tok = os.environ.pop("VIMARKET_UPSTASH_REDIS_REST_TOKEN", None)
+    try:
+        assert ratelimit.upstash_configured() is False
+        assert ratelimit.allow("test_local_rl", limit=2, window_seconds=60) is True
+        assert ratelimit.allow("test_local_rl", limit=2, window_seconds=60) is True
+        assert ratelimit.allow("test_local_rl", limit=2, window_seconds=60) is False
+    finally:
+        if old_url is not None:
+            os.environ["VIMARKET_UPSTASH_REDIS_REST_URL"] = old_url
+        if old_tok is not None:
+            os.environ["VIMARKET_UPSTASH_REDIS_REST_TOKEN"] = old_tok
+        ratelimit._HITS.pop("test_local_rl", None)
+
+
+def test_posthog_privacidad_props():
+    """PostHog no envia claves sensibles ni valores largos o no primitivos."""
+    from app import analytics_external
+    props = {"module": "vehiculos", "phone": "222123456", "email": "a@b.gq", "password": "secreto",
+             "query": "toyota hilux", "price": 1000, "ok": True, "description": "x" * 200, "nested": {"a": 1}}
+    clean = analytics_external._clean_props(props)
+    assert clean == {"module": "vehiculos", "price": 1000, "ok": True}
+
+
+def test_limpieza_huerfanos():
+    """Un archivo de imagen sin publicacion que lo referencie se elimina."""
+    import run as run_mod
+    from app import storage
+    uploads = storage.UPLOADS_DIR
+    os.makedirs(uploads, exist_ok=True)
+    hu = os.path.join(uploads, "huerfano_test_abc.jpg")
+    with open(hu, "wb") as f:
+        f.write(b"\xff\xd8\xff" + b"0" * 32)
+    res = run_mod._run_job("limpieza_huerfanos_test", run_mod.orphan_cleanup_cycle)
+    assert res["huerfanos_eliminados"] >= 1
+    assert not os.path.exists(hu)
+    job = db.query_one("SELECT * FROM job_runs WHERE job_name = 'limpieza_huerfanos_test' ORDER BY id DESC")
+    assert job and job["ok"] == 1
+
+
+def test_health_diagnostico_integraciones():
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    ints = r.json()["integrations"]
+    for key in ("database", "orama", "embeddings", "sms", "storage", "ratelimit", "analytics", "sentry"):
+        assert key in ints
+    assert ints["database"]["backend"] == "sqlite"
+    assert ints["orama"]["configured"] is False or ints["orama"]["engine"]
+
+
+def test_internal_jobs_token_obligatorio():
+    old = os.environ.get("VIMARKET_INTERNAL_TOKEN")
+    os.environ["VIMARKET_INTERNAL_TOKEN"] = "test-token-12345"
+    try:
+        assert client.post("/api/internal/jobs/indices").status_code == 403
+        assert client.post("/api/internal/jobs/indices",
+                           headers={"Authorization": "Bearer equivocado"}).status_code == 403
+        ok = client.post("/api/internal/jobs/indices", headers={"Authorization": "Bearer test-token-12345"})
+        assert ok.status_code == 200 and ok.json()["job"] == "indices"
+        assert client.post("/api/internal/jobs/inexistente",
+                           headers={"Authorization": "Bearer test-token-12345"}).status_code == 404
+    finally:
+        if old is None:
+            os.environ.pop("VIMARKET_INTERNAL_TOKEN", None)
+        else:
+            os.environ["VIMARKET_INTERNAL_TOKEN"] = old

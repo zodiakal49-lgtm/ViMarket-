@@ -42,6 +42,12 @@ def _ensure_admin():
 
 
 def seed():
+    """Datos de ejemplo: SOLO con VIMARKET_DEMO=1. En producción, `--seed` no
+    crea cuentas ni anuncios de demostración (solo garantiza el administrador)."""
+    if not catalog.DEMO_MODE:
+        _ensure_admin()
+        return {"ok": True, "demo": False,
+                "note": "Producción: no se crean datos de demostración. Activa VIMARKET_DEMO=1 para datos de ejemplo."}
     if db.query_one("SELECT id FROM users WHERE email = 'vendedor@vimarket.gq'"):
         _ensure_admin()
         return {"ok": True, "note": "Los datos de ejemplo ya existen."}

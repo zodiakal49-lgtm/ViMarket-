@@ -106,3 +106,16 @@ def presigned_url(key: str, expires_seconds: int = 3600) -> str | None:
     return _client().generate_presigned_url(
         "get_object", Params={"Bucket": os.environ["VIMARKET_R2_BUCKET"], "Key": key},
         ExpiresIn=expires_seconds)
+
+
+def list_keys() -> list[str]:
+    """Claves de todos los archivos almacenados (para limpieza de huérfanos)."""
+    if backend() == "r2":
+        if not r2_configured():
+            return []
+        resp = _client().list_objects_v2(Bucket=os.environ["VIMARKET_R2_BUCKET"],
+                                         Prefix="uploads/")
+        return [o["Key"] for o in resp.get("Contents", [])]
+    if not os.path.isdir(UPLOADS_DIR):
+        return []
+    return sorted(os.listdir(UPLOADS_DIR))

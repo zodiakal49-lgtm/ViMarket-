@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import os
 
-from . import db, obs, ratelimit, sms, storage
-from .engine import ai_search, analytics, catalog, matching, ml, nlp, opportunities, plans, search_index, semantic, thesaurus
+from . import analytics_external, db, obs, ratelimit, sms, storage
+from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, opportunities, orama_client, plans, search_index, semantic, thesaurus
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
@@ -42,11 +42,15 @@ def jd(obj) -> str:
 
 
 def _ensure_index() -> None:
-    """Mantiene el índice Whoosh sincronizado con la base de datos."""
+    """Mantiene el índice Whoosh sincronizado con la base de datos y reindexa
+    el microservicio Orama cuando está configurado y su índice está vacío."""
     try:
         rows = db.query("SELECT * FROM listings")
         if search_index.doc_count() != len(rows):
             search_index.rebuild([listing_dict(r) for r in rows])
+        if orama_client.base_url() and not orama_client._indexed_once[0]:
+            if orama_client.reindex([listing_dict(r) for r in rows if r["status"] == "activa"]):
+                orama_client._indexed_once[0] = True
     except Exception:
         pass
 
@@ -136,6 +140,9 @@ def log_event(user_id: int | None, event_type: str, target_type: str | None = No
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (user_id, session_id, event_type, target_type, target_id, module, category,
          jd(meta or {}), db.now_iso()))
+    analytics_external.track(event_type, user_id,
+                             {"target_type": target_type, "target_id": target_id,
+                              "module": module, "category": category, **(meta or {})})
 
 
 def notify(user_id: int, ntype: str, title: str, body: str = ""):
@@ -322,9 +329,39 @@ def delete_photo(name: str, request: Request):
     return {"ok": True}
 
 
+@app.post("/api/internal/jobs/{job_name}")
+def internal_job(job_name: str, request: Request):
+    """Ejecuta un trabajo de fondo a peticion del worker pg-boss.
+
+    Autenticacion obligatoria: Bearer VIMARKET_INTERNAL_TOKEN. Si el token no
+    esta configurado el endpoint queda desactivado (403), nunca abierto."""
+    from . import jobs as jobs_mod
+    if not jobs_mod.internal_token_valid(request):
+        raise HTTPException(403, "Endpoint interno: token no valido o no configurado.")
+    fn = jobs_mod.JOBS.get(job_name)
+    if fn is None:
+        raise HTTPException(404, f"Trabajo desconocido: {job_name}")
+    result = jobs_mod.run_job(f"internal_{job_name}", fn)
+    if result.get("ok") is False:
+        raise HTTPException(500, f"Trabajo {job_name} fallo: {result.get('error', '')}")
+    return {"ok": True, "job": job_name, **result}
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "ViMarket", "time": db.now_iso()}
+    integrations = {
+        "database": {"backend": db.backend(), "ok": True},
+        "orama": orama_client.status(),
+        "embeddings": embedding_provider.provider_status(),
+        "sms": {"configured": sms.provider_configured()},
+        "storage": {"backend": storage.backend(), "r2_configured": storage.r2_configured()},
+        "ratelimit": {"distributed": ratelimit.upstash_configured(),
+                      "mode": "upstash" if ratelimit.upstash_configured() else "local"},
+        "analytics": analytics_external.status(),
+        "sentry": {"configured": bool(os.environ.get("VIMARKET_SENTRY_DSN", "").strip())},
+    }
+    return {"ok": True, "service": "ViMarket", "time": db.now_iso(),
+            "integrations": integrations}
 
 
 @app.get("/api/catalog")
@@ -513,6 +550,7 @@ def create_listing(data: ListingCreate, request: Request):
     needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
     new_listing = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (lid,)))
     search_index.upsert(new_listing)
+    orama_client.upsert_listing(new_listing)
     matches = opportunities.instant_opportunities_on_publish(
         new_listing, [need_dict(n) for n in needs_rows if n["owner_id"] != u["id"]])
     for m in matches[:5]:
@@ -711,6 +749,7 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
     if action == "eliminar":
         db.execute("UPDATE listings SET status = 'eliminada' WHERE id = ?", (listing_id,))
         search_index.remove(listing_id)
+        orama_client.remove_listing(listing_id)
         return {"ok": True, "status": "eliminada"}
     if action == "promocionar":
         week_start = plans.week_window_start().isoformat()
@@ -825,7 +864,13 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
         results = smart_filter([listing_dict(r) for r in rows], q)
     ranked = search_index.search(q_corrected or q, module=module)
     whoosh_order = [hit["listing_id"] for hit in ranked]
-    results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q)
+    extra: list[list[int]] = []
+    if orama_client.base_url():
+        orama_order = orama_client.search(q_corrected or q, module=module)
+        if orama_order:
+            extra.append(orama_order)
+    results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q,
+                                                 extra_rankings=extra or None)
     if u:
         log_event(u["id"], "search", "search", None, module, None,
                   {"query": q, "results": len(results[:limit])})

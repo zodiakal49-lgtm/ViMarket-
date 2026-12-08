@@ -1,0 +1,96 @@
+// Worker de trabajos de ViMarket (pg-boss).
+//
+// Requiere PostgreSQL: VIMARKET_DATABASE_URL (misma base que usara la app
+// cuando se conecte a Supabase/PostgreSQL). Sin esa variable el worker se
+// detiene con un error claro: nunca simula ejecuciones.
+//
+// Variables:
+//   VIMARKET_DATABASE_URL      Cadena de conexion PostgreSQL (obligatoria)
+//   VIMARKET_INTERNAL_TOKEN    Token Bearer para llamar a endpoints internos de la API
+//   VIMARKET_API_URL           URL base de la API ViMarket (default http://127.0.0.1:8000)
+//   VIMARKET_JOBS_POLL_SECONDS Intervalo de sondeo de colas (default 10)
+//
+// Trabajos que ejecuta (llamando a la API, que mantiene la logica de negocio):
+//   recordatorios_caducidad  -> POST /api/internal/jobs/recordatorios
+//   caducar_publicaciones    -> POST /api/internal/jobs/caducidad
+//   motor_relaciones         -> POST /api/internal/jobs/relaciones
+//   distribuir_oportunidades -> POST /api/internal/jobs/oportunidades
+//   limpiar_indices          -> POST /api/internal/jobs/indices
+//   reembed_pendientes       -> POST /api/internal/jobs/embeddings
+//
+// Idempotencia: los endpoints internos registran cada ejecucion en la tabla
+// job_runs y son seguros ante reintentos (pg-boss reintenta ante error HTTP 5xx).
+
+import PgBoss from 'pg-boss';
+
+const DATABASE_URL = process.env.VIMARKET_DATABASE_URL;
+if (!DATABASE_URL) {
+  console.error('[jobs-worker] Falta VIMARKET_DATABASE_URL: pg-boss requiere PostgreSQL. Worker detenido.');
+  process.exit(1);
+}
+
+const API_URL = (process.env.VIMARKET_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+const INTERNAL_TOKEN = process.env.VIMARKET_INTERNAL_TOKEN || '';
+const POLL_SECONDS = Number(process.env.VIMARKET_JOBS_POLL_SECONDS || 10);
+
+const QUEUES = [
+  { name: 'recordatorios_caducidad', endpoint: '/api/internal/jobs/recordatorios', cron: '0 7 * * *' },
+  { name: 'caducar_publicaciones', endpoint: '/api/internal/jobs/caducidad', cron: '30 3 * * *' },
+  { name: 'motor_relaciones', endpoint: '/api/internal/jobs/relaciones', cron: '*/10 * * * *' },
+  { name: 'distribuir_oportunidades', endpoint: '/api/internal/jobs/oportunidades', cron: '0 * * * *' },
+  { name: 'limpiar_indices', endpoint: '/api/internal/jobs/indices', cron: '0 4 * * *' },
+  { name: 'reembed_pendientes', endpoint: '/api/internal/jobs/embeddings', cron: '0 5 * * *' },
+];
+
+async function callEndpoint(endpoint) {
+  const res = await fetch(API_URL + endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(INTERNAL_TOKEN ? { Authorization: 'Bearer ' + INTERNAL_TOKEN } : {}),
+    },
+    body: '{}',
+  });
+  if (!res.ok) {
+    throw new Error('HTTP ' + res.status + ' de ' + endpoint);
+  }
+  return res.json().catch(() => ({}));
+}
+
+const boss = new PgBoss({
+  connectionString: DATABASE_URL,
+  pgbossSchema: 'pgboss',
+  pollIntervalSeconds: POLL_SECONDS,
+});
+
+boss.on('error', (err) => console.error('[jobs-worker] error pg-boss:', err.message));
+
+await boss.start();
+
+for (const job of QUEUES) {
+  await boss.createQueue(job.name);
+  await boss.schedule(job.name, job.cron, { endpoint: job.endpoint });
+  await boss.work(job.name, { batchSize: 1 }, async (jobs) => {
+    for (const j of jobs) {
+      const endpoint = j.data?.endpoint || job.endpoint;
+      try {
+        const result = await callEndpoint(endpoint);
+        console.log('[jobs-worker] ' + j.name + ' -> ' + endpoint + ': ok');
+      } catch (err) {
+        console.error('[jobs-worker] ' + j.name + ' -> ' + endpoint + ' fallo: ' + err.message);
+        throw err; // pg-boss reintenta segun su politica de reintentos
+      }
+    }
+  });
+  console.log('[jobs-worker] cola "' + job.name + '" programada (' + job.cron + ')');
+}
+
+console.log('[jobs-worker] activo. Trabajos con persistencia en PostgreSQL y reintentos de pg-boss.');
+
+const shutdown = async () => {
+  console.log('[jobs-worker] deteniendo...');
+  await boss.stop();
+  process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
