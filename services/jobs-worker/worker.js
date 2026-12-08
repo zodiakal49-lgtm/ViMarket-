@@ -40,6 +40,7 @@ const QUEUES = [
   { name: 'distribuir_oportunidades', endpoint: '/api/internal/jobs/oportunidades', cron: '0 * * * *' },
   { name: 'limpiar_indices', endpoint: '/api/internal/jobs/indices', cron: '0 4 * * *' },
   { name: 'reembed_pendientes', endpoint: '/api/internal/jobs/embeddings', cron: '0 5 * * *' },
+  { name: 'automatizaciones', endpoint: '/api/internal/jobs/automatizaciones', cron: '*/5 * * * *' },
 ];
 
 async function callEndpoint(endpoint) {

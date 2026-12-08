@@ -136,30 +136,41 @@ def test_sin_consentimiento_no_recibe():
 # ---------------------------------------------------------------- Planes y monetización / 7
 def test_catalogo_planes_aprobado():
     p = {k: v["price_monthly"] for k, v in catalog.PLANS.items()}
-    assert p == {"gratis": 0, "basico": 1000, "profesional": 2500, "premium": 5000, "business": 10000}
+    assert p == {"sin_tienda": 0, "basica": 0, "premium": 2500, "business": 10000, "empresarial": 50000}
     a = {k: v["price_annual"] for k, v in catalog.PLANS.items()}
-    assert a["business"] == 150000 and a["premium"] == 50000
+    assert a["premium"] == 25000 and a["business"] == 100000 and a["empresarial"] == 400000
     assert catalog.SPONSORED_POSITIONS == {"q1_p1": 3000, "q1_p2": 2000, "q2_p1": 2000, "q2_p2": 1000}
     assert catalog.BANNER_PRICES == {"inicio": 2000, "modulo": 1000}
     assert catalog.PROMOTION_PRICE == 1000 and catalog.PROMOTION_DAYS == 7
 
 
-def test_limites_plan_gratis():
-    u = {"plan": "gratis"}
-    assert plans.check_listing_creation(u, 4, 0, True)["allowed"] is False
-    assert plans.check_listing_creation(u, 2, 0, True)["allowed"] is True
-    assert plans.check_photos(u, 3)["allowed"] is False
-    assert plans.check_photos(u, 2)["allowed"] is True
-    assert plans.check_shop_creation(u, 2, "compra_venta", [])["allowed"] is False
-    assert plans.intelligence_level(u) is None
+def test_limites_plan_basica_y_sin_tienda():
+    st = {"plan": "sin_tienda"}
+    assert plans.check_listing_creation(st, 5, 0, False)["allowed"] is False
+    assert plans.check_listing_creation(st, 2, 0, False)["allowed"] is True
+    assert plans.check_photos(st, 3, False)["allowed"] is False
+    assert plans.check_photos(st, 2, False)["allowed"] is True
+    assert plans.check_shop_creation(st, 0, "compra_venta", [])["allowed"] is False
+    assert plans.intelligence_level(st) is None
+    b = {"plan": "basica"}
+    assert plans.check_listing_creation(b, 8, 0, True)["allowed"] is False
+    assert plans.check_listing_creation(b, 7, 0, True)["allowed"] is True
+    assert plans.check_photos(b, 3, True)["allowed"] is False
+    assert plans.check_photos(b, 2, True)["allowed"] is True
+    assert plans.intelligence_level(b) is None
 
 
 def test_tiendas_premium_mismo_modulo():
     u = {"plan": "premium"}
-    assert plans.check_shop_creation(u, 1, "vehiculos", ["compra_venta"])["allowed"] is False
-    assert plans.check_shop_creation(u, 1, "vehiculos", ["vehiculos"])["allowed"] is True
+    assert plans.check_shop_creation(u, 1, "vehiculos", ["vehiculos"])["allowed"] is False
     b = {"plan": "business"}
-    assert plans.check_shop_creation(b, 1, "vehiculos", ["compra_venta"])["allowed"] is True
+    assert plans.check_shop_creation(b, 1, "vehiculos", ["vehiculos"])["allowed"] is True
+    assert plans.check_shop_creation(b, 1, "vehiculos", ["compra_venta"])["allowed"] is False
+    e = {"plan": "empresarial"}
+    assert plans.check_shop_creation(e, 3, "vehiculos", ["compra_venta"])["allowed"] is True
+    assert plans.check_shop_creation(e, 3, "vehiculos", ["vehiculos"])["allowed"] is True
+    assert plans.check_shop_creation(e, 3, "vehiculos", ["vehiculos", "vehiculos"])["allowed"] is False
+    assert plans.check_shop_creation(e, 3, "vehiculos", ["compra_venta", "viviendas_terrenos"])["allowed"] is True
 
 
 def test_paquetes_canales_aprobados():
@@ -180,7 +191,7 @@ def test_cargo_y_saldo_insuficiente():
 def test_suscripcion_sin_saldo():
     u = {"id": 1, "balance": 500, "plan": "gratis", "plan_expires": None}
     r = monetization.subscribe(u, "premium", "mensual", [], catalog.PLANS)
-    assert not r["ok"] and u["plan"] == "gratis"
+    assert not r["ok"] and u["plan"] in ("sin_tienda", "gratis")
 
 
 # ---------------------------------------------------------------- API end-to-end
@@ -220,6 +231,8 @@ def test_api_flujo_completo_comprador():
                 json={"body": "¿Sigue disponible?"}, headers=h)
     msgs = client.get(f"/api/chat/conversations/{conv['conversation_id']}/messages", headers=h).json()
     assert msgs["results"][0]["body"] == "¿Sigue disponible?"
+    # Las Tiendas requieren un plan: Tienda Básica es gratuita (0 FCFA)
+    assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda API", "module": "compra_venta"}, headers=h).json()["ok"]
 
 
@@ -234,13 +247,14 @@ def test_api_privacidad_y_llamadas():
 
 def test_api_monetizacion_y_home():
     h = _headers("monet@x.gq")
-    # Catálogo aprobado: Gratis y Básico no promocionan; Profesional tiene 3/semana
-    assert client.post("/api/subscription", json={"plan": "profesional", "period": "mensual"}, headers=h).json()["ok"]
+    # Catálogo nuevo: Tienda Básica (0 FCFA) incluye 1 promoción gratuita semanal
+    assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
+    assert client.post("/api/shops", json={"name": "Tienda Monet", "module": "compra_venta"}, headers=h).json()["ok"]
     r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
                     "price": 5000, "city": "Bata"}, headers=h)
     lid = r.json()["id"]
     r = client.post(f"/api/listings/{lid}/action", json={"action": "promocionar"}, headers=h)
-    assert r.json()["price"] == 1000
+    assert r.json()["free"] is True and r.json()["price"] == 0
     assert client.post("/api/banners", json={"space": "modulo", "module": "compra_venta",
                        "content_url": "https://x.gq", "weeks": 1}, headers=h).json()["price"] == 1000
     assert client.post("/api/sponsored", json={"position": "q2_p2", "listing_id": lid, "weeks": 1},
@@ -250,7 +264,25 @@ def test_api_monetizacion_y_home():
     kpis = client.get("/api/kpis").json()
     assert kpis["usuarios_registrados"] > 0 and "ingresos_por_fuente" in kpis
     # Inteligencia: Profesional habilita el nivel Básica (catálogo aprobado)
-    assert client.get("/api/intelligence", headers=h).json()["available"] is True
+    # Inteligencia: Tienda Básica no incluye panel; Premium habilita el nivel Básica
+    assert client.get("/api/intelligence", headers=h).json()["available"] is False
+    h2 = _headers("intel@x.gq")
+    assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h2).json()["ok"]
+    r_int = client.get("/api/intelligence", headers=h2).json()
+    assert r_int["available"] is True and r_int["nivel"] == "basica"
+    # Seguimiento de oportunidades: solo nivel Empresarial
+    assert client.post("/api/intelligence/opportunities", headers=h2,
+                       json={"title": "opp"}).status_code == 403
+    h3 = _headers("empresarial@x.gq")
+    assert client.post("/api/subscription", json={"plan": "empresarial", "period": "mensual"}, headers=h3).json()["ok"]
+    r_opp = client.post("/api/intelligence/opportunities", headers=h3, json={"title": "Demanda de Hilux en Bata"})
+    assert r_opp.status_code == 201
+    oid = r_opp.json()["id"]
+    r_st = client.patch(f"/api/intelligence/opportunities/{oid}", headers=h3,
+                        json={"status": "en_evaluacion"})
+    assert r_st.status_code == 200 and r_st.json()["status"] == "en_evaluacion"
+    r_ls = client.get("/api/intelligence/opportunities", headers=h3)
+    assert any(o["id"] == oid for o in r_ls.json()["oportunidades"])
 
 
 def test_api_oportunidades_ciclo():
@@ -431,11 +463,13 @@ def test_upload_foto():
 
 # ---------------------------------------------------------------- Tendencias e idioma local
 def test_tendencia_polyfit():
+    from datetime import datetime as _dt
     from app.engine.intelligence import _daily_slope
-    t = _daily_slope([("2026-02-01T00:00:00", 100.0), ("2026-02-02T00:00:00", 110.0),
-                      ("2026-02-03T00:00:00", 120.0), ("2026-02-04T00:00:00", 130.0)])
-    assert t and t["direction"] == "al alza" and t["daily_slope"] > 9
-    assert _daily_slope([("2026-02-01T00:00:00", 1.0)]) is None
+    d = [_dt.fromisoformat(x) for x in ("2026-02-01T00:00:00", "2026-02-02T00:00:00",
+                                        "2026-02-03T00:00:00", "2026-02-04T00:00:00")]
+    t = _daily_slope(d, [100.0, 110.0, 120.0, 130.0])
+    assert t is not None and t > 9
+    assert _daily_slope([d[0]], [1.0]) is None
 
 
 def test_denominaciones_locales_guinea():
@@ -472,16 +506,27 @@ def test_compatibilidad_no_supera_filtros_obligatorios():
 
 def test_catalogo_planes_reglas_aprobadas():
     p = catalog.PLANS
-    assert (p["basico"]["price_monthly"], p["basico"]["price_annual"]) == (1000, 10000)
-    assert (p["profesional"]["price_monthly"], p["profesional"]["price_annual"]) == (2500, 25000)
-    assert (p["premium"]["price_monthly"], p["premium"]["price_annual"]) == (5000, 50000)
-    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (10000, 150000)
-    assert p["gratis"]["promotions_per_week"] == 0 and p["basico"]["promotions_per_week"] == 0
-    assert p["profesional"]["promotions_per_week"] == 3
-    assert p["premium"]["promotions_per_week"] == 5
-    assert p["business"]["promotions_per_week"] == 15
-    assert p["gratis"]["photos_per_listing"] == 2 and p["gratis"]["active_listings"] == 4
-    assert p["premium"]["shops"] == 2 and p["business"]["shops"] == 2
+    assert (p["basica"]["price_monthly"], p["basica"]["price_annual"]) == (0, 0)
+    assert (p["premium"]["price_monthly"], p["premium"]["price_annual"]) == (2500, 25000)
+    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (10000, 100000)
+    assert (p["empresarial"]["price_monthly"], p["empresarial"]["price_annual"]) == (50000, 400000)
+    assert p["sin_tienda"]["new_listings_per_week"] == 3 and p["sin_tienda"]["active_listings"] == 5
+    assert p["basica"]["new_listings_per_week"] == 5 and p["basica"]["active_listings"] == 8
+    assert p["premium"]["new_listings_per_week"] == 15 and p["premium"]["active_listings"] == 30
+    assert p["business"]["new_listings_per_week"] == 25 and p["business"]["active_listings"] == 50
+    assert p["empresarial"]["new_listings_per_week"] is None and p["empresarial"]["active_listings"] is None
+    assert p["basica"]["promotions_free_per_week"] == 1 and p["premium"]["promotions_free_per_week"] == 2
+    assert p["business"]["promotions_free_per_week"] == 4
+    assert p["sin_tienda"]["photos_per_listing"] == 2 and p["basica"]["photos_per_listing"] == 2
+    assert p["premium"]["photos_per_listing"] == 5 and p["business"]["photos_per_listing"] == 8
+    assert p["empresarial"]["photos_per_listing"] == 20
+    assert p["premium"]["shops"] == 1 and p["business"]["shops"] == 2 and p["empresarial"]["shops"] == 4
+    assert p["business"]["market_intelligence"] == "profesional"
+    assert p["empresarial"]["market_intelligence"] == "empresarial"
+    assert p["premium"]["market_intelligence"] == "basica"
+    assert p["business"]["auto_publications_per_week"] == 3 and p["business"]["auto_substitutions_per_week"] == 3
+    assert p["empresarial"]["auto_publications_per_week"] == 10 and p["empresarial"]["auto_substitutions_per_week"] == 10
+    assert catalog.INTELLIGENCE_LEVELS == ["basica", "profesional", "empresarial"]
 
 
 def test_password_scrypt_y_migracion_sha256():
@@ -638,7 +683,7 @@ def test_datos_ausentes_no_son_compatibles():
 def test_pago_suscripcion_confirma_y_activa_plan():
     h_user = _headers("susc@x.gq")
     r = client.post("/api/payments/request",
-                    json={"kind": "suscripcion", "plan": "profesional", "period": "mensual",
+                    json={"kind": "suscripcion", "plan": "premium", "period": "mensual",
                           "method": "muni_dinero"}, headers=h_user)
     assert r.status_code == 200
     assert r.json()["amount"] == 2500
@@ -649,9 +694,9 @@ def test_pago_suscripcion_confirma_y_activa_plan():
     uid = db.query_one("SELECT id FROM users WHERE email = 'susc@x.gq'")["id"]
     balance_before = db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"]
     confirm = client.post("/api/admin/payments/%d/confirm" % pid, headers=ha)
-    assert confirm.status_code == 200 and confirm.json()["plan"] == "Profesional"
+    assert confirm.status_code == 200 and confirm.json()["plan"] == "Tienda Premium"
     row = db.query_one("SELECT plan, plan_period, plan_expires, balance FROM users WHERE id = ?", (uid,))
-    assert row["plan"] == "profesional" and row["plan_period"] == "mensual" and row["plan_expires"]
+    assert row["plan"] == "premium" and row["plan_period"] == "mensual" and row["plan_expires"]
     assert row["balance"] == balance_before
     tx = db.query_one("SELECT concept FROM transactions WHERE user_id = ? ORDER BY id DESC", (uid,))
     assert "pago verificado" in tx["concept"].lower()

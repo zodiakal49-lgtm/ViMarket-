@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 import os
 
 from . import analytics_external, db, obs, ratelimit, sms, storage
-from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, opportunities, orama_client, plans, search_index, semantic, thesaurus
+from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
@@ -273,6 +273,15 @@ class NeedCreate(BaseModel):
     wanted_offers: int = 3
 
 
+class NeedUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    category: str | None = None
+    budget_min: float | None = None
+    budget_max: float | None = None
+    city: str | None = None
+
+
 class CallCheckIn(BaseModel):
     need_id: int
     listing_id: int
@@ -508,16 +517,21 @@ def set_consent(request: Request, consent_opportunities: bool | None = None,
     return {"ok": True, "user": _public_user(updated)}
 
 
-@app.post("/api/listings")
-def create_listing(data: ListingCreate, request: Request):
-    u = require_user(request)
+def create_listing_internal(u: dict, data) -> dict:
+    """Crea una publicación aplicando TODAS las validaciones del catálogo.
+    Reutilizable por el endpoint público y por las automatizaciones."""
+    from types import SimpleNamespace
+    if not isinstance(data, dict):
+        data = vars(data)
+    data = SimpleNamespace(**data)
     if data.module not in catalog.MODULES:
         raise HTTPException(400, "Módulo no válido.")
     if data.category not in catalog.CATEGORIES.get(data.module, []):
         raise HTTPException(400, "Categoría no válida para este módulo.")
     if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
-    ph = plans.check_photos(u, len(data.photos))
+    has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
+    ph = plans.check_photos(u, len(getattr(data, "photos", [])), has_shop)
     if not ph["allowed"]:
         raise HTTPException(400, ph["reason"])
     active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
@@ -525,7 +539,6 @@ def create_listing(data: ListingCreate, request: Request):
     week_start = plans.week_window_start().isoformat()
     week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
                             (u["id"], week_start))["c"]
-    has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
     limit_check = plans.check_listing_creation(u, active, week_new, has_shop)
     if not limit_check["allowed"]:
         raise HTTPException(400, " ".join(limit_check["reasons"]))
@@ -541,16 +554,26 @@ def create_listing(data: ListingCreate, request: Request):
                city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle,
                expires_at, created_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (u["id"], data.shop_id, data.module, data.category, data.listing_type, data.title, data.description,
-         data.price, data.city, jd(data.photos), jd(data.tags), jd(data.attributes),
-         data.brand, data.model, data.condition, int(is_part), int(complete_vehicle),
-         expires_at, db.now_iso()),
+        (u["id"], getattr(data, "shop_id", None), data.module, data.category, data.listing_type, data.title,
+         data.description, data.price, data.city, jd(getattr(data, "photos", [])),
+         jd(getattr(data, "tags", [])), jd(getattr(data, "attributes", {})),
+         getattr(data, "brand", None), getattr(data, "model", None), getattr(data, "condition", None),
+         int(is_part), int(complete_vehicle), expires_at, db.now_iso()),
     )
+    return {"id": lid, "plan": limit_check["plan"]}
+
+
+@app.post("/api/listings")
+def create_listing(data: ListingCreate, request: Request):
+    u = require_user(request)
+    result = create_listing_internal(u, data)
+    lid = result["id"]
     log_event(u["id"], "publish", "listing", lid, data.module, data.category)
     needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
     new_listing = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (lid,)))
     search_index.upsert(new_listing)
     orama_client.upsert_listing(new_listing)
+    _sync_listing_vectors(new_listing)
     matches = opportunities.instant_opportunities_on_publish(
         new_listing, [need_dict(n) for n in needs_rows if n["owner_id"] != u["id"]])
     for m in matches[:5]:
@@ -569,7 +592,31 @@ def create_listing(data: ListingCreate, request: Request):
     notify(u["id"], "publicacion", "Publicación creada",
            f"{len(matches)} necesidad(es) y {len(interested)} comprador(es) potencial(es) detectados al instante.")
     return {"ok": True, "id": lid, "instant_matches": matches,
-            "instant_demand": interested, "plan": limit_check["plan"]}
+            "instant_demand": interested, "plan": result["plan"]}
+
+
+def _sync_listing_vectors(listing: dict) -> bool:
+    """Genera y persiste los 3 vectores (512) + combinado (1536) en pgvector.
+    Solo con backend PostgreSQL; con SQLite el fallback semántico en memoria
+    sigue funcionando. Los textos nunca incluyen el precio."""
+    try:
+        if not vector_store.pg_available():
+            return False
+        views = semantic.listing_views(listing)
+        return vector_store.sync_listing(listing["id"], views)
+    except Exception:
+        return False
+
+
+def _pgvector_query_order(q: str, module: str | None = None) -> list[int]:
+    """Ranking vectorial real (HNSW cosine) para el RRF de la búsqueda."""
+    try:
+        qv = semantic.query_vector(q)
+        kind = "combined" if embedding_provider.available() else "identity"
+        hits = vector_store.search_similar(qv, kind=kind, module=module, limit=50)
+        return [h["id"] for h in hits]
+    except Exception:
+        return []
 
 
 def _query_wants_complete_vehicle(q: str) -> bool:
@@ -705,7 +752,8 @@ def update_listing(listing_id: int, data: ListingUpdate, request: Request):
             fields.append(f"{f} = ?")
             params.append(getattr(data, f))
     if data.photos is not None:
-        ph = plans.check_photos(u, len(data.photos))
+        has_shop_edit = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
+        ph = plans.check_photos(u, len(data.photos), has_shop_edit)
         if not ph["allowed"]:
             raise HTTPException(400, ph["reason"])
         fields.append("photos = ?")
@@ -727,6 +775,7 @@ def update_listing(listing_id: int, data: ListingUpdate, request: Request):
         updated = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
         if updated:
             search_index.upsert(listing_dict(updated))
+            _sync_listing_vectors(listing_dict(updated))
     return {"ok": True}
 
 
@@ -750,14 +799,30 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         db.execute("UPDATE listings SET status = 'eliminada' WHERE id = ?", (listing_id,))
         search_index.remove(listing_id)
         orama_client.remove_listing(listing_id)
+        vector_store.delete_listing_vectors(listing_id)
         return {"ok": True, "status": "eliminada"}
     if action == "promocionar":
         week_start = plans.week_window_start().isoformat()
         week_promos = db.query_one(
             "SELECT COUNT(*) AS c FROM promotions WHERE user_id = ? AND starts >= ?", (u["id"], week_start))["c"]
-        check = plans.check_promotion(u, week_promos)
+        week_free = db.query_one(
+            "SELECT COUNT(*) AS c FROM promotions WHERE user_id = ? AND starts >= ? AND kind = 'gratuita'",
+            (u["id"], week_start))["c"]
+        has_shop_promo = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
+        check = plans.check_promotion(u, week_promos, has_shop_promo, week_free)
         if not check["allowed"]:
             raise HTTPException(400, check["reason"])
+        if check.get("free"):
+            # Promoción gratuita incluida en el plan: sin cargo.
+            promoted_until = (datetime.now(timezone.utc)
+                              + timedelta(days=check["days"])).isoformat()
+            db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
+                       (promoted_until, listing_id))
+            db.execute(
+                "INSERT INTO promotions (user_id, listing_id, price, starts, ends, kind) VALUES (?,?,?,?,?,'gratuita')",
+                (u["id"], listing_id, 0, db.now_iso(), promoted_until))
+            return {"ok": True, "free": True, "price": 0, "promoted_until": promoted_until,
+                    "free_used": check["free_used"] + 1, "free_limit": check["free_limit"]}
         user_mut = dict(u)
         listing_mut = dict(l)
         from .engine import monetization
@@ -768,7 +833,7 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
                    (res["promoted_until"], listing_id))
         db.execute(
-            "INSERT INTO promotions (user_id, listing_id, price, starts, ends) VALUES (?,?,?,?,?)",
+            "INSERT INTO promotions (user_id, listing_id, price, starts, ends, kind) VALUES (?,?,?,?,?,'pagada')",
             (u["id"], listing_id, res["price"], db.now_iso(), res["promoted_until"]))
         db.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
@@ -869,6 +934,10 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
         orama_order = orama_client.search(q_corrected or q, module=module)
         if orama_order:
             extra.append(orama_order)
+    if vector_store.pg_available():
+        vec_order = _pgvector_query_order(q_corrected or q, module=module)
+        if vec_order:
+            extra.append(vec_order)
     results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q,
                                                  extra_rankings=extra or None)
     if u:
@@ -1051,6 +1120,17 @@ def recommendations(request: Request, limit: int = 8):
     return {"mode": rec.mode, "recommendations": out}
 
 
+def _validate_budget(budget_min: float | None, budget_max: float | None) -> None:
+    """Presupuesto del comprador en 'Recibir Oferta': mínimo y máximo
+    independientes (FCFA). Ambos opcionales; nunca negativos ni inválidos;
+    el mínimo no puede superar al máximo."""
+    for label, val in (("precio mínimo", budget_min), ("precio máximo", budget_max)):
+        if val is not None and (val < 0 or val != val):
+            raise HTTPException(400, f"El {label} no puede ser negativo ni inválido.")
+    if budget_min is not None and budget_max is not None and budget_min > budget_max:
+        raise HTTPException(400, "El precio mínimo no puede superar al precio máximo.")
+
+
 @app.post("/api/needs")
 def create_need(data: NeedCreate, request: Request):
     u = require_user(request)
@@ -1058,6 +1138,7 @@ def create_need(data: NeedCreate, request: Request):
         raise HTTPException(400, "Módulo no válido.")
     if data.category and data.category not in catalog.CATEGORIES.get(data.module, []):
         raise HTTPException(400, "Categoría no válida para este módulo.")
+    _validate_budget(data.budget_min, data.budget_max)
     nid = db.execute(
         """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
                budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
@@ -1123,6 +1204,40 @@ def need_matches(need_id: int, request: Request):
     rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
     matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows], limit=10)
     return {"results": [m.to_dict() for m in matches]}
+
+
+@app.patch("/api/needs/{need_id}")
+def update_need(need_id: int, data: NeedUpdate, request: Request):
+    u = require_user(request)
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    if not need:
+        raise HTTPException(404, "Necesidad no encontrada.")
+    if need["owner_id"] != u["id"]:
+        raise HTTPException(403, "Solo el propietario puede editar su necesidad.")
+    fields, params = [], []
+    if data.title is not None:
+        fields.append("title = ?"); params.append(data.title)
+    if data.description is not None:
+        fields.append("description = ?"); params.append(data.description)
+    if data.category is not None:
+        if data.category not in catalog.CATEGORIES.get(need["module"], []):
+            raise HTTPException(400, "Categoría no válida para este módulo.")
+        fields.append("category = ?"); params.append(data.category)
+        fields.append("any_category = ?"); params.append(0)
+    new_min = data.budget_min if data.budget_min is not None else need["budget_min"]
+    new_max = data.budget_max if data.budget_max is not None else need["budget_max"]
+    _validate_budget(new_min, new_max)
+    if data.budget_min is not None:
+        fields.append("budget_min = ?"); params.append(data.budget_min)
+    if data.budget_max is not None:
+        fields.append("budget_max = ?"); params.append(data.budget_max)
+    if data.city is not None:
+        fields.append("city = ?"); params.append(data.city)
+    if not fields:
+        raise HTTPException(400, "Nada que actualizar.")
+    params.append(need_id)
+    db.execute(f"UPDATE needs SET {', '.join(fields)} WHERE id = ?", tuple(params))
+    return {"ok": True, "id": need_id}
 
 
 @app.delete("/api/needs/{need_id}")

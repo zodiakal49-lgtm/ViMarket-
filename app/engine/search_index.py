@@ -99,7 +99,7 @@ def rebuild(listings: list[dict]) -> int:
             os.remove(os.path.join(base, f))
         storage = FileStorage(base)
         ix = storage.create_index(_schema(), indexname="listings")
-        with ix.writer() as w:
+        with ix.writer(compound=False) as w:
             for listing in listings:
                 _write_doc(w, listing)
     return len(listings)
@@ -109,7 +109,7 @@ def upsert(listing: dict) -> None:
     """Añade o actualiza una publicación en el índice (incremental)."""
     with _LOCK:
         ix = _open()
-        with ix.writer() as w:
+        with ix.writer(compound=False) as w:
             _write_doc_after_delete(w, listing)
 
 
@@ -121,7 +121,7 @@ def _write_doc_after_delete(writer, listing: dict) -> None:
 def remove(listing_id: int) -> None:
     with _LOCK:
         ix = _open()
-        with ix.writer() as w:
+        with ix.writer(compound=False) as w:
             w.delete_by_term("listing_id", str(listing_id))
 
 

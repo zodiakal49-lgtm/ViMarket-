@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     phone_verified INTEGER DEFAULT 0,
     user_type TEXT DEFAULT 'particular',
     city TEXT DEFAULT 'Bata',
-    plan TEXT DEFAULT 'gratis',
+    plan TEXT DEFAULT 'sin_tienda',
     plan_period TEXT,
     plan_expires TEXT,
     balance INTEGER DEFAULT 0,
@@ -256,17 +257,315 @@ CREATE TABLE IF NOT EXISTS migrations (
     name TEXT NOT NULL UNIQUE,
     applied_at TEXT NOT NULL
 );
+
+-- Publicaciones automáticas (Tienda Business 3/semana, Empresarial 10/semana)
+CREATE TABLE IF NOT EXISTS scheduled_publications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    shop_id INTEGER,
+    payload TEXT NOT NULL,
+    run_at TEXT NOT NULL,
+    status TEXT DEFAULT 'programada',
+    attempts INTEGER DEFAULT 0,
+    error TEXT,
+    listing_id INTEGER,
+    created_at TEXT,
+    executed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_schedpub_due ON scheduled_publications(status, run_at);
+
+-- Reglas de sustitución automática (mismas cuotas)
+CREATE TABLE IF NOT EXISTS substitution_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    shop_id INTEGER,
+    old_listing_id INTEGER NOT NULL,
+    replacement_payload TEXT NOT NULL,
+    condition TEXT NOT NULL DEFAULT 'caducidad',
+    active INTEGER DEFAULT 1,
+    created_at TEXT,
+    last_run_at TEXT,
+    last_status TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subrule_old ON substitution_rules(old_listing_id, active);
+
+-- Historial de ejecuciones de automatizaciones (trazabilidad)
+CREATE TABLE IF NOT EXISTS automation_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    ref_id INTEGER,
+    status TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT
+);
+
+-- Seguimiento de oportunidades (Inteligencia Empresarial)
+CREATE TABLE IF NOT EXISTS opportunity_tracking (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    module TEXT,
+    zone TEXT,
+    status TEXT DEFAULT 'detectada',
+    detail TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
 """
 
 
-def connect() -> sqlite3.Connection:
+def connect():
+    """Devuelve una conexión del backend activo (SQLite por defecto,
+    PostgreSQL cuando VIMARKET_DATABASE_URL está configurada)."""
+    if POSTGRES_URL:
+        return _PGConn(_pg_raw_connect())
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+def _pg_raw_connect():
+    import psycopg2
+    conn = psycopg2.connect(POSTGRES_URL)
+    conn.autocommit = False
+    return conn
+
+
+# --- Adaptador PostgreSQL -------------------------------------------------
+# Traduce el dialecto usado por la aplicación (? placeholders, lastrowid,
+# filas tipo dict, BEGIN IMMEDIATE) a psycopg2, manteniendo intactas todas
+# las consultas del resto del código. Solo activo con VIMARKET_DATABASE_URL.
+
+_pg_tables_without_id: set[str] = set()
+
+
+def _pg_dec(row):
+    """PostgreSQL devuelve Decimal para NUMERIC (price, budget_min/max);
+    la aplicación trabaja con float como en SQLite."""
+    from decimal import Decimal
+    if isinstance(row, dict):
+        return {k: float(v) if isinstance(v, Decimal) else v for k, v in row.items()}
+    return row
+
+
+def _pg_table_has_id(conn, table: str) -> bool:
+    """True si la tabla tiene columna id (para saber si RETURNING id es válido).
+    sessions, favorites y ai_usage usan claves sin id, como en SQLite."""
+    if table in _pg_tables_without_id:
+        return False
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'id'",
+        (table,),
+    )
+    has = cur.fetchone() is not None
+    conn.rollback()
+    if not has:
+        _pg_tables_without_id.add(table)
+    return has
+
+
+_PG_TRANSLATE_CACHE: dict[str, tuple[str, bool]] = {}
+
+
+def _pg_translate(sql: str) -> tuple[str, bool]:
+    cached = _PG_TRANSLATE_CACHE.get(sql)
+    if cached:
+        return cached
+    out = sql.replace("?", "%s")
+    upper = out.upper().lstrip()
+    is_insert = upper.startswith("INSERT INTO")
+    result = (out, is_insert)
+    _PG_TRANSLATE_CACHE[sql] = result
+    return result
+
+
+class _PGConn:
+    """Envoltorio con la misma superficie que sqlite3.Connection tal como la
+    usa la aplicación (execute -> cursor con fetchone/fetchall/lastrowid,
+    commit, rollback, close)."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._in_atomic = False
+
+    # -- cursor simulado ----------------------------------------------------
+    class _Cur:
+        def __init__(self, cur, conn, is_insert):
+            self._cur = cur
+            self._conn = conn
+            self.lastrowid = 0
+            if is_insert:
+                try:
+                    row = cur.fetchone()
+                    if row and "id" in row:
+                        self.lastrowid = row["id"]
+                except Exception:
+                    pass
+
+        def fetchone(self):
+            try:
+                return _pg_dec(self._cur.fetchone())
+            except Exception:
+                return None
+
+        def fetchall(self):
+            try:
+                return [_pg_dec(r) for r in (self._cur.fetchall() or [])]
+            except Exception:
+                return []
+
+        def __getattr__(self, name):
+            return getattr(self._cur, name)
+
+    def execute(self, sql, params=()):
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        pg_sql, is_insert = _pg_translate(sql)
+        if is_insert and "RETURNING" not in pg_sql.upper():
+            m = re.match(r"\s*INSERT\s+INTO\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)", sql, re.IGNORECASE)
+            if m and _pg_table_has_id(self._raw, m.group(1)):
+                pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING id"
+        upper = pg_sql.upper().lstrip()
+        # En transacciones, las SELECT simples por fila bloquean la fila
+        # (FOR UPDATE): garantiza la serialización de confirmaciones de pago
+        # simultáneas, equivalente al BEGIN IMMEDIATE de SQLite.
+        if (self._in_atomic and upper.startswith("SELECT *")
+                and " JOIN " not in upper and " FOR " not in upper
+                and "COUNT(" not in upper and not upper.rstrip().endswith(";")):
+            pg_sql = pg_sql.rstrip().rstrip(";") + " FOR UPDATE"
+        cur = self._raw.cursor(cursor_factory=RealDictCursor)
+        try:
+            cur.execute(pg_sql, params)
+        except psycopg2.errors.UndefinedTable:
+            self._raw.rollback()
+            init_db()
+            cur = self._raw.cursor(cursor_factory=RealDictCursor)
+            cur.execute(pg_sql, params)
+        return self._Cur(cur, self, is_insert)
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def executescript(self, script):
+        cur = self._raw.cursor()
+        cur.execute(script)
+        self._raw.commit()
+
+    # compatibilidad con usos directo del cursor sqlite
+    def cursor(self, *a, **k):
+        return self.execute("SELECT 1") and None
+
+
+PG_SCHEMA_FILE = os.path.join(os.path.dirname(__file__), "..", "db", "postgres_schema.sql")
+
+# Tablas adicionales creadas por la app (automatizaciones e inteligencia),
+# en dialecto PostgreSQL, para ambos backends.
+PG_EXTRA_SCHEMA = """
+CREATE TABLE IF NOT EXISTS scheduled_publications (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shop_id BIGINT REFERENCES shops(id) ON DELETE SET NULL,
+    payload JSONB NOT NULL,
+    run_at TIMESTAMPTZ NOT NULL,
+    status TEXT DEFAULT 'programada',
+    attempts INTEGER DEFAULT 0,
+    error TEXT,
+    listing_id BIGINT,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    executed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_schedpub_due ON scheduled_publications(status, run_at);
+CREATE TABLE IF NOT EXISTS substitution_rules (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shop_id BIGINT REFERENCES shops(id) ON DELETE SET NULL,
+    old_listing_id BIGINT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+    replacement_payload JSONB NOT NULL,
+    condition TEXT NOT NULL DEFAULT 'caducidad',
+    active INTEGER DEFAULT 1,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    last_run_at TIMESTAMPTZ,
+    last_status TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subrule_old ON substitution_rules(old_listing_id, active);
+CREATE TABLE IF NOT EXISTS automation_log (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    ref_id BIGINT,
+    status TEXT NOT NULL,
+    detail TEXT,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS opportunity_tracking (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    module TEXT,
+    zone TEXT,
+    status TEXT DEFAULT 'detectada',
+    detail TEXT,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+ALTER TABLE promotions ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'pagada';
+"""
+
+
+def _init_postgres() -> None:
+    """Aplica el esquema PostgreSQL versionado + tablas de la app + migración
+    de planes antiguos. Idempotente."""
+    with open(PG_SCHEMA_FILE, encoding="utf-8") as f:
+        schema_sql = f.read()
+    conn = _pg_raw_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(schema_sql)
+        cur.execute(PG_EXTRA_SCHEMA)
+        _pg_plan_migration(cur)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pg_plan_migration(cur) -> None:
+    """Sustituye los planes antiguos por el catálogo nuevo preservando datos:
+    gratis->sin_tienda, basico->basica, profesional->premium, premium->business,
+    business->empresarial (misma jerarquía, sin pérdida histórica)."""
+    # CASE en una sola sentencia: sin cascada entre mapeos
+    cur.execute("""UPDATE users SET plan = CASE plan
+        WHEN 'gratis' THEN 'sin_tienda'
+        WHEN 'basico' THEN 'basica'
+        WHEN 'profesional' THEN 'premium'
+        WHEN 'premium' THEN 'business'
+        WHEN 'business' THEN 'empresarial'
+        ELSE plan END
+        WHERE plan IN ('gratis','basico','profesional','premium','business')""")
+    try:
+        cur.execute("ALTER TABLE users ALTER COLUMN plan SET DEFAULT 'sin_tienda'")
+    except Exception:
+        pass
+
+
 def init_db() -> None:
+    if POSTGRES_URL:
+        _init_postgres()
+        return
     conn = connect()
     conn.executescript(SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -275,8 +574,20 @@ def init_db() -> None:
     lcols = {r[1] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
     if "expires_at" not in lcols:
         conn.execute("ALTER TABLE listings ADD COLUMN expires_at TEXT")
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(promotions)").fetchall()}
+    if "kind" not in pcols:
+        conn.execute("ALTER TABLE promotions ADD COLUMN kind TEXT DEFAULT 'pagada'")
     conn.commit()
     conn.close()
+    # Migración de planes antiguos -> catálogo oficial (idempotente, sin cascada)
+    execute("""UPDATE users SET plan = CASE plan
+        WHEN 'gratis' THEN 'sin_tienda'
+        WHEN 'basico' THEN 'basica'
+        WHEN 'profesional' THEN 'premium'
+        WHEN 'premium' THEN 'business'
+        WHEN 'business' THEN 'empresarial'
+        ELSE plan END
+        WHERE plan IN ('gratis','basico','profesional','premium','business')""")
 
 
 from contextlib import contextmanager
@@ -284,46 +595,47 @@ from contextlib import contextmanager
 
 @contextmanager
 def atomic():
-    """Transacción atómica (BEGIN IMMEDIATE en SQLite): bloquea la escritura
-    desde el inicio, garantizando que lecturas y escrituras dentro del bloque
-    ven un estado consistente y que confirmaciones simultáneas se serialicen.
-    Uso:
-        with db.atomic() as conn:
-            row = conn.execute("SELECT ...", (...)).fetchone()
-            ...
-    Cualquier excepción hace ROLLBACK."""
+    """Transacción atómica: BEGIN IMMEDIATE en SQLite (bloquea la escritura
+    desde el inicio); en PostgreSQL, transacción con SELECT ... FOR UPDATE en
+    las lecturas de fila para garantizar la misma serialización. Cualquier
+    excepción hace ROLLBACK."""
     conn = connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if POSTGRES_URL:
+            conn._in_atomic = True
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
+        if hasattr(conn, "_in_atomic"):
+            conn._in_atomic = False
         conn.close()
 
 
 def record_migration(name: str) -> bool:
     """Registra una migración aplicada (idempotente). Devuelve True si se aplicó."""
-    conn = connect()
     try:
-        conn.execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)",
-                     (name, now_iso()))
-        conn.commit()
+        execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)", (name, now_iso()))
         return True
-    except sqlite3.IntegrityError:
-        return False
-    finally:
-        conn.close()
+    except Exception as exc:
+        if "UNIQUE" in str(exc).upper() or "DUPLICATE" in str(exc).upper():
+            return False
+        raise
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def row_to_dict(row: sqlite3.Row) -> dict:
+def row_to_dict(row) -> dict:
     d = dict(row)
+    for key, val in list(d.items()):
+        if isinstance(val, datetime):
+            d[key] = val.isoformat()
     for key in ("photos", "tags", "attributes", "meta", "products", "results", "reached", "payload"):
         if key in d and isinstance(d[key], str):
             try:
@@ -352,6 +664,6 @@ def execute(sql: str, params: tuple = ()) -> int:
     conn = connect()
     cur = conn.execute(sql, params)
     conn.commit()
-    lastid = cur.lastrowid
+    lastid = getattr(cur, "lastrowid", 0)
     conn.close()
     return lastid

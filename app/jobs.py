@@ -136,8 +136,14 @@ def orphan_cleanup_cycle() -> dict:
     return {"huerfanos_eliminados": removed, "referenciados": len(referenced)}
 
 
+def automation_cycle_entry() -> dict:
+    from app.automations import automation_cycle
+    return automation_cycle()
+
+
 JOBS = {
     "recordatorios": reminder_cycle,
+    "automatizaciones": automation_cycle_entry,
     "caducidad": expiry_cycle,
     "relaciones": relation_engine_cycle,
     "oportunidades": distribution_cycle,

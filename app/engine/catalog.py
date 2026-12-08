@@ -1,86 +1,95 @@
-"""Catálogo comercial aprobado de ViMarket (documento: secciones 4, 6, 7).
+"""Catálogo comercial oficial de ViMarket (PROMPT MAESTRO, sección 3).
 Todos los precios en FCFA. Fuente única de verdad de planes, límites y tarifas.
 
-Reglas aprobadas de publicaciones promocionadas (superprompt 7.3):
-Gratis y Básico no tienen cuota semanal de promociones; Profesional 3,
-Premium 5 y Business 15 por semana.
+Dos modalidades de publicación: Sin Tienda (opción al publicar, NO es una
+suscripción) y los planes de Tienda: Básica (gratis), Premium, Business y
+Empresarial. Cualquier catálogo anterior queda sustituido por este.
 """
 import os
 
+# Modalidad Sin Tienda: NO es una suscripción; se selecciona al publicar.
+SIN_TIENDA = {
+    "name": "Sin Tienda",
+    "price_monthly": 0,
+    "price_annual": 0,
+    "photos_per_listing": 2,
+    "active_listings": 5,
+    "new_listings_per_week": 3,
+    "shops": 0,
+    "shop_same_module_only": True,
+    "promotions_free_per_week": 0,
+    "market_intelligence": None,
+    "auto_publications_per_week": 0,
+    "auto_substitutions_per_week": 0,
+    "is_mode": True,
+}
+
 PLANS = {
-    "gratis": {
-        "name": "Gratis",
+    "sin_tienda": dict(SIN_TIENDA),
+    "basica": {
+        "name": "Tienda Básica",
         "price_monthly": 0,
         "price_annual": 0,
         "photos_per_listing": 2,
-        "active_listings": 4,
-        "new_listings_per_week": 3,
-        "week_limit_without_shop_only": True,
+        "active_listings": 8,
+        "new_listings_per_week": 5,
         "shops": 1,
         "shop_same_module_only": True,
-        "promotions_per_week": 0,
+        "promotions_free_per_week": 1,
         "market_intelligence": None,
-        "ai_search_extra": 0,
-    },
-    "basico": {
-        "name": "Básico",
-        "price_monthly": 1000,
-        "price_annual": 10000,
-        "photos_per_listing": 4,
-        "active_listings": 15,
-        "new_listings_per_week": 10,
-        "week_limit_without_shop_only": False,
-        "shops": 1,
-        "shop_same_module_only": True,
-        "promotions_per_week": 0,
-        "market_intelligence": None,
-        "ai_search_extra": 0,
-    },
-    "profesional": {
-        "name": "Profesional",
-        "price_monthly": 2500,
-        "price_annual": 25000,
-        "photos_per_listing": 6,
-        "active_listings": 40,
-        "new_listings_per_week": 25,
-        "week_limit_without_shop_only": False,
-        "shops": 1,
-        "shop_same_module_only": True,
-        "promotions_per_week": 3,
-        "market_intelligence": "basica",
-        "ai_search_extra": 0,
+        "auto_publications_per_week": 0,
+        "auto_substitutions_per_week": 0,
     },
     "premium": {
-        "name": "Premium",
-        "price_monthly": 5000,
-        "price_annual": 50000,
-        "photos_per_listing": 8,
-        "active_listings": 80,
-        "new_listings_per_week": 50,
-        "week_limit_without_shop_only": False,
-        "shops": 2,
+        "name": "Tienda Premium",
+        "price_monthly": 2500,
+        "price_annual": 25000,
+        "photos_per_listing": 5,
+        "active_listings": 30,
+        "new_listings_per_week": 15,
+        "shops": 1,
         "shop_same_module_only": True,
-        "promotions_per_week": 5,
-        "market_intelligence": "avanzada",
-        "ai_search_extra": 0,
+        "promotions_free_per_week": 2,
+        "market_intelligence": "basica",
+        "auto_publications_per_week": 0,
+        "auto_substitutions_per_week": 0,
     },
     "business": {
-        "name": "Business",
+        "name": "Tienda Business",
         "price_monthly": 10000,
-        "price_annual": 150000,
-        "photos_per_listing": 12,
-        "active_listings": 200,
-        "new_listings_per_week": 100,
-        "week_limit_without_shop_only": False,
+        "price_annual": 100000,
+        "photos_per_listing": 8,
+        "active_listings": 50,
+        "new_listings_per_week": 25,
         "shops": 2,
+        "shop_same_module_only": True,
+        "promotions_free_per_week": 4,
+        "market_intelligence": "profesional",
+        "auto_publications_per_week": 3,
+        "auto_substitutions_per_week": 3,
+    },
+    "empresarial": {
+        "name": "Tienda Empresarial",
+        "price_monthly": 50000,
+        "price_annual": 400000,
+        "photos_per_listing": 20,
+        "active_listings": None,
+        "new_listings_per_week": None,
+        "shops": 4,
         "shop_same_module_only": False,
-        "promotions_per_week": 15,
-        "market_intelligence": "business",
-        "ai_search_extra": 0,
+        "shops_max_per_module": 2,
+        "promotions_free_per_week": None,
+        "market_intelligence": "empresarial",
+        "auto_publications_per_week": 10,
+        "auto_substitutions_per_week": 10,
     },
 }
 
-PLAN_ORDER = ["gratis", "basico", "profesional", "premium", "business"]
+# Promociones gratuitas semanales de la Tienda Empresarial: según configuración
+# empresarial aprobada (variable de entorno, con valor por defecto prudente).
+ENTERPRISE_PROMOTIONS_PER_WEEK = int(os.environ.get("VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK", "10"))
+
+PLAN_ORDER = ["sin_tienda", "basica", "premium", "business", "empresarial"]
 
 # Cuotas diarias de "Buscar con IA" por módulo (documento sección 4, Objetivo 1)
 AI_SEARCH_DAILY_QUOTA = {
@@ -183,8 +192,10 @@ LEAD_CAMPAIGN_PACKAGES = {
     },
 }
 
-# Niveles de Inteligencia de Mercado (documento sección 4, Objetivo 3)
-INTELLIGENCE_LEVELS = ["basica", "avanzada", "business"]
+# Niveles de Inteligencia de Mercado (PROMPT MAESTRO sección 6): Básica,
+# Profesional y Empresarial. Asignación: Premium->Básica, Business->Profesional,
+# Empresarial->Empresarial.
+INTELLIGENCE_LEVELS = ["basica", "profesional", "empresarial"]
 
 # Compatibilidad mínima para habilitar llamadas (documento: Objetivo 2)
 CALL_COMPATIBILITY_THRESHOLD = 0.90

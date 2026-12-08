@@ -12,7 +12,8 @@ from app import db
 
 
 from app.jobs import (run_job as _run_job, expiry_cycle, orphan_cleanup_cycle,
-                      reminder_cycle, relation_engine_cycle, reembed_cycle)
+                      reminder_cycle, relation_engine_cycle, reembed_cycle,
+                      automation_cycle_entry)
 
 
 def start_scheduler():
@@ -60,6 +61,9 @@ def start_scheduler():
                   "cron", hour=5, minute=30, id="reembed_publicaciones")
     sched.add_job(lambda: _run_job("limpieza_huerfanos", orphan_cleanup_cycle),
                   "cron", hour=4, minute=30, id="limpieza_huerfanos")
+    sched.add_job(lambda: _run_job("automatizaciones", automation_cycle_entry),
+                  "interval", minutes=5, id="automatizaciones",
+                  max_instances=1, coalesce=True)
     sched.start()
     return sched
 

@@ -1,21 +1,33 @@
--- ViMarket — Esquema PostgreSQL + pgvector (preparado para migración desde SQLite)
+-- ViMarket — Esquema PostgreSQL + pgvector
 --
--- ESTADO: esquema aprobado y listo para aplicar; la aplicación sigue usando
--- SQLite (VIMARKET_DB) hasta que se aprovisione PostgreSQL/Supabase y se
--- ejecute la migración de datos. Ver docs/EXTERNAL_SERVICES_SETUP.md.
+-- Este archivo es la fuente de verdad del esquema en PostgreSQL y está
+-- alineado columna a columna con el esquema SQLite de app/db.py (SCHEMA),
+-- que es el que usan todas las consultas de la aplicación. Los tipos son
+-- compatibles: la app escribe timestamps como texto ISO y JSON como texto,
+-- por lo que aquí se usan TEXT (no JSONB) para esos campos.
 --
 -- Requisitos en la base de datos de destino:
---   CREATE EXTENSION IF NOT EXISTS vector;      -- pgvector
---   (HNSW requiere pgvector >= 0.5.0)
+--   CREATE EXTENSION IF NOT EXISTS vector;      -- pgvector (HNSW >= 0.5.0)
 --
--- Uso:
---   psql "$DATABASE_URL" -f db/postgres_schema.sql
+-- Aplicación:
+--   - Automática al arrancar con VIMARKET_DATABASE_URL (db.init_db()).
+--   - Manual: psql "$DATABASE_URL" -f db/postgres_schema.sql
+--
+-- Es idempotente: seguro de re-ejecutar. Las sentencias ALTER TABLE del
+-- final actualizan despliegues creados con versiones anteriores del esquema.
 
 -- ---------------------------------------------------------------------------
 -- Extensiones
 -- ---------------------------------------------------------------------------
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- pg_trgm es opcional (índice de similitud de ciudades); en entornos sin la
+-- extensión se continúa sin él (la búsqueda usa índices normales).
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_trgm no disponible: se omite el índice trgm';
+END $$;
 
 -- ---------------------------------------------------------------------------
 -- Usuarios y sesiones
@@ -25,35 +37,35 @@ CREATE TABLE IF NOT EXISTS users (
     email         TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     name          TEXT NOT NULL,
-    phone         TEXT,
+    phone         TEXT DEFAULT '',
     phone_verified INTEGER DEFAULT 0,
     user_type     TEXT DEFAULT 'particular',
-    city          TEXT,
-    language      TEXT DEFAULT 'es',
-    balance       INTEGER DEFAULT 0,
-    plan          TEXT DEFAULT 'gratis',
+    city          TEXT DEFAULT 'Bata',
+    plan          TEXT DEFAULT 'sin_tienda',
     plan_period   TEXT,
-    plan_expires   TEXT,
-    equity_score  REAL DEFAULT 1.0,
+    plan_expires  TEXT,
+    balance       INTEGER DEFAULT 0,
     consent_opportunities INTEGER DEFAULT 1,
     consent_campaigns     INTEGER DEFAULT 0,
+    equity_score  REAL DEFAULT 1.0,
+    language      TEXT DEFAULT 'es',
     is_admin      INTEGER DEFAULT 0,
-    created_at    TIMESTAMPTZ DEFAULT now()
+    created_at    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ DEFAULT now()
+    user_id    BIGINT NOT NULL,
+    created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS phone_codes (
     id         BIGSERIAL PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id    BIGINT NOT NULL,
     code       TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TEXT,
+    expires_at TEXT,
     attempts   INTEGER DEFAULT 0,
     used       INTEGER DEFAULT 0
 );
@@ -63,17 +75,21 @@ CREATE INDEX IF NOT EXISTS idx_phone_codes_user ON phone_codes(user_id, created_
 -- Tiendas y publicaciones
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS shops (
-    id         BIGSERIAL PRIMARY KEY,
-    owner_id   BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name       TEXT NOT NULL,
-    module     TEXT NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT now()
+    id          BIGSERIAL PRIMARY KEY,
+    owner_id    BIGINT NOT NULL,
+    name        TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    module      TEXT NOT NULL,
+    contact     TEXT DEFAULT '',
+    identity    TEXT DEFAULT '',
+    created_at  TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_shops_owner ON shops(owner_id);
 
 CREATE TABLE IF NOT EXISTS listings (
     id               BIGSERIAL PRIMARY KEY,
-    owner_id         BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    shop_id          BIGINT REFERENCES shops(id) ON DELETE SET NULL,
+    owner_id         BIGINT NOT NULL,
+    shop_id          BIGINT,
     module           TEXT NOT NULL,
     category         TEXT NOT NULL,
     listing_type     TEXT NOT NULL,
@@ -82,9 +98,9 @@ CREATE TABLE IF NOT EXISTS listings (
     price            NUMERIC,
     currency         TEXT DEFAULT 'FCFA',
     city             TEXT DEFAULT 'Bata',
-    photos           JSONB DEFAULT '[]',
-    tags             JSONB DEFAULT '[]',
-    attributes       JSONB DEFAULT '{}',
+    photos           TEXT DEFAULT '[]',
+    tags             TEXT DEFAULT '[]',
+    attributes       TEXT DEFAULT '{}',
     brand            TEXT,
     model            TEXT,
     condition        TEXT,
@@ -99,13 +115,19 @@ CREATE TABLE IF NOT EXISTS listings (
     views            INTEGER DEFAULT 0,
     clicks           INTEGER DEFAULT 0,
     favorites_count  INTEGER DEFAULT 0,
-    created_at       TIMESTAMPTZ DEFAULT now(),
+    created_at       TEXT,
     CONSTRAINT chk_listing_module CHECK (module IN
         ('compra_venta', 'viviendas_terrenos', 'vehiculos', 'servicios'))
 );
 CREATE INDEX IF NOT EXISTS idx_listings_module_status ON listings(module, status);
 CREATE INDEX IF NOT EXISTS idx_listings_owner ON listings(owner_id);
-CREATE INDEX IF NOT EXISTS idx_listings_city_trgm ON listings(city gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_listings_city ON listings(city);
+DO $$
+BEGIN
+    CREATE INDEX IF NOT EXISTS idx_listings_city_trgm ON listings(city gin_trgm_ops);
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'índice trgm omitido (extensión no disponible)';
+END $$;
 
 -- Vectores de búsqueda semántica (3 vistas de 512 dimensiones + combinado 1536).
 ALTER TABLE listings
@@ -126,30 +148,31 @@ CREATE INDEX IF NOT EXISTS idx_listings_emb_combined
     ON listings USING hnsw (embedding_combined vector_cosine_ops) WITH (m = 16, ef_construction = 64);
 
 -- ---------------------------------------------------------------------------
--- Necesidades (demanda)
+-- Necesidades (demanda, formulario «Recibir Oferta»)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS needs (
     id             BIGSERIAL PRIMARY KEY,
-    owner_id       BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    owner_id       BIGINT NOT NULL,
     module         TEXT NOT NULL,
     category       TEXT,
-    listing_type   TEXT,
+    any_category   INTEGER DEFAULT 0,
+    listing_type   TEXT DEFAULT 'venta',
     title          TEXT NOT NULL,
     description    TEXT DEFAULT '',
-    budget_min     NUMERIC,
     budget_max     NUMERIC,
-    brand          TEXT,
-    model          TEXT,
-    complete_vehicle INTEGER DEFAULT 0,
-    tags           JSONB DEFAULT '[]',
-    attributes     JSONB DEFAULT '{}',
+    budget_min     NUMERIC,
     city           TEXT,
     any_city       INTEGER DEFAULT 0,
-    any_category   INTEGER DEFAULT 0,
+    brand          TEXT,
+    model          TEXT,
+    condition      TEXT,
+    tags           TEXT DEFAULT '[]',
+    complete_vehicle INTEGER DEFAULT 0,
     status         TEXT DEFAULT 'activa',
-    views          INTEGER DEFAULT 0,
     search_signals INTEGER DEFAULT 0,
-    created_at     TIMESTAMPTZ DEFAULT now()
+    views          INTEGER DEFAULT 0,
+    wanted_offers  INTEGER DEFAULT 3,
+    created_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_needs_module_status ON needs(module, status);
 
@@ -167,21 +190,23 @@ CREATE INDEX IF NOT EXISTS idx_needs_emb_concepts
 -- Conversaciones y mensajes (chat de ViMarket, sin adjuntos)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS conversations (
-    id          BIGSERIAL PRIMARY KEY,
-    listing_id  BIGINT REFERENCES listings(id) ON DELETE CASCADE,
-    buyer_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    seller_id   BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at  TIMESTAMPTZ DEFAULT now(),
-    UNIQUE (listing_id, buyer_id)
+    id              BIGSERIAL PRIMARY KEY,
+    user_a          BIGINT NOT NULL,
+    user_b          BIGINT NOT NULL,
+    listing_id      BIGINT,
+    need_id         BIGINT,
+    created_at      TEXT,
+    last_message_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_conversations_users ON conversations(user_a, user_b);
 
 CREATE TABLE IF NOT EXISTS messages (
     id              BIGSERIAL PRIMARY KEY,
-    conversation_id BIGINT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    sender_id       BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id BIGINT NOT NULL,
+    sender_id       BIGINT NOT NULL,
     body            TEXT NOT NULL,
-    read_at         TIMESTAMPTZ,
-    created_at      TIMESTAMPTZ DEFAULT now()
+    created_at      TEXT,
+    read            INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 
@@ -191,18 +216,18 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, create
 CREATE TABLE IF NOT EXISTS payment_requests (
     id          BIGSERIAL PRIMARY KEY,
     reference   TEXT NOT NULL UNIQUE,
-    user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id     BIGINT NOT NULL,
     kind        TEXT NOT NULL,
     plan        TEXT,
     period      TEXT,
     amount      INTEGER NOT NULL,
-    method      TEXT NOT NULL,
+    method      TEXT DEFAULT 'muni_dinero',
     payer_note  TEXT DEFAULT '',
     status      TEXT DEFAULT 'pendiente',
-    reviewed_by BIGINT REFERENCES users(id),
-    reviewed_at TIMESTAMPTZ,
+    reviewed_by BIGINT,
+    reviewed_at TEXT,
     applied     INTEGER DEFAULT 0,
-    created_at  TIMESTAMPTZ DEFAULT now(),
+    created_at  TEXT,
     CONSTRAINT chk_payment_status CHECK (status IN ('pendiente', 'confirmado', 'rechazado'))
 );
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payment_requests(user_id, created_at DESC);
@@ -210,99 +235,116 @@ CREATE INDEX IF NOT EXISTS idx_payments_status ON payment_requests(status);
 
 CREATE TABLE IF NOT EXISTS transactions (
     id            BIGSERIAL PRIMARY KEY,
-    user_id       BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id       BIGINT NOT NULL,
     amount        INTEGER NOT NULL,
     concept       TEXT NOT NULL,
     balance_after INTEGER,
-    ts            TIMESTAMPTZ DEFAULT now()
+    confirmed     INTEGER DEFAULT 1,
+    ts            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, ts DESC);
 
 CREATE TABLE IF NOT EXISTS promotions (
-    id          BIGSERIAL PRIMARY KEY,
-    user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    listing_id  BIGINT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-    week_start  TEXT NOT NULL,
-    created_at  TIMESTAMPTZ DEFAULT now(),
-    UNIQUE (user_id, listing_id, week_start)
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT NOT NULL,
+    listing_id BIGINT NOT NULL,
+    price      INTEGER NOT NULL,
+    starts     TEXT,
+    ends       TEXT,
+    status     TEXT DEFAULT 'activa',
+    kind       TEXT DEFAULT 'pagada'
 );
+CREATE INDEX IF NOT EXISTS idx_promotions_user ON promotions(user_id, starts);
 
 CREATE TABLE IF NOT EXISTS banners (
-    id         BIGSERIAL PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    placement  TEXT NOT NULL,
-    module     TEXT,
-    image      TEXT,
-    link       TEXT,
-    week_start TEXT NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT now()
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     BIGINT NOT NULL,
+    space       TEXT NOT NULL,
+    module      TEXT,
+    content_url TEXT,
+    title       TEXT DEFAULT '',
+    weeks       INTEGER DEFAULT 1,
+    price       INTEGER NOT NULL,
+    starts      TEXT,
+    ends        TEXT,
+    status      TEXT DEFAULT 'activa'
 );
+CREATE INDEX IF NOT EXISTS idx_banners_space ON banners(space, status);
 
 CREATE TABLE IF NOT EXISTS sponsored (
     id         BIGSERIAL PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    slot       TEXT NOT NULL,
-    listing_id BIGINT REFERENCES listings(id) ON DELETE CASCADE,
-    week_start TEXT NOT NULL,
-    UNIQUE (slot, week_start)
+    user_id    BIGINT NOT NULL,
+    position   TEXT NOT NULL,
+    listing_id BIGINT,
+    weeks      INTEGER DEFAULT 1,
+    price      INTEGER NOT NULL,
+    starts     TEXT,
+    ends       TEXT,
+    status     TEXT DEFAULT 'activa'
 );
+CREATE INDEX IF NOT EXISTS idx_sponsored_position ON sponsored(position, status);
 
 CREATE TABLE IF NOT EXISTS campaigns (
-    id          BIGSERIAL PRIMARY KEY,
-    owner_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name        TEXT NOT NULL,
-    product_ids JSONB NOT NULL DEFAULT '[]',
-    leads       INTEGER NOT NULL,
-    price       INTEGER NOT NULL,
-    status      TEXT DEFAULT 'activa',
-    created_at  TIMESTAMPTZ DEFAULT now()
+    id            BIGSERIAL PRIMARY KEY,
+    seller_id     BIGINT NOT NULL,
+    products      TEXT NOT NULL,
+    package_size  INTEGER NOT NULL,
+    price         INTEGER NOT NULL,
+    status        TEXT DEFAULT 'activa',
+    results       TEXT DEFAULT '{}',
+    reached       TEXT DEFAULT '[]',
+    created_at    TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_campaigns_seller ON campaigns(seller_id, created_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Oportunidades, eventos, favoritos, notificaciones, IA y operaciones
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS opportunities (
     id             BIGSERIAL PRIMARY KEY,
-    seller_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    seller_id      BIGINT NOT NULL,
     type           TEXT NOT NULL,
-    payload        JSONB NOT NULL,
-    distributed_at TIMESTAMPTZ NOT NULL
+    payload        TEXT DEFAULT '{}',
+    distributed_at TEXT,
+    claimed        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_opps_seller ON opportunities(seller_id, distributed_at DESC);
 
 CREATE TABLE IF NOT EXISTS events (
     id         BIGSERIAL PRIMARY KEY,
-    user_id    BIGINT REFERENCES users(id) ON DELETE SET NULL,
-    action     TEXT NOT NULL,
-    object     TEXT,
-    object_id  BIGINT,
+    user_id    BIGINT,
+    session_id TEXT,
+    event_type TEXT NOT NULL,
+    target_type TEXT,
+    target_id  BIGINT,
     module     TEXT,
     category   TEXT,
-    meta       JSONB,
-    created_at TIMESTAMPTZ DEFAULT now()
+    meta       TEXT DEFAULT '{}',
+    ts         TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type, ts DESC);
 
 CREATE TABLE IF NOT EXISTS favorites (
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    listing_id BIGINT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ DEFAULT now(),
+    user_id    BIGINT NOT NULL,
+    listing_id BIGINT NOT NULL,
+    created_at TEXT,
     PRIMARY KEY (user_id, listing_id)
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
     id         BIGSERIAL PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind       TEXT NOT NULL,
+    user_id    BIGINT NOT NULL,
+    type       TEXT NOT NULL,
     title      TEXT NOT NULL,
-    body       TEXT,
-    read_at    TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT now()
+    body       TEXT DEFAULT '',
+    read       INTEGER DEFAULT 0,
+    created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS ai_usage (
-    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL,
     module  TEXT NOT NULL,
     day     TEXT NOT NULL,
     used    INTEGER DEFAULT 0,
@@ -312,8 +354,8 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 CREATE TABLE IF NOT EXISTS job_runs (
     id          BIGSERIAL PRIMARY KEY,
     job_name    TEXT NOT NULL,
-    started_at  TIMESTAMPTZ NOT NULL,
-    finished_at TIMESTAMPTZ,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
     ok          INTEGER DEFAULT 0,
     result      TEXT,
     error       TEXT
@@ -323,5 +365,113 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_name ON job_runs(job_name, started_at DE
 CREATE TABLE IF NOT EXISTS migrations (
     id         BIGSERIAL PRIMARY KEY,
     name       TEXT NOT NULL UNIQUE,
-    applied_at TIMESTAMPTZ DEFAULT now()
+    applied_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Tablas de automatizaciones e inteligencia (mismo contenido que
+-- PG_EXTRA_SCHEMA en app/db.py; se replican aquí para el uso manual con psql)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS scheduled_publications (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shop_id BIGINT REFERENCES shops(id) ON DELETE SET NULL,
+    payload TEXT NOT NULL,
+    run_at TEXT NOT NULL,
+    status TEXT DEFAULT 'programada',
+    attempts INTEGER DEFAULT 0,
+    error TEXT,
+    listing_id BIGINT,
+    created_at TEXT,
+    executed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_schedpub_due ON scheduled_publications(status, run_at);
+
+CREATE TABLE IF NOT EXISTS substitution_rules (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shop_id BIGINT REFERENCES shops(id) ON DELETE SET NULL,
+    old_listing_id BIGINT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+    replacement_payload TEXT NOT NULL,
+    condition TEXT NOT NULL DEFAULT 'caducidad',
+    active INTEGER DEFAULT 1,
+    created_at TEXT,
+    last_run_at TEXT,
+    last_status TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subrule_old ON substitution_rules(old_listing_id, active);
+
+CREATE TABLE IF NOT EXISTS automation_log (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    ref_id BIGINT,
+    status TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS opportunity_tracking (
+    id BIGSERIAL PRIMARY KEY,
+    owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    module TEXT,
+    zone TEXT,
+    status TEXT DEFAULT 'detectada',
+    detail TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+-- ---------------------------------------------------------------------------
+-- Migración de despliegues antiguos: columnas que faltaban en versiones
+-- previas del esquema. ADD COLUMN IF NOT EXISTS es idempotente.
+-- ---------------------------------------------------------------------------
+ALTER TABLE shops        ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
+ALTER TABLE shops        ADD COLUMN IF NOT EXISTS contact     TEXT DEFAULT '';
+ALTER TABLE shops        ADD COLUMN IF NOT EXISTS identity    TEXT DEFAULT '';
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS space       TEXT;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS title       TEXT DEFAULT '';
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS content_url TEXT;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS weeks       INTEGER DEFAULT 1;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS price       INTEGER;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS starts      TEXT;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS ends        TEXT;
+ALTER TABLE banners      ADD COLUMN IF NOT EXISTS status      TEXT DEFAULT 'activa';
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS position    TEXT;
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS weeks       INTEGER DEFAULT 1;
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS price       INTEGER;
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS starts      TEXT;
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS ends        TEXT;
+ALTER TABLE sponsored    ADD COLUMN IF NOT EXISTS status      TEXT DEFAULT 'activa';
+ALTER TABLE promotions   ADD COLUMN IF NOT EXISTS price       INTEGER;
+ALTER TABLE promotions   ADD COLUMN IF NOT EXISTS starts      TEXT;
+ALTER TABLE promotions   ADD COLUMN IF NOT EXISTS ends        TEXT;
+ALTER TABLE promotions   ADD COLUMN IF NOT EXISTS status      TEXT DEFAULT 'activa';
+ALTER TABLE promotions   ADD COLUMN IF NOT EXISTS kind        TEXT DEFAULT 'pagada';
+ALTER TABLE campaigns    ADD COLUMN IF NOT EXISTS seller_id     BIGINT;
+ALTER TABLE campaigns    ADD COLUMN IF NOT EXISTS products      TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE campaigns    ADD COLUMN IF NOT EXISTS package_size  INTEGER;
+ALTER TABLE campaigns    ADD COLUMN IF NOT EXISTS results       TEXT DEFAULT '{}';
+ALTER TABLE campaigns    ADD COLUMN IF NOT EXISTS reached       TEXT DEFAULT '[]';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_a          BIGINT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_b          BIGINT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS need_id         BIGINT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_message_at TEXT;
+ALTER TABLE messages     ADD COLUMN IF NOT EXISTS read        INTEGER DEFAULT 0;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS type       TEXT;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read       INTEGER DEFAULT 0;
+ALTER TABLE events       ADD COLUMN IF NOT EXISTS session_id  TEXT;
+ALTER TABLE events       ADD COLUMN IF NOT EXISTS event_type  TEXT;
+ALTER TABLE events       ADD COLUMN IF NOT EXISTS target_type TEXT;
+ALTER TABLE events       ADD COLUMN IF NOT EXISTS target_id   BIGINT;
+ALTER TABLE events       ADD COLUMN IF NOT EXISTS ts          TEXT;
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS claimed    INTEGER DEFAULT 0;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS confirmed   INTEGER DEFAULT 1;
+ALTER TABLE needs        ADD COLUMN IF NOT EXISTS condition      TEXT;
+ALTER TABLE needs        ADD COLUMN IF NOT EXISTS wanted_offers  INTEGER DEFAULT 3;
+ALTER TABLE needs        ADD COLUMN IF NOT EXISTS any_category   INTEGER DEFAULT 0;
+ALTER TABLE needs        ADD COLUMN IF NOT EXISTS search_signals INTEGER DEFAULT 0;
+ALTER TABLE users        ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'sin_tienda';
+ALTER TABLE listings     ADD COLUMN IF NOT EXISTS expires_at TEXT;

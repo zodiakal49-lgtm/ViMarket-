@@ -722,14 +722,101 @@ def get_intelligence(request: Request, days: int = 7):
     needs = [need_dict(n) for n in db.query("SELECT * FROM needs WHERE status = 'activa'")]
     listings = [listing_dict(l) for l in db.query("SELECT * FROM listings WHERE status = 'activa'")]
     events = _all_events()
+    user_shops = db.query("SELECT * FROM shops WHERE owner_id = ?", (u["id"],))
     result = intelligence.market_intelligence(level, needs, listings, events,
-                                              days=max(1, min(90, days)))
-    if level in ("avanzada", "business"):
+                                              days=max(1, min(90, days)),
+                                              user_id=u["id"],
+                                              user_shops=user_shops)
+    result["available"] = bool(level)
+    result["nivel_suscrito"] = level
+    if plans.has_intelligence(u, "profesional"):
         result["behavior_segments"] = ml.behavior_segments(
             events, owners={l["id"]: l.get("owner_id") for l in listings})
-    if level == "business":
         result["seller_influence"] = ml.seller_influence(events, listings)
+    if plans.has_intelligence(u, "empresarial"):
+        tracking = db.query(
+            "SELECT * FROM opportunity_tracking WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 200",
+            (u["id"],))
+        result["oportunidades_seguimiento"] = [dict(t) for t in tracking]
     return result
+
+
+# ---------------------------------------------------------------------------
+# Seguimiento de oportunidades (nivel Empresarial, Objetivo 6.3)
+# ---------------------------------------------------------------------------
+
+_OPP_TRACKING_STATES = ("detectada", "en_evaluacion", "atendida", "descartada")
+
+
+def _require_enterprise_intelligence(u):
+    if not plans.has_intelligence(u, "empresarial"):
+        raise HTTPException(403, "Requiere Inteligencia de Mercado Empresarial (Tienda Empresarial).")
+
+
+@app.get("/api/intelligence/opportunities")
+def list_opportunity_tracking(request: Request, status: str = None):
+    u = require_user(request)
+    _require_enterprise_intelligence(u)
+    if status and status not in _OPP_TRACKING_STATES:
+        raise HTTPException(400, "Estado no válido: " + ", ".join(_OPP_TRACKING_STATES))
+    if status:
+        rows = db.query(
+            "SELECT * FROM opportunity_tracking WHERE owner_id = ? AND status = ? ORDER BY updated_at DESC",
+            (u["id"], status))
+    else:
+        rows = db.query(
+            "SELECT * FROM opportunity_tracking WHERE owner_id = ? ORDER BY updated_at DESC",
+            (u["id"],))
+    return {"oportunidades": [dict(r) for r in rows], "estados_validos": list(_OPP_TRACKING_STATES)}
+
+
+class OpportunityTrackCreate(BaseModel):
+    title: str
+    module: str = None
+    zone: str = None
+    detail: str = None
+    status: str = "detectada"
+
+
+@app.post("/api/intelligence/opportunities", status_code=201)
+def create_opportunity_tracking(payload: OpportunityTrackCreate, request: Request):
+    u = require_user(request)
+    _require_enterprise_intelligence(u)
+    if payload.status not in _OPP_TRACKING_STATES:
+        raise HTTPException(400, "Estado no válido: " + ", ".join(_OPP_TRACKING_STATES))
+    now = db.now_iso()
+    tid = db.execute(
+        "INSERT INTO opportunity_tracking (owner_id, title, module, zone, detail, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (u["id"], payload.title, payload.module, payload.zone,
+         payload.detail, payload.status, now, now))
+    return dict(db.query_one("SELECT * FROM opportunity_tracking WHERE id = ?", (tid,)))
+
+
+class OpportunityTrackUpdate(BaseModel):
+    status: str = None
+    detail: str = None
+
+
+@app.patch("/api/intelligence/opportunities/{track_id}")
+def update_opportunity_tracking(track_id: int, payload: OpportunityTrackUpdate, request: Request):
+    u = require_user(request)
+    _require_enterprise_intelligence(u)
+    row = db.query_one("SELECT * FROM opportunity_tracking WHERE id = ? AND owner_id = ?",
+                       (track_id, u["id"]))
+    if not row:
+        raise HTTPException(404, "Seguimiento no encontrado.")
+    if payload.status is not None:
+        if payload.status not in _OPP_TRACKING_STATES:
+            raise HTTPException(400, "Estado no válido: " + ", ".join(_OPP_TRACKING_STATES))
+        db.execute("UPDATE opportunity_tracking SET status = ? WHERE id = ?",
+                   (payload.status, track_id))
+    if payload.detail is not None:
+        db.execute("UPDATE opportunity_tracking SET detail = ? WHERE id = ?",
+                   (payload.detail, track_id))
+    db.execute("UPDATE opportunity_tracking SET updated_at = ? WHERE id = ?",
+               (db.now_iso(), track_id))
+    return dict(db.query_one("SELECT * FROM opportunity_tracking WHERE id = ?", (track_id,)))
 
 
 # ---------------------------------------------------------------------------
@@ -791,7 +878,7 @@ def kpis():
             "SELECT COUNT(*) AS c FROM events WHERE event_type = 'click' AND target_type = 'request_offers'"),
         "contactos_iniciados": c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'contact'"),
         "campanas_contratadas": c("SELECT COUNT(*) AS c FROM campaigns"),
-        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan != 'gratis'"),
+        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('premium','business','empresarial')"),
         "ingresos_por_fuente": {
             "suscripciones": -c(
                 "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE 'Suscripción%'"),

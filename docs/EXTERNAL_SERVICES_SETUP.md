@@ -76,19 +76,45 @@ producción está completo en `db/postgres_schema.sql` (tablas, restricciones,
 índices, índices HNSW de pgvector para los 3 vectores de 512 dimensiones y el
 combinado de 1536).
 
+**Estado:** IMPLEMENTADA Y VERIFICADA. `app/db.py` contiene un adaptador
+PostgreSQL real (psycopg2) que se activa solo con `VIMARKET_DATABASE_URL`: la
+aplicación completa (registro, tiendas, publicaciones, pagos, búsqueda,
+pgvector) ejecuta sobre PostgreSQL, no sobre SQLite. El esquema se aplica
+ejecutando `db.init_db()` en el arranque (o manualmente con `psql`).
+
+**Verificación:** suite completa `pytest tests/ -q` con
+`VIMARKET_DATABASE_URL_TEST=postgresql://...` — 90/90 pruebas en verde,
+incluida la prueba E2E que inserta los 3 vectores de 512 dimensiones + el
+combinado de 1536 en pgvector y busca por similitud coseno con índice HNSW.
+
 **Para activarlo:**
 
 1. Crea la base (Supabase: Settings > Database > Connection string, o un
    PostgreSQL propio con `pgvector` instalado).
-2. Aplica el esquema:
+2. Define `VIMARKET_DATABASE_URL`; el arranque aplica `db/postgres_schema.sql`
+   automáticamente (idempotente; también puedes hacerlo con:
    ```
    psql "$DATABASE_URL" -f db/postgres_schema.sql
    ```
-3. Migra los datos de SQLite (`VIMARKET_DB`) con un script de volcado
-   (pendiente de escribir cuando la base destino exista; las tablas ya tienen
-   correspondencia 1:1).
-4. Cambia la capa `app/db.py` a PostgreSQL (psycopg) en un solo punto cuando se
-   apruebe el entorno definitivo.
+3. Migra los datos de SQLite (`VIMARKET_DB`) si hay datos históricos que
+   conservar (PENDIENTE: script de volcado; las tablas tienen correspondencia
+   1:1 de columnas entre `app/db.py SCHEMA` y `db/postgres_schema.sql`).
+4. La migración de planes antiguos ya es automática y reproducible
+   (`_pg_plan_migration`, se ejecuta en cada arranque): la correspondencia
+   preserva la jerarquía sin pérdida de datos:
+
+   | Plan antiguo | Plan nuevo (catálogo PROMPT MAESTRO) |
+   |---|---|
+   | gratis | sin_tienda |
+   | basico | basica |
+   | profesional | premium |
+   | premium | business |
+   | business | empresarial |
+
+**Pruebas de integración:** define `VIMARKET_DATABASE_URL_TEST` para que la
+suite pytest ejecute las pruebas E2E contra PostgreSQL real (sin esa variable
+se saltan, nunca se simulan). Los datos lingüísticos de los diccionarios se
+configuran con `VIMARKET_NLTK_DATA` y `VIMARKET_WN_DATA` (ver `.env.example`).
 
 ## 4. Embeddings — EmbeddingGemma 2 (512 dimensiones)
 

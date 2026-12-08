@@ -47,6 +47,7 @@ def _wn_library():
     try:
         import wn
         wn.config.data_directory = str(WN_DATA)
+        wn.config.allow_multithreading = True
         libs = {}
         for code in ("es", "fr", "en"):
             try:
@@ -155,6 +156,13 @@ def dict1_wordnet_omw14(word: str, lang: str) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=20000)
 def dict2_wn_library(word: str, lang: str) -> tuple[str, ...]:
+    out = _dict2_query(word, lang)
+    if out:
+        return out
+    return _dict2_retry(word, lang)
+
+
+def _dict2_query(word: str, lang: str) -> tuple[str, ...]:
     libs = _wn_library()
     if not libs:
         return ()
@@ -171,6 +179,17 @@ def dict2_wn_library(word: str, lang: str) -> tuple[str, ...]:
     except Exception:
         return ()
     return tuple(sorted(out))
+
+
+def _dict2_retry(word: str, lang: str) -> tuple[str, ...]:
+    """La librería `wn` cachea su conexión SQLite por proceso; si se creó en un
+    hilo del servidor y se consulta desde otro, falla. Se reconstruye una vez
+    en el hilo actual para que el diccionario siga operativo."""
+    _wn_library.cache_clear()
+    out = _dict2_query(word, lang)
+    if not out:
+        _wn_library.cache_clear()
+    return out
 
 
 # ---------------------------------------------------------------------------
