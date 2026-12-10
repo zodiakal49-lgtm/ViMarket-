@@ -251,7 +251,8 @@ def test_api_monetizacion_y_home():
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Monet", "module": "compra_venta"}, headers=h).json()["ok"]
     r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
-                    "price": 5000, "city": "Bata"}, headers=h)
+                    "price": 5000, "city": "Bata", "brand": "Genérica", "condition": "Nuevo",
+                    "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"}}, headers=h)
     lid = r.json()["id"]
     r = client.post(f"/api/listings/{lid}/action", json={"action": "promocionar"}, headers=h)
     assert r.json()["free"] is True and r.json()["price"] == 0
@@ -812,7 +813,9 @@ def test_caducidad_publicaciones_y_job_runs():
     h = _headers("caducidad@x.gq")
     r = client.post("/api/listings", headers=h, json={
         "module": "compra_venta", "category": "Hogar", "listing_type": "venta",
-        "title": "Silla de madera", "description": "silla usada", "price": 5000, "city": "Bata"})
+        "title": "Silla de madera", "description": "silla usada", "price": 5000, "city": "Bata",
+        "brand": "Genérica", "condition": "Usado",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"}})
     assert r.status_code == 201 or r.status_code == 200
     lid = r.json()["id"]
     row = db.query_one("SELECT expires_at, status FROM listings WHERE id = ?", (lid,))

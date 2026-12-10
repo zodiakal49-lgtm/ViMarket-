@@ -39,7 +39,9 @@ def _headers(email="reg@x.gq"):
 def _create_listing(h, title="Producto prueba", price=50_000, module="compra_venta",
                     category="Electrónica", shop_id=None):
     body = {"module": module, "category": category, "listing_type": "venta", "title": title,
-            "description": "d", "price": price, "city": "Bata", "photos": [], "tags": []}
+            "description": "d", "price": price, "city": "Bata", "photos": [], "tags": [],
+            "brand": "Genérica", "condition": "Usado",
+            "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"}}
     if shop_id:
         body["shop_id"] = shop_id
     r = client.post("/api/listings", json=body, headers=h)
@@ -180,6 +182,8 @@ def test_publicacion_en_tienda_ajena_rechazada():
     r = client.post("/api/listings", json={
         "module": "compra_venta", "category": "Electrónica", "listing_type": "venta",
         "title": "intrusion", "description": "d", "price": 100, "city": "Bata",
+        "brand": "Genérica", "condition": "Usado",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"},
         "shop_id": shop["id"]}, headers=hb)
     assert r.status_code == 403
 
@@ -193,6 +197,8 @@ def test_publicacion_en_tienda_otro_modulo_rechazada():
     r = client.post("/api/listings", json={
         "module": "compra_venta", "category": "Electrónica", "listing_type": "venta",
         "title": "cruce de módulo", "description": "d", "price": 100, "city": "Bata",
+        "brand": "Genérica", "condition": "Usado",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"},
         "shop_id": shop["id"]}, headers=h)
     assert r.status_code == 400
 

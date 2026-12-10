@@ -534,6 +534,41 @@ def _resolve_listing_modality(u: dict, data) -> bool:
     return True
 
 
+# Estados de ficha admitidos en Compra-Venta (regla comercial de la vista
+# previa: Estado* = Nuevo / En caja / Usado / Como nuevo).
+CV_ITEM_STATES = {"nuevo", "en caja", "usado", "como nuevo"}
+
+
+def _attr_text(attributes: dict, key: str) -> str:
+    """Valor de un atributo de ficha, tolerando mayúsculas y acentos en la clave."""
+    for k, v in (attributes or {}).items():
+        if nlp.normalize(str(k)) == nlp.normalize(key):
+            return str(v).strip() if v is not None else ""
+    return ""
+
+
+def required_specs_missing(data) -> list[str]:
+    """Fichas obligatorias al publicar en Compra-Venta (regla comercial:
+    specs obligatorias). Marca, almacenamiento, RAM y estado siempre;
+    procesador también en Informática. Devuelve los campos que faltan."""
+    if getattr(data, "module", None) != "compra_venta":
+        return []
+    missing: list[str] = []
+    attrs = getattr(data, "attributes", None) or {}
+    if not (getattr(data, "brand", None) or "").strip():
+        missing.append("marca")
+    if not _attr_text(attrs, "almacenamiento"):
+        missing.append("almacenamiento")
+    if not _attr_text(attrs, "ram"):
+        missing.append("RAM")
+    if getattr(data, "category", None) == "Informática" and not _attr_text(attrs, "procesador"):
+        missing.append("procesador")
+    condition = getattr(data, "condition", None)
+    if not condition or nlp.normalize(condition) not in CV_ITEM_STATES:
+        missing.append("estado (Nuevo/En caja/Usado/Como nuevo)")
+    return missing
+
+
 def create_listing_internal(u: dict, data) -> dict:
     """Crea una publicación aplicando TODAS las validaciones del catálogo.
     Reutilizable por el endpoint público y por las automatizaciones."""
@@ -583,6 +618,9 @@ def create_listing_internal(u: dict, data) -> dict:
 @app.post("/api/listings")
 def create_listing(data: ListingCreate, request: Request):
     u = require_user(request)
+    missing = required_specs_missing(data)
+    if missing:
+        raise HTTPException(400, "Faltan datos obligatorios de la ficha: " + ", ".join(missing) + ".")
     result = create_listing_internal(u, data)
     lid = result["id"]
     log_event(u["id"], "publish", "listing", lid, data.module, data.category)
@@ -748,6 +786,14 @@ def smart_filter(results: list[dict], q: str) -> list[dict]:
             if c in text_n:
                 score += 1.2
                 matched_terms.append(c)
+        # Matching por conceptos en ambas direcciones (diccionario de la vista
+        # previa integrado al motor real): los conceptos de la publicación
+        # también cuentan, así 'telefono' encuentra 'iPhone 13' y viceversa.
+        for c in sorted(concepts & nlp.concepts_of_tokens(toks)):
+            if c in matched_terms:
+                continue
+            score += 1.2
+            matched_terms.append(c)
         if q_brands and q_brands & set(nlp.extract_brands(text)):
             score += 1.0
             matched_terms.append("marca")
@@ -1116,6 +1162,7 @@ def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
     except Exception:
         products = []
     return {"suggestions": suggestions[:8], "corrected": corrected if corrected != q else None,
+            "prediction": nlp.predict_query(q, docs),
             "products": products}
 
 

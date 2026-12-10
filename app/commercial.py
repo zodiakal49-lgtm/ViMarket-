@@ -262,6 +262,37 @@ def run_opportunities(request: Request):
     return opportunities_cycle()
 
 
+@app.get("/api/opportunities")
+def my_opportunities(request: Request, limit: int = Query(50, ge=1, le=100)):
+    """Oportunidades comerciales distribuidas al vendedor autenticado.
+
+    Contrato consumido por la vista previa (backendOpportunities -> fila de
+    oportunidades): {"results": [{id, seller_id, type, payload,
+    distributed_at, claimed}]}. Privacidad: solo las del propio usuario; el
+    payload nunca contiene datos personales de compradores."""
+    u = require_user(request)
+    rows = db.query(
+        "SELECT * FROM opportunities WHERE seller_id = ? "
+        "ORDER BY (distributed_at IS NULL), distributed_at DESC, id DESC LIMIT ?",
+        (u["id"], limit))
+    results = []
+    for r in rows:
+        payload = r["payload"]
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload or "{}")
+            except (ValueError, TypeError):
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        results.append({
+            "id": r["id"], "seller_id": r["seller_id"], "type": r["type"],
+            "payload": payload if isinstance(payload, dict) else {},
+            "distributed_at": r["distributed_at"], "claimed": r["claimed"],
+        })
+    return {"results": results}
+
+
 def opportunities_cycle() -> dict:
     """Ciclo del sistema de oportunidades: detecta demanda no cubierta, busca
     necesidades compatibles con ofertas activas y distribuye oportunidades

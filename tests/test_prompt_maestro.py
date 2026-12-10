@@ -169,7 +169,10 @@ def test_sustitucion_autorizada_y_no_autorizada():
     h = _prepare_business_user("auto_subs@x.gq")
     r = client.post("/api/listings", headers=h,
                     json={"module": "compra_venta", "category": "Hogar", "listing_type": "venta",
-                          "title": "Vieja mesa", "description": "antigua", "price": 5000, "city": "Bata"})
+                          "title": "Vieja mesa", "description": "antigua", "price": 5000, "city": "Bata",
+                          "brand": "Genérica", "condition": "Usado",
+                          "attributes": {"almacenamiento": "128 GB", "ram": "8 GB",
+                                         "procesador": "Snapdragon"}})
     old_id = r.json()["id"]
     replacement = {"module": "compra_venta", "category": "Hogar", "listing_type": "venta",
                    "title": "Nueva mesa", "description": "nueva", "price": 6000, "city": "Bata"}

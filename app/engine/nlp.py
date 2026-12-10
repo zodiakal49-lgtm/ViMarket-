@@ -22,7 +22,7 @@ DetectorFactory.seed = 42
 # Cada clave canónica mapea a todas las formas aceptadas (normalizadas).
 # ---------------------------------------------------------------------------
 SYNONYMS: dict[str, set[str]] = {
-    "telefono": {"telefono", "teléfono", "móvil", "movil", "celular", "cellulaire", "portable", "phone", "smartphone", "téléphone", "telephone", "smart phone", "línea", "linea"},
+    "telefono": {"telefono", "teléfono", "móvil", "movil", "celular", "celulares", "cellulaire", "portable", "phone", "smartphone", "téléphone", "telephone", "smart phone", "línea", "linea", "mobile", "iphone", "samsung"},
     "ordenador": {"ordenador", "computadora", "computador", "pc", "ordinateur", "computer", "laptop", "portatil", "portátil", "notebook", "macbook", "desktop"},
     "televisor": {"televisor", "tv", "television", "télévision", "télé", "téléviseur", "televiseur"},
     "nevera": {"nevera", "refrigerador", "refrigerateur", "réfrigérateur", "frigorifico", "frigorífico", "fridge", "refrigerator", "congelador", "freezer"},
@@ -54,6 +54,14 @@ SYNONYMS: dict[str, set[str]] = {
     "empresarial": {"empresarial", "business service", "servicios empresariales", "conseil", "consulting", "asesoria", "asesoría"},
     "fotografo": {"fotografo", "fotógrafo", "photographer", "photographe", "fotos", "photo", "photographie"},
     "mobile_dato": {"dato", "datos", "forfait", "internet", "data", "wifi", "paquete"},
+    # Especificaciones y accesorios de compra-venta (diccionario de la vista
+    # previa, integrado al motor real: procesador, RAM, almacenamiento, relojes
+    # y auriculares en ES/FR/EN).
+    "procesador": {"procesador", "procesadores", "processor", "processeur", "cpu"},
+    "ram": {"ram", "memoria ram"},
+    "almacenamiento": {"almacenamiento", "storage", "stockage", "memoria", "disco", "disque", "ssd", "hdd"},
+    "reloj": {"reloj", "relojes", "watch", "watches", "montre", "smartwatch", "smart watch"},
+    "auricular": {"auricular", "auriculares", "headphone", "headphones", "headset", "casque", "casques", "ecouteurs", "écouteurs", "earbuds"},
 }
 
 # Expresiones y denominaciones locales de Guinea Ecuatorial (documento:
@@ -203,6 +211,32 @@ def expand_synonyms(tokens: list[str], lang: str | None = None) -> set[str]:
         except Exception:
             pass
     return concepts
+
+
+@lru_cache(maxsize=1)
+def _form_to_concept() -> dict[str, str]:
+    """Índice inverso del diccionario curado: forma normalizada -> concepto.
+    Permite saber qué conceptos habla una publicación (lado ofertante) con
+    una búsqueda exacta O(1), sin pasar por el tesauro."""
+    idx: dict[str, str] = {}
+    for canon, forms in SYNONYMS.items():
+        for f in forms:
+            idx.setdefault(normalize(f), canon)
+    return idx
+
+
+def concepts_of_tokens(tokens) -> set[str]:
+    """Conceptos canónicos presentes en tokens YA normalizados de una
+    publicación. Matching por conceptos en ambas direcciones: así una
+    consulta 'telefono' encuentra una publicación titulada 'iPhone 13' y
+    viceversa, aunque la palabra literal no aparezca."""
+    idx = _form_to_concept()
+    out = set()
+    for t in tokens:
+        c = idx.get(t)
+        if c:
+            out.add(c)
+    return out
 
 
 def correct_spelling(token: str, vocabulary: set[str]) -> str:
@@ -438,6 +472,64 @@ def ensure_seeded(documents: list[str]) -> None:
     if _seed_signature != signature:
         seed_from_documents(documents)
         _seed_signature = signature
+
+
+def predict_query(query: str, documents: list[str]) -> dict | None:
+    """Predicción de consulta (port del buscador con predicción de la vista
+    previa). Sin espacio final: completa la última palabra escrita con la
+    palabra más corta del vocabulario real (títulos, marcas y diccionario de
+    sinónimos) que la continúe. Con espacio final: propone la frase más corta
+    de los títulos que empiece por la consulta completa.
+
+    Devuelve {"prediction": str, "typed_chars": int} (número de caracteres
+    ya escritos que cubre la predicción, para resaltar la parte nueva) o None
+    si no hay nada que completar."""
+    if not query:
+        return None
+    ends_space = bool(re.search(r"\s$", query))
+    nq = normalize(query)
+    if len(nq.replace(" ", "")) < 2:
+        return None
+    vocab: dict[str, str] = {}
+    phrases: dict[str, str] = {}
+    for doc in documents:
+        nd = normalize(doc)
+        if not nd:
+            continue
+        phrases.setdefault(nd, str(doc).strip())
+        for w in nd.split():
+            if len(w) >= 3:
+                vocab.setdefault(w, w)
+    for forms in SYNONYMS.values():
+        for f in forms:
+            for w in normalize(f).split():
+                if len(w) >= 3:
+                    vocab.setdefault(w, w)
+    parts = [p for p in nq.split() if p]
+    if not parts:
+        return None
+    if not ends_space:
+        last = parts[-1]
+        best = None
+        for w in vocab:
+            if w.startswith(last) and len(w) > len(last):
+                if best is None or len(w) < len(best):
+                    best = w
+        if not best:
+            return None
+        pos = nq.rfind(last)
+        typed = nq[:pos + len(last)] if pos >= 0 else nq
+        return {"prediction": f"{typed}{best[len(last):]}", "typed_chars": len(typed)}
+    target = nq.strip()
+    best_phrase = None
+    best_key = None
+    for nd, orig in phrases.items():
+        if nd.startswith(target) and len(nd) > len(target):
+            if best_key is None or len(nd) < len(best_key):
+                best_key, best_phrase = nd, orig
+    if not best_phrase:
+        return None
+    return {"prediction": best_phrase, "typed_chars": len(query)}
 
 
 def correct_query(text: str) -> str:
