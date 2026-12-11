@@ -197,14 +197,6 @@ CREATE INDEX IF NOT EXISTS idx_needs_emb_concepts
 CREATE INDEX IF NOT EXISTS idx_needs_emb_combined
     ON needs USING hnsw (embedding_combined vector_cosine_ops) WITH (m = 16, ef_construction = 64);
 
--- Oportunidades: clave estable de deduplicacion (necesidad+publicacion+vendedor
--- +tipo+version) con restriccion unica: el ciclo NUNCA duplica una oportunidad.
-ALTER TABLE opportunities
-    ADD COLUMN IF NOT EXISTS dedupe_key TEXT,
-    ADD COLUMN IF NOT EXISTS dismissed  INTEGER DEFAULT 0;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_opportunities_dedupe
-    ON opportunities (dedupe_key) WHERE dedupe_key IS NOT NULL;
-
 -- ---------------------------------------------------------------------------
 -- Conversaciones y mensajes (chat de ViMarket, sin adjuntos)
 -- ---------------------------------------------------------------------------
@@ -328,6 +320,16 @@ CREATE TABLE IF NOT EXISTS opportunities (
     claimed        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_opps_seller ON opportunities(seller_id, distributed_at DESC);
+
+-- Oportunidades: clave estable de deduplicacion (necesidad+publicacion+vendedor
+-- +tipo+version) con restriccion unica: el ciclo NUNCA duplica una oportunidad.
+-- (DESPUES del CREATE TABLE: en una base nueva el ALTER fallaria si la tabla
+-- todavia no existe.)
+ALTER TABLE opportunities
+    ADD COLUMN IF NOT EXISTS dedupe_key TEXT,
+    ADD COLUMN IF NOT EXISTS dismissed  INTEGER DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_opportunities_dedupe
+    ON opportunities (dedupe_key) WHERE dedupe_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS events (
     id         BIGSERIAL PRIMARY KEY,

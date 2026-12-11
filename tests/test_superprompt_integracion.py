@@ -91,8 +91,8 @@ def test_sync_need_guarda_combinado_1536():
     db.POSTGRES_URL = PG_URL
     db.init_db()
     try:
-        uid = db.execute("INSERT INTO users (email, password, name, city, created_at) VALUES (?,?,?,?,?)",
-                         ("vec_sp@x.gq", "x", "V", "Bata", db.now_iso()))
+        uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                         ("vec_sp@x.gq", "hash", "V", "Bata", db.now_iso()))
         nid = _need(uid)
         vi = np.linspace(-1, 1, 512, dtype=np.float32)
         vd = np.zeros(512, dtype=np.float32)
@@ -126,11 +126,11 @@ def test_search_needs_similar_cuatro_estrategias():
     db.POSTGRES_URL = PG_URL
     db.init_db()
     try:
-        uid = db.execute("INSERT INTO users (email, password, name, city, created_at) VALUES (?,?,?,?,?)",
-                         ("vec_sp2@x.gq", "x", "V", "Bata", db.now_iso()))
+        uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                         ("vec_sp2@x.gq", "hash", "V", "Bata", db.now_iso()))
         nid = _need(uid)
         vi = np.linspace(-1, 1, 512, dtype=np.float32)
-        vd = np.zeros(512, dtype=np.float32)
+        vd = np.linspace(0.5, 2.0, 512, dtype=np.float32)  # no nulo: coseno definido
         vc = np.ones(512, dtype=np.float32)
         assert vector_store.sync_need(nid, {"identity": vi, "details": vd, "concepts": vc}) is True
         combinado = list(vi) + list(vd) + list(vc)
@@ -138,7 +138,10 @@ def test_search_needs_similar_cuatro_estrategias():
         for kind, qv in (("identity", vi), ("details", vd), ("concepts", vc), ("combined", combinado)):
             res = vector_store.search_needs_similar(qv, limit=5, kind=kind)
             assert any(r["id"] == nid for r in res), f"estrategia {kind} no recupera la necesidad"
-            assert all(0.0 <= r["similarity"] <= 1.0001 for r in res)
+            # similitud coseno: la propia necesidad siempre se recupera con la
+            # similitud máxima; otras filas pueden tener similitud negativa.
+            propia = [r for r in res if r["id"] == nid][0]
+            assert propia["similarity"] > 0.99, propia
         # una estrategia inválida se rechaza (nunca mezclar espacios)
         import pytest
         from app.engine.vector_store import VectorSyncError
@@ -166,8 +169,8 @@ def test_delete_need_vectors_limpia_combinado_y_stale_detecta_legacy():
     db.POSTGRES_URL = PG_URL
     db.init_db()
     try:
-        uid = db.execute("INSERT INTO users (email, password, name, city, created_at) VALUES (?,?,?,?,?)",
-                         ("vec_sp3@x.gq", "x", "V", "Bata", db.now_iso()))
+        uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                         ("vec_sp3@x.gq", "hash", "V", "Bata", db.now_iso()))
         nid = _need(uid)
         assert vector_store.sync_need(nid, {"identity": [0.1] * 512, "details": [0.2] * 512,
                                             "concepts": [0.3] * 512}) is True
