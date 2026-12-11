@@ -258,7 +258,16 @@ def shop_stats(shop_id: int, request: Request):
 
 @app.post("/api/opportunities/run")
 def run_opportunities(request: Request):
-    require_user(request)
+    """Ejecuta el ciclo GLOBAL de oportunidades. Endurecido: solo administración
+    (is_admin) o el token interno del sistema (VIMARKET_INTERNAL_TOKEN, el mismo
+    que los trabajos programados). Un usuario autenticado cualquiera NO puede
+    lanzar el ciclo global (protección contra abuso y ejecuciones simultáneas)."""
+    try:
+        require_admin(request)
+    except HTTPException:
+        from . import jobs as jobs_mod
+        if not jobs_mod.internal_token_valid(request):
+            raise HTTPException(403, "Solo administración o el token interno pueden ejecutar el ciclo de oportunidades.")
     return opportunities_cycle()
 
 
@@ -285,12 +294,67 @@ def my_opportunities(request: Request, limit: int = Query(50, ge=1, le=100)):
                 payload = {}
         if not isinstance(payload, dict):
             payload = {}
+        claimed = bool(r["claimed"])
+        dismissed = bool(r["dismissed"]) if "dismissed" in r.keys() else False
         results.append({
             "id": r["id"], "seller_id": r["seller_id"], "type": r["type"],
             "payload": payload if isinstance(payload, dict) else {},
-            "distributed_at": r["distributed_at"], "claimed": r["claimed"],
+            "distributed_at": r["distributed_at"], "claimed": claimed,
+            "dismissed": dismissed,
+            "estado": "descartada" if dismissed else ("reclamada" if claimed else "pendiente"),
         })
     return {"results": results}
+
+
+def _insert_opportunity_atomic(params: tuple) -> bool:
+    """Inserción ATÓMICA de una oportunidad con su clave estable de
+deduplicación. Portable: INSERT OR IGNORE (SQLite) / ON CONFLICT DO NOTHING
+    (PostgreSQL) contra la restricción única de dedupe_key. Devuelve True solo
+    si la fila es NUEVA (dos ejecuciones simultáneas del ciclo jamás duplican)."""
+    if db.backend() == "postgres":
+        sql = ("INSERT INTO opportunities (seller_id, type, payload, distributed_at, dedupe_key) "
+               "VALUES (?,?,?,?,?) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING")
+    else:
+        sql = ("INSERT OR IGNORE INTO opportunities (seller_id, type, payload, distributed_at, dedupe_key) "
+               "VALUES (?,?,?,?,?)")
+    try:
+        return db.execute_rowcount(sql, params) > 0
+    except Exception:
+        # Carrera extrema (dos instancias sin restricción aplicable): la fila ya
+        # existe; la oportunidad NO se duplica.
+        return False
+
+
+@app.post("/api/opportunities/{opportunity_id}/claim")
+def claim_opportunity(opportunity_id: int, request: Request):
+    """El vendedor acepta (reclama) una oportunidad recibida. Atómico: la
+    segunda reclamación de la misma oportunidad se rechaza (nunca doble claim).
+    Solo el vendedor destinatario puede gestionar sus oportunidades."""
+    u = require_user(request)
+    n = db.execute_rowcount(
+        "UPDATE opportunities SET claimed = 1 WHERE id = ? AND seller_id = ? AND claimed = 0",
+        (opportunity_id, u["id"]))
+    if n == 0:
+        existing = db.query_one(
+            "SELECT seller_id, claimed FROM opportunities WHERE id = ?", (opportunity_id,))
+        if not existing or existing["seller_id"] != u["id"]:
+            raise HTTPException(404, "Oportunidad no encontrada.")
+        raise HTTPException(409, "La oportunidad ya fue reclamada.")
+    log_event(u["id"], "action", "opportunity", opportunity_id, meta={"action": "claim"})
+    return {"ok": True, "id": opportunity_id, "claimed": True}
+
+
+@app.post("/api/opportunities/{opportunity_id}/dismiss")
+def dismiss_opportunity(opportunity_id: int, request: Request):
+    """El vendedor descarta una oportunidad recibida (persistente)."""
+    u = require_user(request)
+    n = db.execute_rowcount(
+        "UPDATE opportunities SET dismissed = 1 WHERE id = ? AND seller_id = ?",
+        (opportunity_id, u["id"]))
+    if n == 0:
+        raise HTTPException(404, "Oportunidad no encontrada.")
+    log_event(u["id"], "action", "opportunity", opportunity_id, meta={"action": "dismiss"})
+    return {"ok": True, "id": opportunity_id, "dismissed": True}
 
 
 def opportunities_cycle() -> dict:
@@ -310,16 +374,18 @@ def opportunities_cycle() -> dict:
             need_row = db.query_one("SELECT * FROM needs WHERE id = ?", (i["need_id"],))
             if not need_row:
                 continue
-            exists = db.query_one(
-                "SELECT id FROM opportunities WHERE seller_id = ? AND type = 'necesidad_compatible' AND payload LIKE ?",
-                (l["owner_id"], f'%{i["need_id"]}%'))
-            if exists:
-                continue
-            db.execute(
-                "INSERT INTO opportunities (seller_id, type, payload, distributed_at) VALUES (?,?,?,?)",
-                (l["owner_id"], "necesidad_compatible",
-                 jd({**i, "listing_id": l["id"], "listing_title": l["title"]}), db.now_iso()))
-            created += 1
+            # Clave estable de deduplicación (nunca LIKE sobre JSON): necesidad +
+            # publicación + vendedor + tipo. La inserción es ATÓMICA (ON CONFLICT
+            # DO NOTHING / OR IGNORE con restricción única): dos ejecuciones
+            # simultáneas del ciclo jamás duplican la misma oportunidad. Si la
+            # puntuación cambia, se actualiza el payload SIN perder el historial
+            # (misma fila, misma fecha de distribución original).
+            dedupe = f"nec:{i['need_id']}:{l['id']}:{l['owner_id']}"
+            payload = jd({**i, "listing_id": l["id"], "listing_title": l["title"]})
+            n = _insert_opportunity_atomic(
+                (l["owner_id"], "necesidad_compatible", payload, db.now_iso(), dedupe))
+            if n:
+                created += 1
     uncovered = [opportunities.detect_uncovered_demand(n, listings) for n in needs]
     uncovered = [u for u in uncovered if u["uncovered"]]
     gaps = opportunities.category_demand_gaps(needs, listings)
@@ -340,13 +406,15 @@ def opportunities_cycle() -> dict:
             "recent_opportunity_times": [r["distributed_at"] for r in recent if r.get("distributed_at")],
         })
     gap_opps = [{"type": "categoria_con_demanda_no_cubierta", **g} for g in gaps[:10]]
+    # Versión por semana ISO: si la demanda del mismo hueco cambia en otra
+    # semana, se genera una versión NUEVA sin perder el historial.
+    week = datetime.now(timezone.utc).strftime("%G-W%V")
     distributed = opportunities.distribute_opportunities(gap_opps, sellers)
     for d in distributed:
-        db.execute(
-            "INSERT INTO opportunities (seller_id, type, payload, distributed_at) VALUES (?,?,?,?)",
-            (d["seller_id"], d["opportunity"]["type"], jd(d["opportunity"]), d["distributed_at"]))
-        notify(d["seller_id"], "oportunidad", "Nueva oportunidad comercial detectada",
-               jd(d["opportunity"])[:140])
+        opp = d["opportunity"]
+        dedupe = f"gap:{opp.get('module')}:{opp.get('category')}:{opp.get('type')}:{week}:{d['seller_id']}"
+        _insert_opportunity_atomic(
+            (d["seller_id"], opp["type"], jd(opp), d["distributed_at"], dedupe))
         created += 1
     rec = ml.get_recommender(_all_events(), listings)
     ml_demand = 0
@@ -361,14 +429,6 @@ def opportunities_cycle() -> dict:
             "demand_gaps": gaps[:10], "ml_recommendations_sent": ml_demand,
             "ml_mode": rec.mode,
             "note": "Distribución con rotación y equidad; sin datos personales de compradores."}
-
-
-@app.get("/api/opportunities")
-def my_opportunities(request: Request):
-    u = require_user(request)
-    rows = db.query("SELECT * FROM opportunities WHERE seller_id = ? ORDER BY distributed_at DESC LIMIT 50",
-                    (u["id"],))
-    return {"results": rows}
 
 
 # ---------------------------------------------------------------------------
@@ -701,14 +761,34 @@ def lead_steps():
 def lead_preview(data: LeadPreviewIn, request: Request):
     """Pasos 2-6: seleccionar producto(s), elegir paquete, revisar precio y criterios."""
     u = require_user(request)
+    products = _validated_lead_products(data.product_ids, u)
+    return monetization.lead_campaign_preview(products, data.package_size)
+
+
+def _validated_lead_products(product_ids: list[int], u: dict) -> list[dict]:
+    """Validación COMPLETA de productos de una campaña (sin recortes
+    silenciosos): entre 1 y 3, todos del vendedor, activos y de la modalidad
+    comercial elegida. Un producto de más o de otro propietario RECHAZA la
+    solicitud: nunca se recorta la lista por el vendedor."""
+    if not product_ids:
+        raise HTTPException(400, "Selecciona al menos un producto para la campaña.")
+    if len(product_ids) > 3:
+        raise HTTPException(400, "Máximo 3 productos por campaña: elimina productos antes de continuar.")
+    if len(set(product_ids)) != len(product_ids):
+        raise HTTPException(400, "Productos duplicados en la selección.")
     products = []
-    for pid in data.product_ids[:3]:
+    for pid in product_ids:
         l = db.query_one("SELECT * FROM listings WHERE id = ? AND owner_id = ?", (pid, u["id"]))
         if not l:
             raise HTTPException(404, f"Producto {pid} no encontrado o no es tuyo.")
+        if l["status"] != "activa" or l["sold"]:
+            raise HTTPException(400, f"El producto {pid} no está activo (estado: {l['status']}).")
         products.append({"id": l["id"], "title": l["title"], "module": l["module"], "category": l["category"],
                          "brand": l["brand"], "model": l["model"]})
-    return monetization.lead_campaign_preview(products, data.package_size)
+    modules = {p["module"] for p in products}
+    if len(modules) > 1:
+        raise HTTPException(400, "Todos los productos de la campaña deben ser de la misma modalidad (módulo) comercial.")
+    return products
 
 
 @app.post("/api/leads/campaign")
@@ -716,13 +796,7 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
     """Pasos 7-9: confirmar, comprobar saldo y elegibilidad, ejecutar la campaña.
     Paso 10: consulta de resultados en GET /api/campaigns."""
     u = require_user(request)
-    products = []
-    for pid in data.product_ids[:3]:
-        l = db.query_one("SELECT * FROM listings WHERE id = ? AND owner_id = ?", (pid, u["id"]))
-        if not l:
-            raise HTTPException(404, f"Producto {pid} no encontrado o no es tuyo.")
-        products.append({"id": l["id"], "title": l["title"], "module": l["module"], "category": l["category"],
-                         "brand": l["brand"], "model": l["model"]})
+    products = _validated_lead_products(data.product_ids, u)
     users = [{"id": r["id"], "consent_campaigns": bool(r["consent_campaigns"])}
              for r in db.query("SELECT id, consent_campaigns FROM users")]
     events = _all_events()
@@ -733,11 +807,12 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
         raise HTTPException(400, res.get("reason", "No se pudo ejecutar la campaña."))
     db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
     campaign = res["campaign"]
-    db.execute(
+    # ID de campaña directo de la inserción (nunca MAX(id): dos campañas
+    # simultáneas devolverían el mismo id).
+    cid = db.execute(
         "INSERT INTO campaigns (seller_id, products, package_size, price, status, results, reached, created_at) VALUES (?,?,?,?,?,?,?,?)",
         (u["id"], jd(campaign["products"]), campaign["package_size"], campaign["price"],
          campaign["status"], jd(campaign["results"]), jd(campaign["reached"]), campaign["created"]))
-    cid = db.query_one("SELECT MAX(id) AS id FROM campaigns")["id"]
     log_event(u["id"], "click", "lead_campaign", cid,
               meta={"price": campaign["price"], "package": campaign["package_size"]})
     return {**res, "campaign_id": cid}
@@ -751,7 +826,8 @@ def my_campaigns(request: Request):
 
 
 @app.post("/api/campaigns/{campaign_id}/action")
-def campaign_action(campaign_id: int, request: Request, action: str = Query(...)):
+def campaign_action(campaign_id: int, request: Request, action: str = Query(...),
+                    product_ids: str | None = Query(None)):
     u = require_user(request)
     c = db.query_one("SELECT * FROM campaigns WHERE id = ? AND seller_id = ?", (campaign_id, u["id"]))
     if not c:
@@ -760,6 +836,19 @@ def campaign_action(campaign_id: int, request: Request, action: str = Query(...)
         db.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
         return {"ok": True, "status": "eliminada",
                 "note": "Los cambios no modifican retroactivamente una contratación ya ejecutada."}
+    if action == "editar":
+        # Edición REAL y persistente de los productos de campaña (validados con
+        # las mismas reglas). No modifica retroactivamente los contactos ya
+        # entregados ni genera cargos adicionales.
+        try:
+            new_ids = [int(x) for x in (product_ids or "").split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(400, "product_ids debe ser una lista separada por comas.")
+        products = _validated_lead_products(new_ids, u)
+        db.execute("UPDATE campaigns SET products = ? WHERE id = ?",
+                   (jd([p["id"] for p in products]), campaign_id))
+        return {"ok": True, "status": c["status"], "products": [p["id"] for p in products],
+                "note": "Productos actualizados para la campaña; los contactos ya entregados no cambian."}
     status_map = {"pausar": "pausada", "reanudar": "activa"}
     if action not in status_map:
         raise HTTPException(400, "Acción no válida: editar, pausar, reanudar, eliminar o consultar.")

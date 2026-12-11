@@ -238,7 +238,9 @@ CREATE TABLE IF NOT EXISTS opportunities (
     type TEXT NOT NULL,
     payload TEXT DEFAULT '{}',
     distributed_at TEXT,
-    claimed INTEGER DEFAULT 0
+    claimed INTEGER DEFAULT 0,
+    dedupe_key TEXT UNIQUE,
+    dismissed INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ai_usage (
     user_id INTEGER NOT NULL,
@@ -580,6 +582,16 @@ def migrate_old_plans_once() -> bool:
     'premium' o 'business' del catálogo NUEVO conserva su plan."""
     try:
         with atomic() as conn:
+            # Registro IDEMPOTENTE: se comprueba primero si la migración ya fue
+            # aplicada ANTES de insertar (evita los errores repetidos de clave
+            # duplicada en migrations_name_key en los logs de PostgreSQL en cada
+            # arranque). El INSERT + UNIQUE sigue como salvaguarda contra dos
+            # instancias simultáneas: la segunda aborta SIN transformar nada y
+            # la transacción completa (registro + transformación) se revierte.
+            already = conn.execute(
+                "SELECT 1 FROM migrations WHERE name = ?", (MIGRATION_PLAN_CATALOG,)).fetchone()
+            if already:
+                return False
             conn.execute(
                 "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
                 (MIGRATION_PLAN_CATALOG, now_iso()))
@@ -622,6 +634,11 @@ def init_db() -> None:
         for col in ("embedding_state", "embedding_provider", "embedding_meta"):
             if col not in vcols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+    ocols = {r[1] for r in conn.execute("PRAGMA table_info(opportunities)").fetchall()}
+    if "dedupe_key" not in ocols:
+        conn.execute("ALTER TABLE opportunities ADD COLUMN dedupe_key TEXT UNIQUE")
+    if "dismissed" not in ocols:
+        conn.execute("ALTER TABLE opportunities ADD COLUMN dismissed INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)

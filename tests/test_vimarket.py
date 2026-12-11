@@ -138,7 +138,7 @@ def test_catalogo_planes_aprobado():
     p = {k: v["price_monthly"] for k, v in catalog.PLANS.items()}
     assert p == {"sin_tienda": 0, "basica": 0, "premium": 2500, "business": 10000, "empresarial": 50000}
     a = {k: v["price_annual"] for k, v in catalog.PLANS.items()}
-    assert a["premium"] == 25000 and a["business"] == 100000 and a["empresarial"] == 400000
+    assert a["premium"] == 25000 and a["business"] == 150000 and a["empresarial"] == 400000
     assert catalog.SPONSORED_POSITIONS == {"q1_p1": 3000, "q1_p2": 2000, "q2_p1": 2000, "q2_p2": 1000}
     assert catalog.BANNER_PRICES == {"inicio": 2000, "modulo": 1000}
     assert catalog.PROMOTION_PRICE == 1000 and catalog.PROMOTION_DAYS == 7
@@ -287,8 +287,14 @@ def test_api_monetizacion_y_home():
 
 
 def test_api_oportunidades_ciclo():
+    # ENDURECIDO: un usuario normal NO puede ejecutar el ciclo global (403).
     h = _headers("opp@x.gq")
-    r = client.post("/api/opportunities/run", headers=h).json()
+    r = client.post("/api/opportunities/run", headers=h)
+    assert r.status_code == 403
+    # Solo administración o el token interno pueden ejecutarlo.
+    h_admin = client.post("/api/auth/login", json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
+    ha = {"Authorization": "Bearer " + h_admin["token"]}
+    r = client.post("/api/opportunities/run", headers=ha).json()
     assert r["opportunities_created"] >= 1
     assert "sin datos personales" in r["note"]
 
@@ -509,7 +515,7 @@ def test_catalogo_planes_reglas_aprobadas():
     p = catalog.PLANS
     assert (p["basica"]["price_monthly"], p["basica"]["price_annual"]) == (0, 0)
     assert (p["premium"]["price_monthly"], p["premium"]["price_annual"]) == (2500, 25000)
-    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (10000, 100000)
+    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (10000, 150000)
     assert (p["empresarial"]["price_monthly"], p["empresarial"]["price_annual"]) == (50000, 400000)
     assert p["sin_tienda"]["new_listings_per_week"] == 3 and p["sin_tienda"]["active_listings"] == 5
     assert p["basica"]["new_listings_per_week"] == 5 and p["basica"]["active_listings"] == 8

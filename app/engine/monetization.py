@@ -274,29 +274,43 @@ def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
     if not preview.get("ok"):
         return preview
 
-    # Comprobación de saldo (paso 8a)
-    if balance_of(user) < preview["price"]:
-        return {"ok": False, "reason": f"Saldo insuficiente. La campaña cuesta {preview['price']} FCFA y tienes {balance_of(user)} FCFA.", "step": 8}
-
-    # Elegibilidad de compradores con consentimiento previo (paso 8b)
+    # Elegibilidad de compradores con consentimiento previo (paso 8b, ANTES del
+    # cobro): nunca se cobra por contactos que no se van a entregar.
     consent_users = {u.get("id") for u in users if u.get("consent_campaigns", False)}
     candidates = analytics.lead_candidates(events, products, window_days=1, min_sellers_viewed=5)
     eligible = [c for c in candidates if c["user_id"] in consent_users]
+    reached = eligible[: preview["package_size"]]
+    if not reached:
+        return {"ok": False,
+                "reason": "No hay compradores potenciales elegibles (con actividad reciente y consentimiento) para estos productos. No se ha cobrado nada.",
+                "step": 8,
+                "candidatos_evaluados": len(candidates),
+                "elegibles_con_consentimiento": 0}
 
-    # Cobro confirmado (paso 8c)
-    res = charge(user, preview["price"], f"Campaña clientes potenciales ({preview['package_size']} contactos)", ledger)
+    # Comprobación de saldo (paso 8a) sobre el IMPORTE REAL: se cobra solo por
+    # los contactos entregados (prorrateo del precio del paquete), nunca más
+    # que el precio completo del paquete contratado.
+    delivered = len(reached)
+    price_full = preview["price"]
+    price_due = min(price_full, -(-delivered * price_full // preview["package_size"]))
+    if balance_of(user) < price_due:
+        return {"ok": False, "reason": f"Saldo insuficiente. Los {delivered} contactos elegibles cuestan {price_due} FCFA y tienes {balance_of(user)} FCFA.", "step": 8}
+
+    # Cobro confirmado (paso 8c) por la cantidad REALMENTE entregada
+    res = charge(user, price_due, f"Campaña clientes potenciales ({delivered} contactos entregados de {preview['package_size']})", ledger)
     if not res["ok"]:
         return res
 
-    # Ejecución (paso 9): distribución respetando consentimiento y privacidad
-    reached = eligible[: preview["package_size"]]
+    # Ejecución (paso 9): distribución respetando consentimiento y privacidad.
+    # Entrega parcial: si hay menos elegibles que el paquete, la campaña queda
+    # 'parcial' y se informa de la cantidad real; nunca se inflan resultados.
     campaign = {
         "id": len(campaign_store) + 1,
         "seller_id": user.get("id"),
         "products": preview["products"],
         "package_size": preview["package_size"],
-        "price": preview["price"],
-        "status": "activa",
+        "price": price_due,
+        "status": "activa" if delivered >= preview["package_size"] else "parcial",
         "created": datetime.now(timezone.utc).isoformat(),
         "reached": [
             {
@@ -309,6 +323,8 @@ def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
         "results": {
             "clientes_potenciales_alcanzados": len(reached),
             "paquete": preview["package_size"],
+            "precio_paquete_completo": price_full,
+            "importe_cobrado": price_due,
             "elegibles_con_consentimiento": len(eligible),
             "candidatos_evaluados": len(candidates),
         },
@@ -318,9 +334,10 @@ def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
     return {"ok": True, "campaign": campaign, "balance": user["balance"]}
 
 
-def campaign_admin_actions(campaign: dict, action: str) -> dict:
+def campaign_admin_actions(campaign: dict, action: str, products: list | None = None) -> dict:
     """Editar, pausar, reanudar, eliminar, consultar. Los cambios no modifican
-    retroactivamente una contratación ya ejecutada ni producen cargos no confirmados."""
+    retroactivamente una contratación ya ejecutada ni producen cargos no confirmados.
+    'editar' actualiza REALMENTE los productos de la campaña (sin operación vacía)."""
     if action == "pausar":
         campaign["status"] = "pausada"
     elif action == "reanudar":
@@ -328,5 +345,7 @@ def campaign_admin_actions(campaign: dict, action: str) -> dict:
     elif action == "eliminar":
         campaign["status"] = "eliminada"
     elif action == "editar":
-        pass
+        if products is None:
+            return {"ok": False, "reason": "Indica los nuevos productos (product_ids) para editar la campaña."}
+        campaign["products"] = [p.get("id") for p in products]
     return {"ok": True, "status": campaign["status"], "note": "Los cambios no afectan a la ejecución ya realizada ni generan cargos no confirmados."}

@@ -73,6 +73,11 @@ th{color:var(--gray);font-weight:600;font-size:.8rem;text-transform:uppercase}
 @media(max-width:860px){.nav{display:none}}
 
 /* Sugerencias tipo Amazon en el autocompletado */
+.ac-item{display:block;padding:9px 16px;cursor:pointer;font-size:.92rem}
+.ac-item:hover{background:#eef7f1}
+.ac-item.ac-active{background:#eef7f1}
+.ac-pred{color:var(--ink)}
+.ac-pred b{font-weight:700;color:var(--green)}
 .ac-corrected{padding:8px 16px;background:#fff8e1;color:#7a5c00;font-size:.88rem;cursor:pointer}
 .ac-sect{padding:7px 16px;font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:var(--gray);background:#f7f9fa;border-top:1px solid #eee}
 .ac-prods{max-height:280px;overflow:auto}

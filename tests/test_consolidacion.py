@@ -373,7 +373,8 @@ def test_scheduled_reclama_y_es_idempotente():
         "INSERT INTO scheduled_publications (owner_id, payload, run_at, status, created_at) "
         "VALUES (?,?,?,?,?)",
         (uid, '{"module":"compra_venta","category":"Electrónica","listing_type":"venta",'
-              '"title":"Auto pub","description":"d","price":1000,"city":"Bata","photos":[],"tags":[]}',
+              '"title":"Auto pub","description":"d","price":1000,"city":"Bata","photos":[],"tags":[],'
+              '"brand":"Genérica","condition":"Usado"}',
          "2020-01-01T00:00:00+00:00", "programada", db.now_iso()))
     r1 = automations._execute_scheduled(sid)
     assert r1["ok"] is True
@@ -452,7 +453,7 @@ def test_sustitucion_exitosa_coherente():
         "condition, active, created_at) VALUES (?,?,?,?,1,?)",
         (uid, old_id, '{"module":"compra_venta","category":"Electrónica","listing_type":"venta",'
                       '"title":"Nueva sustituta","description":"d","price":12000,"city":"Bata",'
-                      '"photos":[],"tags":[]}', "manual", db.now_iso()))
+                      '"photos":[],"tags":[],"brand":"Genérica","condition":"Usado"}', "manual", db.now_iso()))
     res = automations._execute_substitution(rid)
     assert res["ok"] is True
     assert db.query_one("SELECT status FROM listings WHERE id = ?", (old_id,))["status"] == "sustituida"

@@ -57,7 +57,7 @@ PLANS = {
     "business": {
         "name": "Tienda Business",
         "price_monthly": 10000,
-        "price_annual": 100000,
+        "price_annual": 150000,
         "photos_per_listing": 8,
         "active_listings": 50,
         "new_listings_per_week": 25,
@@ -128,6 +128,41 @@ CATEGORIES = {
         "Limpieza", "Informática", "Diseño", "Educación y formación",
         "Servicios empresariales", "Servicios personales", "Otros servicios",
     ],
+}
+
+# Fichas obligatorias al publicar en Compra-Venta, POR CATEGORÍA (aprobado):
+# solo se exigen los atributos pertinentes a cada tipo de producto; nunca se
+# inventan requisitos que no correspondan. Campos dedicados: marca=brand,
+# modelo=model, estado=condition. El resto son claves de 'attributes'.
+# Los demás módulos no exigen fichas de compra-venta.
+REQUIRED_LISTING_SPECS: dict[str, dict[str, tuple[str, ...]]] = {
+    "compra_venta": {
+        "Informática": ("marca", "modelo", "estado", "procesador", "ram", "almacenamiento"),
+        "Teléfonos y accesorios": ("marca", "modelo", "estado", "almacenamiento", "ram"),
+        "Electrodomésticos": ("marca", "modelo", "estado"),
+        "Muebles": ("material", "estado"),
+        "Moda y complementos": ("talla", "material", "estado"),
+        "Herramientas": ("marca", "estado"),
+        "Maquinaria": ("marca", "estado"),
+        "Electrónica": ("marca", "estado"),
+        "Hogar": ("marca", "estado"),
+        "Productos infantiles": ("estado",),
+        "Deportes": ("estado",),
+        "Otros productos": ("marca", "estado"),
+    },
+}
+
+# Etiquetas visibles de cada campo obligatorio (mensajes de error claros).
+SPEC_LABELS = {
+    "marca": "marca",
+    "modelo": "modelo",
+    "estado": "estado (Nuevo/En caja/Usado/Como nuevo)",
+    "almacenamiento": "almacenamiento",
+    "ram": "RAM",
+    "procesador": "procesador",
+    "material": "material",
+    "talla": "talla",
+    "dimensiones": "dimensiones",
 }
 
 LISTING_TYPES = {

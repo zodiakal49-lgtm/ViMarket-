@@ -42,7 +42,7 @@ SPECS = {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "Snapdragon"}
 def _publish(h, title, category="Teléfonos y accesorios", specs=None, **overrides):
     body = {"module": "compra_venta", "category": category, "listing_type": "venta",
             "title": title, "description": "en buen estado", "price": 90_000,
-            "city": "Bata", "brand": "Apple", "condition": "Nuevo",
+            "city": "Bata", "brand": "Apple", "model": "13", "condition": "Nuevo",
             "attributes": dict(SPECS)}
     if specs is not None:
         body["attributes"] = specs
@@ -132,14 +132,17 @@ def test_oportunidades_del_vendedor():
         "city": "Bata", "wanted_offers": 3}).json()
     assert need.get("id"), need
     # el ciclo detecta la necesidad compatible y la distribuye al vendedor
-    run = client.post("/api/opportunities/run", headers=hv)
+    # (ENDURECIDO: el ciclo global lo ejecuta administración, no un usuario normal)
+    h_admin = client.post("/api/auth/login", json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
+    ha = {"Authorization": "Bearer " + h_admin["token"]}
+    run = client.post("/api/opportunities/run", headers=ha)
     assert run.status_code == 200, run.text
     out = client.get("/api/opportunities", headers=hv).json()
     assert "results" in out
     tipos = {o["type"] for o in out["results"]}
     assert "necesidad_compatible" in tipos
     opps = [o for o in out["results"] if o["type"] == "necesidad_compatible"]
-    assert all(set(o) == {"id", "seller_id", "type", "payload", "distributed_at", "claimed"}
+    assert all({"id", "seller_id", "type", "payload", "distributed_at", "claimed"} <= set(o)
                for o in opps)
     assert any(o["payload"].get("need_id") == need["id"] for o in opps), opps
     # privacidad: otro usuario no ve las oportunidades de este vendedor
@@ -189,12 +192,23 @@ def test_otros_modulos_no_exigen_fichas_de_compra_venta():
     assert r.status_code == 200, r.text
 
 
-def test_specs_obligatorias_solo_en_el_endpoint_publico():
-    """Las automatizaciones publican vía create_listing_internal (con sus
-    propias reglas): la validación de fichas es del formulario de publicación
-    (endpoint público), igual que en la vista previa."""
+def test_specs_obligatorias_centralizadas_en_create_listing_internal():
+    """La validación de fichas es CENTRALIZADA en create_listing_internal: la
+    usa el endpoint público Y las automatizaciones; ninguna vía puede
+    saltárselas. Teléfonos y accesorios exige marca, modelo, estado,
+    almacenamiento y RAM (5 campos)."""
     from types import SimpleNamespace
-    from app.core import required_specs_missing
+    from app.core import required_specs_missing, create_listing_internal
     data = SimpleNamespace(module="compra_venta", category="Teléfonos y accesorios",
-                           brand=None, condition=None, attributes={})
-    assert len(required_specs_missing(data)) == 4
+                           listing_type="venta", brand="Apple", model=None,
+                           condition=None, attributes={})
+    missing = required_specs_missing(data)
+    assert len(missing) == 4, missing  # modelo, estado, almacenamiento, RAM
+    assert any(m.startswith("modelo") for m in missing), missing
+    assert any(m.startswith("estado") for m in missing), missing
+    # la validación centralizada también rechaza (HTTPException 400)
+    import pytest
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        create_listing_internal({"id": 1}, vars(data))
+    assert exc.value.status_code == 400

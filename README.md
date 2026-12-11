@@ -55,6 +55,6 @@ ver **[docs/EXTERNAL_SERVICES_SETUP.md](docs/EXTERNAL_SERVICES_SETUP.md)**.
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
-- `static/` — PWA vanilla · `tests/` — 129 tests (pytest; PostgreSQL real con pgserver)
+- `static/` — PWA vanilla · `tests/` — 149 tests (pytest; PostgreSQL real con pgserver)
 
 100% gratuito y local: sin servicios de pago obligatorios ni comisiones entre usuarios.

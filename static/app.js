@@ -121,27 +121,102 @@ async function loadModuleListings(m, category) {
 
 /* ---------- Búsqueda ---------- */
 let acTimer = null;
+// Estado del desplegable de autocompletado: lista de opciones seleccionables
+// (consulta, producto o corrección) con navegación por teclado.
+let acItems = [];
+let acActive = -1;
+
+function acClose() {
+  $('#acBox').classList.add('hidden');
+  acItems = [];
+  acActive = -1;
+}
+
+function acApply(i) {
+  const item = acItems[i];
+  if (!item) return;
+  if (item.q !== undefined) { $('#q').value = item.q; acClose(); doSearch(); }
+  else if (item.listing) { acClose(); listingModal(item.listing); }
+}
+
+function acMove(delta) {
+  if (!acItems.length) return;
+  acActive = (acActive + delta + acItems.length) % acItems.length;
+  document.querySelectorAll('#acBox .ac-item').forEach(el => {
+    el.classList.toggle('ac-active', Number(el.dataset.idx) === acActive);
+  });
+}
+
+function acKeydown(ev) {
+  const open = acItems.length > 0;
+  if (ev.key === 'ArrowDown' && open) { ev.preventDefault(); acMove(1); return; }
+  if (ev.key === 'ArrowUp' && open) { ev.preventDefault(); acMove(-1); return; }
+  if (ev.key === 'Escape') { acClose(); return; }
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    if (open && acActive >= 0) acApply(acActive);
+    else doSearch();
+  }
+}
+
+// Resalta la parte NUEVA de la predicción (los caracteres aún no escritos).
+function acPredictionHtml(pred, typedChars) {
+  const p = String(pred || '');
+  const typed = Math.max(0, Math.min(Number(typedChars) || 0, p.length));
+  return `<span class="ac-item" data-idx="${acItems.length}"><span class="ac-pred">${esc(p.slice(0, typed))}<b>${esc(p.slice(typed))}</b></span></span>`;
+}
+
 function autocompleteBox(val) {
   clearTimeout(acTimer);
-  if (!val || val.length < 1) { $('#acBox').classList.add('hidden'); return; }
+  if (!val || val.length < 1) { acClose(); return; }
   acTimer = setTimeout(async () => {
     const params = new URLSearchParams({ q: val });
     if (state.currentModule) params.set('module', state.currentModule);
-    const data = await api('/api/autocomplete?' + params);
     const box = $('#acBox');
-    if (!data.suggestions.length && !(data.products || []).length) { box.classList.add('hidden'); return; }
-    let html = data.corrected ? `<div class="ac-corrected" onclick="$('#q').value='${esc(data.corrected)}';$('#acBox').classList.add('hidden');doSearch()">¿Quisiste decir <b>${esc(data.corrected)}</b>?</div>` : '';
-    if (data.suggestions.length) html += data.suggestions.map(s => `<div onclick="$('#q').value='${esc(s)}';$('#acBox').classList.add('hidden');doSearch()">${esc(s)}</div>`).join('');
-    if ((data.products || []).length) {
-      html += '<div class="ac-sect">Quizás te interese</div>';
-      html += '<div class="ac-prods">' + data.products.map(p =>
-        `<div class="ac-prod" onclick="$('#acBox').classList.add('hidden');listingModal(${p.id})">
-           <span class="ac-emoji">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[p.module] || '📦'}</span>
-           <span class="ac-ptitle">${esc(p.title)}</span><span class="ac-pprice">${fmt(p.price)}</span>
-         </div>`).join('') + '</div>';
+    let data;
+    try {
+      data = await api('/api/autocomplete?' + params);
+    } catch (e) {
+      // Estado honesto ante error del endpoint: se cierra el desplegable;
+      // el usuario puede buscar igualmente (la búsqueda tiene fallback).
+      acClose();
+      return;
     }
+    const suggestions = data.suggestions || [];
+    const products = data.products || [];
+    acItems = [];
+    acActive = -1;
+    // Fila 1: la PREDICCIÓN (completa la palabra o propone la frase), si existe.
+    let html = '';
+    if (data.prediction && data.prediction.prediction) {
+      html += acPredictionHtml(data.prediction.prediction, data.prediction.typed_chars);
+      acItems.push({ q: data.prediction.prediction });
+    }
+    if (data.corrected) {
+      html += `<span class="ac-item ac-corrected" data-idx="${acItems.length}">¿Quisiste decir <b>${esc(data.corrected)}</b>?</span>`;
+      acItems.push({ q: data.corrected });
+    }
+    for (const s of suggestions) {
+      html += `<span class="ac-item" data-idx="${acItems.length}">${esc(s)}</span>`;
+      acItems.push({ q: s });
+    }
+    if (products.length) {
+      html += '<div class="ac-sect">Quizás te interese</div>';
+      html += '<div class="ac-prods">' + products.map(p => {
+        const idx = acItems.length;
+        acItems.push({ listing: p.id });
+        return `<div class="ac-prod ac-item" data-idx="${idx}">
+           <span class="ac-emoji">${{ compra_venta: '🛢', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[p.module] || '📦'}</span>
+           <span class="ac-ptitle">${esc(p.title)}</span><span class="ac-pprice">${fmt(p.price)}</span>
+         </div>`;
+      }).join('') + '</div>';
+    }
+    if (!acItems.length) { acClose(); return; }  // sin sugerencias relacionadas: no se muestra nada
     box.innerHTML = html;
     box.classList.remove('hidden');
+    box.querySelectorAll('.ac-item').forEach(el => {
+      el.addEventListener('click', () => acApply(Number(el.dataset.idx)));
+    });
   }, 220);
 }
 
@@ -153,6 +228,17 @@ async function doSearch() {
   location.hash = '#/search';
   sessionStorage.setItem('lastSearch', q);
   await viewSearchResults();
+}
+
+function searchTerm(t) {
+  if (!t) return;
+  const box = $('#q');
+  if (box) box.value = t;
+  sessionStorage.setItem('lastSearch', t);
+  const acb = $('#acBox');
+  if (acb) acb.classList.add('hidden');
+  location.hash = '#/search';
+  viewSearchResults();
 }
 
 function searchCorrected() {
@@ -175,6 +261,21 @@ async function viewSearchResults() {
   const itp = data.interpreted;
   const names = state.catalog.modules;
   const eng = data.engine_coordination;
+  let zeroSuggest = '';
+  if (!data.results.length) {
+    try {
+      const ac = await api('/api/autocomplete?q=' + encodeURIComponent(q));
+      const rows = [];
+      const attr = (t) => esc(t).replace(/'/g, '&#39;');
+      if (ac.prediction && ac.prediction.prediction && ac.prediction.prediction.toLowerCase() !== q.toLowerCase())
+        rows.push(`<div class="ac-item" onclick="searchTerm('${attr(ac.prediction.prediction)}')">¿Quisiste buscar <b>${esc(ac.prediction.prediction)}</b>? Pulsa para completar.</div>`);
+      if (Array.isArray(ac.suggestions)) for (const s of ac.suggestions.slice(0, 5))
+        rows.push(`<div class="ac-item" onclick="searchTerm('${attr(s)}')">${esc(s)}</div>`);
+      const prods = Array.isArray(ac.products) ? ac.products : [];
+      if (rows.length || prods.length)
+        zeroSuggest = `<div class="panel"><b>Sin resultados todavía, pero esto puede ayudarte:</b>${rows.join('')}${prods.length ? `<div class="grid">${prods.map(p => card(p)).join('')}</div>` : ''}</div>`;
+    } catch (e) { /* autocompletado no disponible: se mantiene el mensaje honesto */ }
+  }
   $('#view').innerHTML = `<h1>Búsqueda: «${esc(q)}»</h1>
     ${data.corrected ? `<div class="panel">¿Quisiste decir <b>${esc(data.corrected)}</b>? <button class="btn2 sec" onclick="searchCorrected()">Buscar corregido</button></div>` : ''}
     ${eng ? `<div class="panel muted">🔍 3 motores coordinados por fusión RRF: filtro local (${eng.engines.local}) · Whoosh BM25F (${eng.engines.whoosh_bm25f}) · semántico ${eng.engines.semantic_vectors}d (${Object.keys(eng.semantic_scores || {}).length} con señal)</div>` : ''}
@@ -186,7 +287,7 @@ async function viewSearchResults() {
       ${itp.budget ? `presupuesto <span class="tag">${fmt(itp.budget)}</span>` : ''}
       ${itp.location ? `ubicación <span class="tag">${esc(itp.location)}</span>` : ''}
     </div>
-    ${data.results.length ? `<div class="grid">${data.results.map(l => card(l)).join('')}</div>` :
+    ${data.results.length ? `<div class="grid">${data.results.map(l => card(l)).join('')}</div>` : zeroSuggest ||
       '<p class="muted">Sin resultados. Prueba sinónimos u otro término; el buscador tolera errores ortográficos y entiende ES/FR/EN.</p>'}`;
 }
 

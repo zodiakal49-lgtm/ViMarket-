@@ -183,14 +183,27 @@ ALTER TABLE needs
     ADD COLUMN IF NOT EXISTS embedding_identity vector(512),
     ADD COLUMN IF NOT EXISTS embedding_details  vector(512),
     ADD COLUMN IF NOT EXISTS embedding_concepts vector(512),
+    ADD COLUMN IF NOT EXISTS embedding_combined vector(1536),
     ADD COLUMN IF NOT EXISTS embedding_state    TEXT,
     ADD COLUMN IF NOT EXISTS embedding_provider TEXT,
     ADD COLUMN IF NOT EXISTS embedding_meta     TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_needs_emb_identity
     ON needs USING hnsw (embedding_identity vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+CREATE INDEX IF NOT EXISTS idx_needs_emb_details
+    ON needs USING hnsw (embedding_details vector_cosine_ops) WITH (m = 16, ef_construction = 64);
 CREATE INDEX IF NOT EXISTS idx_needs_emb_concepts
     ON needs USING hnsw (embedding_concepts vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+CREATE INDEX IF NOT EXISTS idx_needs_emb_combined
+    ON needs USING hnsw (embedding_combined vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+
+-- Oportunidades: clave estable de deduplicacion (necesidad+publicacion+vendedor
+-- +tipo+version) con restriccion unica: el ciclo NUNCA duplica una oportunidad.
+ALTER TABLE opportunities
+    ADD COLUMN IF NOT EXISTS dedupe_key TEXT,
+    ADD COLUMN IF NOT EXISTS dismissed  INTEGER DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_opportunities_dedupe
+    ON opportunities (dedupe_key) WHERE dedupe_key IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- Conversaciones y mensajes (chat de ViMarket, sin adjuntos)

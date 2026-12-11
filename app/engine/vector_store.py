@@ -159,9 +159,12 @@ def sync_listing(listing_id: int, vectors: dict) -> bool:
 
 
 def sync_need(need_id: int, vectors: dict) -> bool:
-    """Guarda los tres vectores (512) de una necesidad: identity, details y
-    concepts, cada uno validado por separado. NO se sustituye nunca un vector
-    ausente por la identidad (espacios con contenido distinto)."""
+    """Guarda los tres vectores (512) de una necesidad (identity, details y
+    concepts, cada uno validado por separado) y el COMBINADO de 1536
+    (concatenación en orden fijo), con la MISMA política que sync_listing:
+    sin padding, sin truncado, sin promedios ni vectores artificiales. NO se
+    sustituye nunca un vector ausente por la identidad (espacios con contenido
+    distinto)."""
     if not pg_available():
         return False
     sid, meta = _space()
@@ -169,21 +172,29 @@ def sync_need(need_id: int, vectors: dict) -> bool:
                              resource=need_id, provider=sid)
     try:
         vals = {kind: _validated_vector(kind, vectors.get(kind)) for kind in VECTOR_KINDS}
+        combined = vals["identity"] + vals["details"] + vals["concepts"]
+        if len(combined) != COMBINED_DIM:
+            raise VectorSyncError(
+                f"Vector combinado de la necesidad con {len(combined)} dimensiones; "
+                f"se requieren exactamente {COMBINED_DIM}.")
     except VectorSyncError as exc:
         _record_state_error("needs", need_id)
         t0.fail(observability.ERROR_DIMENSIONAL, error=exc)
         raise
     literals = {k: _vec_literal(vals[k]) for k in VECTOR_KINDS}
-    if any(literals[k] is None for k in VECTOR_KINDS):
+    combined_lit = _vec_literal(combined)
+    if any(literals[k] is None for k in VECTOR_KINDS) or combined_lit is None:
         err = VectorSyncError("No se pudo serializar el vector de la necesidad.")
         t0.fail(observability.ERROR_DIMENSIONAL, error=err)
         raise err
     sql = ("UPDATE needs SET embedding_identity = ?::vector, embedding_details = ?::vector, "
-           "embedding_concepts = ?::vector, embedding_state = ?, embedding_provider = ?, "
+           "embedding_concepts = ?::vector, embedding_combined = ?::vector, "
+           "embedding_state = ?, embedding_provider = ?, "
            "embedding_meta = ? WHERE id = ?")
     try:
         n = db.execute_rowcount(sql, (literals["identity"], literals["details"],
-                                      literals["concepts"], STATE_SYNCED, sid, meta, need_id))
+                                      literals["concepts"], combined_lit,
+                                      STATE_SYNCED, sid, meta, need_id))
     except Exception as exc:
         t0.fail(observability.ERROR_PERSISTENCIA, error=exc)
         raise
@@ -206,13 +217,14 @@ def delete_listing_vectors(listing_id: int) -> None:
 
 
 def delete_need_vectors(need_id: int) -> None:
-    """Elimina TODAS las representaciones vectoriales de la necesidad (evita
-    vectores obsoletos si cambia el contenido o se cierra)."""
+    """Elimina TODAS las representaciones vectoriales de la necesidad,
+    incluido el combinado de 1536 (evita vectores obsoletos si cambia el
+    contenido o se cierra)."""
     if not pg_available():
         return
     db.execute(
         "UPDATE needs SET embedding_identity = NULL, embedding_details = NULL, "
-        "embedding_concepts = NULL, embedding_state = ? WHERE id = ?",
+        "embedding_concepts = NULL, embedding_combined = NULL, embedding_state = ? WHERE id = ?",
         (STATE_PENDING, need_id))
 
 
@@ -270,11 +282,23 @@ def search_similar(query_vector, kind: str = "combined", module: str | None = No
     return [dict(r) for r in rows]
 
 
+NEED_COLUMN = {"identity": "embedding_identity", "details": "embedding_details",
+               "concepts": "embedding_concepts", "combined": "embedding_combined"}
+
+
 def search_needs_similar(query_vector, limit: int = 20,
-                         space_id: str | None = None) -> list[dict]:
-    """Recuperación de necesidades similares (para matching/oferta→demanda)."""
+                         space_id: str | None = None,
+                         kind: str = "identity") -> list[dict]:
+    """Recuperación de necesidades similares (para matching/oferta→demanda)
+    en cualquiera de las CUATRO estrategias aprobadas: identity, details,
+    concepts o combined (1536). Cada vector de consulta SOLO se compara con su
+    columna correspondiente; nunca se mezclan espacios de proveedores
+    distintos."""
     if not pg_available() or query_vector is None:
         return []
+    if kind not in NEED_COLUMN:
+        raise VectorSyncError(f"Estrategia vectorial no válida: {kind}.")
+    column = NEED_COLUMN[kind]
     lit = _vec_literal(query_vector)
     if not lit:
         raise VectorSyncError("No se pudo serializar el vector de consulta.")
@@ -283,9 +307,9 @@ def search_needs_similar(query_vector, limit: int = 20,
     t = observability.timed("vector_store", "search_needs", provider=space_id)
     try:
         rows = db.query(
-            "SELECT id, title, category, 1 - (embedding_identity <=> ?::vector) AS similarity "
-            f"FROM needs WHERE status = 'activa' AND embedding_identity IS NOT NULL"
-            f"{space_clause} ORDER BY embedding_identity <=> ?::vector LIMIT ?",
+            f"SELECT id, title, category, 1 - ({column} <=> ?::vector) AS similarity "
+            f"FROM needs WHERE status = 'activa' AND {column} IS NOT NULL"
+            f"{space_clause} ORDER BY {column} <=> ?::vector LIMIT ?",
             (lit,) + params_extra + (lit, int(limit)))
     except Exception as exc:
         t.fail(observability.ERROR_CONSULTA, error=exc)
@@ -304,9 +328,12 @@ def stale_vector_rows(limit: int = 200) -> dict:
         "SELECT id FROM listings WHERE status = 'activa' AND "
         "(embedding_provider IS DISTINCT FROM ? OR embedding_state IS DISTINCT FROM ?) "
         "ORDER BY id LIMIT ?", (sid, STATE_SYNCED, int(limit)))]
+    # Una necesidad marcada 'sincronizado' pero sin vector combinado (filas
+    # legacy anteriores al combinado de 1536) también está pendiente.
     needs = [dict(r) for r in db.query(
         "SELECT id FROM needs WHERE status = 'activa' AND "
-        "(embedding_provider IS DISTINCT FROM ? OR embedding_state IS DISTINCT FROM ?) "
+        "(embedding_provider IS DISTINCT FROM ? OR embedding_state IS DISTINCT FROM ? "
+        " OR (embedding_identity IS NOT NULL AND embedding_combined IS NULL)) "
         "ORDER BY id LIMIT ?", (sid, STATE_SYNCED, int(limit)))]
     return {"listings": listings, "needs": needs}
 
@@ -359,6 +386,11 @@ def vector_stats() -> dict:
             "count(*) FILTER (WHERE embedding_state = 'error') AS con_error "
             "FROM listings WHERE status = 'activa'")
         r = dict(rows[0]) if rows else {}
+        nrows = db.query(
+            "SELECT count(*) AS total, count(embedding_combined) AS con_combined, "
+            "count(*) FILTER (WHERE embedding_state = 'error') AS con_error "
+            "FROM needs WHERE status = 'activa'")
+        nr = dict(nrows[0]) if nrows else {}
         spaces = [dict(x) for x in db.query(
             "SELECT embedding_provider AS espacio, count(*) AS filas FROM listings "
             "WHERE status = 'activa' AND embedding_provider IS NOT NULL "
@@ -367,6 +399,9 @@ def vector_stats() -> dict:
                 "publicaciones_activas": r.get("total", 0),
                 "publicaciones_con_vectores": r.get("con_combined", 0),
                 "publicaciones_con_error": r.get("con_error", 0),
+                "necesidades_activas": nr.get("total", 0),
+                "necesidades_con_vectores": nr.get("con_combined", 0),
+                "necesidades_con_error": nr.get("con_error", 0),
                 "espacios": spaces}
     except Exception as exc:
         observability.record("vector_store", "vector_stats",

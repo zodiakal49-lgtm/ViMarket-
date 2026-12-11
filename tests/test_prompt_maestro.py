@@ -175,7 +175,8 @@ def test_sustitucion_autorizada_y_no_autorizada():
                                          "procesador": "Snapdragon"}})
     old_id = r.json()["id"]
     replacement = {"module": "compra_venta", "category": "Hogar", "listing_type": "venta",
-                   "title": "Nueva mesa", "description": "nueva", "price": 6000, "city": "Bata"}
+                   "title": "Nueva mesa", "description": "nueva", "price": 6000, "city": "Bata",
+                   "brand": "Genérica", "condition": "Usado"}
     r2 = client.post("/api/automations/substitutions", headers=h,
                      json={"old_listing_id": old_id, "replacement_payload": replacement,
                            "condition": "manual"})

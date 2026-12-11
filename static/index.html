@@ -20,7 +20,7 @@
   </nav>
   <div class="searchbox">
     <input id="q" type="search" placeholder="Busca productos, viviendas, vehículos, servicios…" autocomplete="off"
-           oninput="autocompleteBox(this.value)" onkeydown="if(event.key==='Enter')doSearch()">
+           oninput="autocompleteBox(this.value)" onkeydown="acKeydown(event)">
     <button class="btn btn-ai" id="aiToggle" onclick="toggleAI()" title="Buscar con IA">IA</button>
     <button class="btn" onclick="doSearch()">Buscar</button>
     <div id="acBox" class="ac-box hidden"></div>

@@ -548,25 +548,36 @@ def _attr_text(attributes: dict, key: str) -> str:
 
 
 def required_specs_missing(data) -> list[str]:
-    """Fichas obligatorias al publicar en Compra-Venta (regla comercial:
-    specs obligatorias). Marca, almacenamiento, RAM y estado siempre;
-    procesador también en Informática. Devuelve los campos que faltan."""
-    if getattr(data, "module", None) != "compra_venta":
+    """Fichas obligatorias al publicar, POR CATEGORÍA (catálogo oficial: la
+    única fuente de verdad). Solo se exigen los atributos pertinentes a cada
+    tipo de producto (Informática exige specs técnicas; Muebles material;
+    Moda talla...); nunca se inventan requisitos que no correspondan. Los
+    demás módulos no exigen fichas de compra-venta. Devuelve los campos que
+    faltan."""
+    module = getattr(data, "module", None)
+    category = getattr(data, "category", None)
+    required = catalog.REQUIRED_LISTING_SPECS.get(module, {}).get(category)
+    if not required:
         return []
     missing: list[str] = []
     attrs = getattr(data, "attributes", None) or {}
-    if not (getattr(data, "brand", None) or "").strip():
-        missing.append("marca")
-    if not _attr_text(attrs, "almacenamiento"):
-        missing.append("almacenamiento")
-    if not _attr_text(attrs, "ram"):
-        missing.append("RAM")
-    if getattr(data, "category", None) == "Informática" and not _attr_text(attrs, "procesador"):
-        missing.append("procesador")
-    condition = getattr(data, "condition", None)
-    if not condition or nlp.normalize(condition) not in CV_ITEM_STATES:
-        missing.append("estado (Nuevo/En caja/Usado/Como nuevo)")
-    return missing
+    for field in required:
+        if field == "marca":
+            if not (getattr(data, "brand", None) or "").strip():
+                missing.append(field)
+            continue
+        if field == "modelo":
+            if not (getattr(data, "model", None) or "").strip():
+                missing.append(field)
+            continue
+        if field == "estado":
+            condition = getattr(data, "condition", None)
+            if not condition or nlp.normalize(condition) not in CV_ITEM_STATES:
+                missing.append(field)
+            continue
+        if not _attr_text(attrs, field):
+            missing.append(field)
+    return [catalog.SPEC_LABELS.get(f, f) for f in missing]
 
 
 def create_listing_internal(u: dict, data) -> dict:
@@ -582,6 +593,12 @@ def create_listing_internal(u: dict, data) -> dict:
         raise HTTPException(400, "Categoría no válida para este módulo.")
     if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
+    # Fichas obligatorias por categoría: validación CENTRALIZADA aquí, de modo
+    # que NINGUNA vía (endpoint público, automatizaciones, sustituciones)
+    # pueda saltárselas.
+    missing_specs = required_specs_missing(data)
+    if missing_specs:
+        raise HTTPException(400, "Faltan datos obligatorios de la ficha: " + ", ".join(missing_specs) + ".")
     en_tienda = _resolve_listing_modality(u, data)
     ph = plans.check_photos(u, len(getattr(data, "photos", [])), en_tienda)
     if not ph["allowed"]:
@@ -618,9 +635,8 @@ def create_listing_internal(u: dict, data) -> dict:
 @app.post("/api/listings")
 def create_listing(data: ListingCreate, request: Request):
     u = require_user(request)
-    missing = required_specs_missing(data)
-    if missing:
-        raise HTTPException(400, "Faltan datos obligatorios de la ficha: " + ", ".join(missing) + ".")
+    # Las fichas obligatorias se validan dentro de create_listing_internal
+    # (centralizado): el endpoint y las automatizaciones comparten la regla.
     result = create_listing_internal(u, data)
     lid = result["id"]
     log_event(u["id"], "publish", "listing", lid, data.module, data.category)
@@ -1166,8 +1182,20 @@ def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
             "products": products}
 
 
+def guinea_today() -> str:
+    """Fecha (YYYY-MM-DD) en la hora de Guinea Ecuatorial (Africa/Malabo, UTC+1).
+    El reinicio diario de cuotas sigue la hora local del mercado (la misma zona
+    del planificador en run.py); si zoneinfo no está disponible, se degrada a
+    UTC de forma explícita, nunca se inventa una zona."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Africa/Malabo")).strftime("%Y-%m-%d")
+    except Exception:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def _ai_used_today(user_id: int, module: str) -> int:
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    day = guinea_today()
     row = db.query_one("SELECT used FROM ai_usage WHERE user_id = ? AND module = ? AND day = ?",
                        (user_id, module, day))
     return row["used"] if row else 0
@@ -1216,7 +1244,7 @@ def ai_search_endpoint(data: AiSearchIn, request: Request):
     db.execute(
         """INSERT INTO ai_usage (user_id, module, day, used) VALUES (?,?,?,1)
            ON CONFLICT(user_id, module, day) DO UPDATE SET used = ai_usage.used + 1""",
-        (u["id"], data.module, datetime.now(timezone.utc).strftime("%Y-%m-%d")))
+        (u["id"], data.module, guinea_today()))
     used += 1
     log_event(u["id"], "ai_search", "search", None, data.module, None,
               {"query": data.query, "budget": parsed.budget_max, "location": parsed.location,
