@@ -50,6 +50,10 @@ ver **[docs/EXTERNAL_SERVICES_SETUP.md](docs/EXTERNAL_SERVICES_SETUP.md)**.
 - **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Básica 1, Premium 2, Business 4 por semana; Empresarial pendiente de configuración comercial), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
+## Decisiones de producto y visión comercial
+
+Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercanas, demanda no cubierta, vendedores referentes, detección proactiva de intención de compra, funcionamiento en segundo plano y moderación de imágenes están documentadas en **[docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md](docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md)**. Este documento define requisitos de producto; no afirma que todas esas capacidades ya estén implementadas.
+
 ## Estructura
 
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
