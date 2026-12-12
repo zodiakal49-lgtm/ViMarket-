@@ -1,12 +1,8 @@
 """Aplicación de límites del catálogo oficial (PROMPT MAESTRO, sección 3).
 
-Modalidades: Sin Tienda (opción al publicar, no es suscripción) y planes de
-Tienda: Básica, Premium, Business y Empresarial. Los límites de un usuario sin
-Tienda son siempre los de Sin Tienda, tenga o no suscripción de Tienda.
-
-Migración de planes anteriores (misma jerarquía, sin perder datos históricos):
-gratis->sin_tienda, basico->basica, profesional->premium, premium->business,
-business->empresarial.
+Modalidad de publicación: Sin Tienda. Planes de Tienda: Gratis, Básico,
+Profesional, Premium y Business. Los límites de Sin Tienda se aplican cuando
+la publicación no pertenece a una Tienda.
 """
 from __future__ import annotations
 
@@ -19,11 +15,9 @@ from .catalog import PLANS, SIN_TIENDA, PROMOTION_PRICE, PROMOTION_DAYS
 MALABO_TZ = timezone(timedelta(hours=1))
 
 PLAN_MIGRATION = {
-    "gratis": "sin_tienda",
-    "basico": "basica",
-    "profesional": "premium",
-    "premium": "business",
-    "business": "empresarial",
+    "basica": "gratis",
+    "premium": "profesional",
+    "empresarial": "business",
 }
 
 
@@ -92,9 +86,7 @@ def free_promotions_per_week(user: dict, has_shop: bool) -> int:
     if not has_shop:
         return 0
     plan = get_plan(user.get("plan", "sin_tienda"))
-    if plan["promotions_free_per_week"] is None:
-        return catalog.ENTERPRISE_PROMOTIONS_PER_WEEK
-    return plan["promotions_free_per_week"]
+    return int(plan.get("promotions_free_per_week") or 0)
 
 
 def check_promotion(user: dict, week_promotions_count: int, has_shop: bool = True,
@@ -114,7 +106,7 @@ def check_promotion(user: dict, week_promotions_count: int, has_shop: bool = Tru
 
 def check_automation_quota(user: dict, kind: str, week_count: int, has_shop: bool = True) -> dict:
     """Cuota semanal de publicaciones automáticas ('publicaciones') o
-    sustituciones automáticas ('sustituciones'). Solo Business y Empresarial."""
+    sustituciones automáticas ('sustituciones'). Solo Premium y Business."""
     limits = effective_limits(user, has_shop)
     key = "auto_publications_per_week" if kind == "publicaciones" else "auto_substitutions_per_week"
     limit = limits[key]
@@ -146,9 +138,7 @@ def plan_summary() -> list[dict]:
         if p.get("is_mode"):
             continue
         p["key"] = key
-        p["promotions_free_per_week"] = (catalog.ENTERPRISE_PROMOTIONS_PER_WEEK
-                                         if p["promotions_free_per_week"] is None
-                                         else p["promotions_free_per_week"])
+        p["promotions_free_per_week"] = int(p.get("promotions_free_per_week") or 0)
         out.append(p)
     return out
 

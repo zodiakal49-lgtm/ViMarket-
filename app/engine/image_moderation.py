@@ -143,15 +143,20 @@ def analyze(image_bytes: bytes) -> dict:
 
 
 def record_moderation(user_id: int, storage_key: str, decision: str,
-                      evidencia: dict, engine: str) -> None:
-    """Registra SIEMPRE la moderación (evidencia de patrones detectados,
-    nunca el texto OCR completo). Nunca interrumpe el flujo por fallo aquí."""
+                      evidencia: dict, engine: str) -> bool:
+    """Registra el resultado de moderación. Devuelve False si no pudo persistir:
+    la API no debe presentar como auditada una imagen sin su registro."""
     from .. import db
     try:
         db.execute(
             "INSERT INTO image_moderations (user_id, storage_key, decision, evidencia, engine, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, storage_key or "", decision, json.dumps(evidencia, ensure_ascii=False), engine, db.now_iso()),
+            (user_id, storage_key or "", decision,
+             json.dumps(evidencia, ensure_ascii=False), engine, db.now_iso()),
         )
+        return True
     except Exception:
-        pass
+        import logging
+        logging.getLogger("vimarket.image_moderation").exception(
+            "No se pudo registrar la moderación OCR (user_id=%s, decision=%s)", user_id, decision)
+        return False

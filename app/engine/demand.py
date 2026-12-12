@@ -188,15 +188,41 @@ def _conceptos_busqueda(need: dict | None) -> set[str]:
     return {c for c in conceptos if len(c) >= 3}
 
 
-def _listing_coincide_concepts(l: dict, conceptos: set[str]) -> bool:
+def _listing_coincide_concepts(l: dict, need: dict | None) -> bool:
+    """Coincidencia de producto con restricciones estructuradas primero.
+    Una marca/modelo explícitos nunca se sustituyen por una palabra compartida
+    de la categoría o por similitud textual."""
+    if not need:
+        return False
+    titulo = " " + nlp.normalize(str(l.get("title") or "")) + " "
+    for campo in ("brand", "model"):
+        solicitado = nlp.normalize(str(need.get(campo) or "")).strip()
+        if not solicitado:
+            continue
+        publicado = nlp.normalize(str(l.get(campo) or "")).strip()
+        # Si el dato estructurado existe, debe coincidir exactamente.
+        if publicado:
+            if publicado != solicitado:
+                return False
+        else:
+            # Si el vendedor no rellenó el campo, solo aceptamos el dato
+            # cuando aparece como frase completa en el título de su publicación.
+            if " " + solicitado + " " not in titulo:
+                return False
+    conceptos = _conceptos_busqueda(need)
     if not conceptos:
         return False
     texto = " ".join(str(l.get(k) or "") for k in ("title", "brand", "model", "tags"))
     tokens = set(nlp.concepts_of_tokens(nlp.normalize(texto).split()))
     for campo in ("brand", "model"):
-        v = nlp.normalize(str(l.get(campo) or ""))
-        if v:
-            tokens.add(v)
+        publicado = nlp.normalize(str(l.get(campo) or ""))
+        solicitado = nlp.normalize(str(need.get(campo) or ""))
+        if publicado:
+            tokens.add(publicado)
+        elif solicitado:
+            # El campo estructurado ya fue validado contra la frase completa
+            # del título; se incorpora como evidencia equivalente.
+            tokens.add(solicitado)
     return bool(conceptos & tokens)
 
 
@@ -224,7 +250,7 @@ def referent_sellers(module: str, category: str | None, listings: list[dict],
         activa = l.get("status") == "activa" and not l.get("sold")
         if activa:
             d["activas"] += 1
-            if _listing_coincide_concepts(l, conceptos):
+            if _listing_coincide_concepts(l, need):
                 d["coinciden"] += 1
         if l.get("sold"):
             d["vendidas"] += 1
@@ -272,24 +298,62 @@ def referent_sellers(module: str, category: str | None, listings: list[dict],
 
 # ------------------------------------------------------------------ agrupación de demanda equivalente
 def group_equivalent_needs(needs: list[dict]) -> list[dict]:
-    """Agrupa necesidades equivalentes (módulo + categoría + conceptos
-    normalizados del título) SIN perder los requisitos individuales.
-    compradores_confirmados SOLO cuenta necesidades CONFIRMADAS y vigentes de
-    PERSONAS DISTINTAS (PROMPT 2 §6): pendientes, pausadas, canceladas,
-    satisfechas o caducadas no son compradores confirmados."""
+    """Agrupa demanda por identidad comercial estructurada. Las necesidades
+    permanecen individualizadas; solo compradores con confirmación vigente
+    cuentan en la métrica comercial."""
+    from datetime import datetime, timezone
+
+    def vigente(n: dict) -> bool:
+        if n.get("demand_state") not in ESTADOS_DEMANDA_CONFIRMADA:
+            return False
+        # En filas reales esta columna siempre existe: NULL significa que no
+        # hay confirmación formal. Se tolera su ausencia solo en datos legacy.
+        if "demand_confirmed_at" in n and not n.get("demand_confirmed_at"):
+            return False
+        exp = n.get("expires_at")
+        if exp:
+            try:
+                fecha = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                if fecha.tzinfo is None:
+                    fecha = fecha.replace(tzinfo=timezone.utc)
+                if fecha <= datetime.now(timezone.utc):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
     grupos: dict[tuple, list[dict]] = {}
     for n in needs:
-        conceptos = tuple(sorted(nlp.concepts_of_tokens(nlp.normalize(n.get("title", "")).split())))
-        clave = (n.get("module"), n.get("category"), conceptos)
+        titulo = nlp.normalize(str(n.get("title") or ""))
+        conceptos = tuple(sorted(nlp.concepts_of_tokens(titulo.split())))
+        # Marca, modelo, modalidad y ubicación son parte de la identidad de
+        # una oportunidad. No mezclar, por ejemplo, Hilux con Corolla.
+        clave = (
+            n.get("module"), n.get("category"), n.get("listing_type"),
+            nlp.normalize(str(n.get("brand") or "")),
+            nlp.normalize(str(n.get("model") or "")),
+            nlp.normalize(str(n.get("condition") or "")),
+            nlp.normalize(str(n.get("city") or "")),
+            conceptos,
+        )
         grupos.setdefault(clave, []).append(n)
+
     resultado = []
-    for (m, c, conceptos), group in grupos.items():
-        confirmadores = {n.get("owner_id") for n in group
-                         if n.get("demand_state") in ESTADOS_DEMANDA_CONFIRMADA}
-        resultado.append({"module": m, "category": c, "conceptos": list(conceptos),
-                          "compradores_confirmados": len(confirmadores),
-                          "necesidades": len(group),
-                          "need_ids": [n["id"] for n in group],
-                          "presupuestos": [n.get("budget_max") for n in group if n.get("budget_max")],
-                          "ciudades": sorted({n.get("city") for n in group if n.get("city")})})
+    for clave, group in grupos.items():
+        m, c, listing_type, brand, model, condition, city, conceptos = clave
+        confirmadores = {
+            n.get("owner_id") for n in group
+            if n.get("owner_id") is not None and vigente(n)
+        }
+        resultado.append({
+            "module": m, "category": c, "listing_type": listing_type,
+            "brand": brand or None, "model": model or None,
+            "condition": condition or None, "city": city or None,
+            "conceptos": list(conceptos),
+            "compradores_confirmados": len(confirmadores),
+            "necesidades": len(group),
+            "need_ids": [n["id"] for n in group if "id" in n],
+            "presupuestos": [n.get("budget_max") for n in group if n.get("budget_max")],
+            "ciudades": sorted({n.get("city") for n in group if n.get("city")}),
+        })
     return resultado

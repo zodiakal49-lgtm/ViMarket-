@@ -879,7 +879,7 @@ def get_intelligence(request: Request, days: int = 7):
         result["behavior_segments"] = ml.behavior_segments(
             events, owners={l["id"]: l.get("owner_id") for l in listings})
         result["seller_influence"] = ml.seller_influence(events, listings)
-    if plans.has_intelligence(u, "empresarial"):
+    if plans.has_intelligence(u, "business"):
         tracking = db.query(
             "SELECT * FROM opportunity_tracking WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 200",
             (u["id"],))
@@ -888,15 +888,15 @@ def get_intelligence(request: Request, days: int = 7):
 
 
 # ---------------------------------------------------------------------------
-# Seguimiento de oportunidades (nivel Empresarial, Objetivo 6.3)
+# Seguimiento de oportunidades (nivel Business, Objetivo 6.3)
 # ---------------------------------------------------------------------------
 
 _OPP_TRACKING_STATES = ("detectada", "en_evaluacion", "atendida", "descartada")
 
 
 def _require_enterprise_intelligence(u):
-    if not plans.has_intelligence(u, "empresarial"):
-        raise HTTPException(403, "Requiere Inteligencia de Mercado Empresarial (Tienda Empresarial).")
+    if not plans.has_intelligence(u, "business"):
+        raise HTTPException(403, "Requiere Inteligencia de Mercado Business (plan Business).")
 
 
 @app.get("/api/intelligence/opportunities")
@@ -1024,7 +1024,7 @@ def kpis():
             "SELECT COUNT(*) AS c FROM events WHERE event_type = 'click' AND target_type = 'request_offers'"),
         "contactos_iniciados": c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'contact'"),
         "campanas_contratadas": c("SELECT COUNT(*) AS c FROM campaigns"),
-        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('premium','business','empresarial')"),
+        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('basico','profesional','premium','business')"),
         "ingresos_por_fuente": {
             "suscripciones": -c(
                 "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",
@@ -1113,6 +1113,74 @@ def admin_review_risk(risk_id: int, data: RiskReview, request: Request):
         if not n:
             raise HTTPException(404, "Evento de riesgo no encontrado.")
     return {"ok": True, "id": risk_id, "accion": data.accion, "revisiones": len(historial)}
+
+
+# ---------------------------------------------------------------------------
+# Revisión manual de moderación OCR (únicamente teléfonos en imágenes)
+# ---------------------------------------------------------------------------
+
+class ImageModerationReview(BaseModel):
+    decision: str
+    notes: str = ""
+
+
+@app.get("/api/admin/image-moderations")
+def admin_image_moderations(request: Request, solo_pendientes: bool = True):
+    """Cola administrativa de OCR dudoso o no disponible. No analiza imágenes:
+    solo permite revisar la evidencia telefónica ya generada por el OCR local."""
+    require_admin(request)
+    if solo_pendientes:
+        rows = db.query(
+            "SELECT * FROM image_moderations WHERE decision IN ('revisar','sin_analisis') "
+            "AND reviewed_at IS NULL ORDER BY id DESC LIMIT 200")
+    else:
+        rows = db.query("SELECT * FROM image_moderations ORDER BY id DESC LIMIT 200")
+    results = []
+    for row in rows:
+        item = dict(row)
+        evidence = item.get("evidencia") or {}
+        if isinstance(evidence, str):
+            try:
+                evidence = json.loads(evidence)
+            except (json.JSONDecodeError, ValueError):
+                evidence = {}
+        item["evidencia"] = evidence
+        key = item.get("storage_key") or ""
+        if key:
+            from . import storage
+            item["image_url"] = (storage.presigned_url(key) if storage.backend() == "r2"
+                                 else f"/static/uploads/{key}")
+        else:
+            item["image_url"] = None
+        results.append(item)
+    return {"results": results}
+
+
+@app.post("/api/admin/image-moderations/{moderation_id}/revisar")
+def admin_review_image_moderation(moderation_id: int, data: ImageModerationReview,
+                                  request: Request):
+    """Registra la decisión humana de moderación; conserva usuario, fecha y notas."""
+    admin = require_admin(request)
+    if data.decision not in ("aprobada", "rechazada"):
+        raise HTTPException(400, "La decisión debe ser aprobada o rechazada.")
+    now = db.now_iso()
+    final_decision = "aprobada_manual" if data.decision == "aprobada" else "rechazada_manual"
+    with db.atomic() as conn:
+        row = conn.execute(
+            "SELECT id, reviewed_at FROM image_moderations WHERE id = ?",
+            (moderation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Registro de moderación no encontrado.")
+        if row["reviewed_at"]:
+            raise HTTPException(409, "Este registro ya fue revisado.")
+        updated = conn.execute(
+            "UPDATE image_moderations SET decision = ?, reviewed_by = ?, reviewed_at = ?, "
+            "review_result = ? WHERE id = ? AND reviewed_at IS NULL",
+            (final_decision, admin["id"], now, data.notes[:1000], moderation_id)).rowcount
+        if not updated:
+            raise HTTPException(409, "El registro fue revisado por otro administrador.")
+    return {"ok": True, "id": moderation_id, "decision": final_decision,
+            "reviewed_by": admin["id"], "reviewed_at": now}
 
 
 # ---------------------------------------------------------------------------

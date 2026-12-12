@@ -25,7 +25,8 @@ MAGIC_BYTES = {
 }
 ALLOWED_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 
-UPLOADS_DIR = os.path.join(os.path.dirname(__file__), "static", "uploads")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UPLOADS_DIR = os.path.join(PROJECT_ROOT, "static", "uploads")
 
 
 def backend() -> str:

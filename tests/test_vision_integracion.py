@@ -609,3 +609,173 @@ def test_tablas_nuevas_en_postgresql():
         else:
             os.environ.pop("VIMARKET_DATABASE_URL", None)
         db.POSTGRES_URL = old_pg
+
+
+# ================================================================ 11. Regresión de especialización y agrupación de demanda
+def test_referentes_exigen_marca_y_modelo_compatibles():
+    from app.engine import demand as dem
+    need = {"title": "Toyota Hilux 2.8", "brand": "Toyota", "model": "Hilux"}
+    corolla = {"title": "Toyota Corolla 2020", "brand": "Toyota", "model": "Corolla", "tags": []}
+    hilux = {"title": "Toyota Hilux 2.8 2022", "brand": "Toyota", "model": "Hilux", "tags": []}
+    hilux_sin_campo = {"title": "Toyota Hilux 2.8 2022", "brand": "Toyota", "model": None, "tags": []}
+    assert not dem._listing_coincide_concepts(corolla, need), \
+        "compartir marca no convierte otro modelo en especialista"
+    assert dem._listing_coincide_concepts(hilux, need)
+    assert dem._listing_coincide_concepts(hilux_sin_campo, need), \
+        "si falta el campo modelo, el título debe acreditar la frase exacta"
+
+
+def test_agrupacion_no_mezcla_modelos_y_solo_cuenta_confirmados_vigentes():
+    from datetime import datetime, timedelta, timezone
+    from app.engine import demand as dem
+    ahora = datetime.now(timezone.utc)
+    confirmada = (ahora - timedelta(minutes=1)).isoformat()
+    futura = (ahora + timedelta(days=7)).isoformat()
+    needs = [
+        {"id": 1, "owner_id": 10, "module": "vehiculos", "category": "Coches",
+         "listing_type": "venta", "title": "Toyota Hilux", "brand": "Toyota", "model": "Hilux",
+         "city": "Bata", "demand_state": "no_resuelta", "demand_confirmed_at": confirmada,
+         "expires_at": futura, "budget_max": 10000000},
+        {"id": 2, "owner_id": 10, "module": "vehiculos", "category": "Coches",
+         "listing_type": "venta", "title": "Toyota Hilux", "brand": "Toyota", "model": "Hilux",
+         "city": "Bata", "demand_state": "con_alternativas", "demand_confirmed_at": confirmada,
+         "expires_at": futura, "budget_max": 12000000},
+        {"id": 3, "owner_id": 11, "module": "vehiculos", "category": "Coches",
+         "listing_type": "venta", "title": "Toyota Hilux", "brand": "Toyota", "model": "Hilux",
+         "city": "Bata", "demand_state": "pendiente_confirmacion", "demand_confirmed_at": None,
+         "expires_at": futura, "budget_max": 11000000},
+        {"id": 4, "owner_id": 12, "module": "vehiculos", "category": "Coches",
+         "listing_type": "venta", "title": "Toyota Corolla", "brand": "Toyota", "model": "Corolla",
+         "city": "Bata", "demand_state": "no_resuelta", "demand_confirmed_at": confirmada,
+         "expires_at": futura, "budget_max": 6000000},
+    ]
+    grupos = dem.group_equivalent_needs(needs)
+    assert len(grupos) == 2, "Hilux y Corolla deben pertenecer a oportunidades diferentes"
+    hilux = next(g for g in grupos if g["model"] == "hilux")
+    assert hilux["compradores_confirmados"] == 1, \
+        "dos necesidades de una persona cuentan como un solo comprador y la pendiente no cuenta"
+    assert hilux["necesidades"] == 3
+
+
+def test_ocr_no_disponible_en_produccion_no_acepta_fotos(monkeypatch):
+    """En producción, ausencia de Tesseract es un error de readiness, no una aprobación implícita."""
+    from PIL import Image
+    import io
+    monkeypatch.setenv("VIMARKET_ENV", "production")
+    monkeypatch.setattr(ocr_mod, "analyze", lambda _data: {
+        "decision": "ok",
+        "evidencia": {"phones": [], "telefonos_validos": [], "telefonos_dudosos": []},
+        "ocr_usado": False,
+    })
+    image = Image.new("RGB", (120, 80), "white")
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    h = _headers("ocr_sin_motor_prod@x.gq")
+    response = client.post("/api/uploads", headers=h,
+                           files={"file": ("sin_ocr.png", buf.getvalue(), "image/png")})
+    assert response.status_code == 503
+    assert "Tesseract" in response.json()["detail"]
+
+
+def test_cola_admin_y_revision_manual_de_ocr():
+    uid = db.execute(
+        "INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?)",
+        ("ocr_review_owner@x.gq", "hash", "OCR", db.now_iso()))
+    mid = db.execute(
+        "INSERT INTO image_moderations (user_id, storage_key, decision, evidencia, engine, created_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (uid, "uploads/review.png", "revisar",
+         '{"telefonos_dudosos":["222 123 456"]}', "tesseract", db.now_iso()))
+    normal = _headers("ocr_review_normal@x.gq")
+    assert client.get("/api/admin/image-moderations", headers=normal).status_code in (401, 403)
+    admin = _admin()
+    queue = client.get("/api/admin/image-moderations", headers=admin)
+    assert queue.status_code == 200
+    assert any(x["id"] == mid for x in queue.json()["results"])
+    reviewed = client.post(
+        f"/api/admin/image-moderations/{mid}/revisar", headers=admin,
+        json={"decision": "aprobada", "notes": "Número OCR falso positivo"})
+    assert reviewed.status_code == 200 and reviewed.json()["decision"] == "aprobada_manual"
+    row = db.query_one("SELECT * FROM image_moderations WHERE id = ?", (mid,))
+    assert row["reviewed_by"] is not None and row["reviewed_at"] and row["review_result"]
+    again = client.post(
+        f"/api/admin/image-moderations/{mid}/revisar", headers=admin,
+        json={"decision": "rechazada"})
+    assert again.status_code == 409
+
+
+def test_intencion_conserva_consultas_y_prefill_de_necesidad():
+    from datetime import datetime, timedelta, timezone
+    from app.engine import intent as intent_engine
+    uid = 987654
+    now = datetime.now(timezone.utc)
+    events = []
+    for offset in (2, 1, 0):
+        events.append({
+            "user_id": uid, "module": "vehiculos", "category": "Coches",
+            "event_type": "search",
+            "ts": (now - timedelta(days=offset)).isoformat(),
+            "meta": {"query": "Toyota Hilux 10 millones FCFA en Bata"},
+        })
+    events.append({
+        "user_id": uid, "module": "vehiculos", "category": "Coches",
+        "event_type": "contact", "ts": now.isoformat(), "meta": {},
+    })
+    classified = intent_engine.classify_user_intent(events, uid, now=now)
+    assert classified and classified["level"] == intent_engine.NIVEL_INTENCION
+    query_signal = next(x for x in classified["signals"] if x["tipo"] == "consultas_recientes")
+    assert query_signal["consultas"] == ["Toyota Hilux 10 millones FCFA en Bata"]
+
+    h = _headers("intent_prefill@x.gq")
+    user = db.query_one("SELECT id FROM users WHERE email = ?", ("intent_prefill@x.gq",))
+    did = db.execute(
+        "INSERT INTO detected_demands (user_id, module, category, summary, level, confidence, signals, "
+        "need_id, dedupe_key, created_at, updated_at, feedback) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (user["id"], "vehiculos", "Coches", "Interés en Hilux", "intencion", 0.8,
+         json.dumps(query_signal and [query_signal], ensure_ascii=False), None,
+         f"test-intent-prefill:{user['id']}", db.now_iso(), db.now_iso(), None))
+    confirmed = client.post(f"/api/intent/{did}/confirmar", headers=h)
+    assert confirmed.status_code == 200, confirmed.text
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (confirmed.json()["need_id"],))
+    assert need["title"] == "Toyota Hilux 10 millones FCFA en Bata"
+    snapshot = need["demand_snapshot"]
+    if isinstance(snapshot, str):
+        snapshot = json.loads(snapshot)
+    assert snapshot["consulta_origen"] == "Toyota Hilux 10 millones FCFA en Bata"
+
+
+def test_intencion_no_se_activa_por_contacto_en_otro_modulo():
+    from datetime import datetime, timedelta, timezone
+    from app.engine import intent as intent_engine
+    now = datetime.now(timezone.utc)
+    events = [
+        {"user_id": 88, "module": "vehiculos", "event_type": "search",
+         "ts": (now - timedelta(days=d)).isoformat(), "meta": {"query": "Toyota Hilux"}}
+        for d in (2, 1, 0)
+    ]
+    events.append({"user_id": 88, "module": "compra_venta", "event_type": "contact",
+                   "ts": now.isoformat(), "meta": {}})
+    result = intent_engine.classify_user_intent(events, 88, now=now)
+    assert result and result["level"] == intent_engine.NIVEL_INTERES
+
+
+def test_almacenamiento_local_coincide_con_directorio_publico():
+    from app import storage
+    from app.core import STATIC_DIR
+    assert os.path.abspath(storage.UPLOADS_DIR) == os.path.abspath(os.path.join(STATIC_DIR, "uploads"))
+
+
+def test_orama_se_reindexa_si_el_servicio_reinicia_y_pierde_documentos(monkeypatch):
+    from app import core
+    from app.engine import orama_client, search_index
+    active_count = len(db.query("SELECT * FROM listings WHERE status = 'activa'"))
+    all_count = len(db.query("SELECT * FROM listings"))
+    monkeypatch.setattr(search_index, "doc_count", lambda: all_count)
+    monkeypatch.setattr(orama_client, "base_url", lambda: "http://orama-test")
+    monkeypatch.setattr(orama_client, "status", lambda: {
+        "configured": True, "online": True, "docs": -1, "engine": "orama_v3_node"})
+    calls = []
+    monkeypatch.setattr(orama_client, "reindex", lambda rows: calls.append(len(rows)) or True)
+    monkeypatch.setattr(orama_client, "_indexed_once", [True])
+    core._ensure_index()
+    assert calls == [active_count], "si Orama reinicia y queda vacío, se reconstruye desde la BD"

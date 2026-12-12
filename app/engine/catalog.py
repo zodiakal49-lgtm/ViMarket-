@@ -1,9 +1,8 @@
 """Catálogo comercial oficial de ViMarket (PROMPT MAESTRO, sección 3).
 Todos los precios en FCFA. Fuente única de verdad de planes, límites y tarifas.
 
-Dos modalidades de publicación: Sin Tienda (opción al publicar, NO es una
-suscripción) y los planes de Tienda: Básica (gratis), Premium, Business y
-Empresarial. Cualquier catálogo anterior queda sustituido por este.
+Modalidad de publicación: Sin Tienda (no es suscripción) y planes de Tienda:
+Gratis, Básico, Profesional, Premium y Business.
 """
 import os
 
@@ -13,7 +12,7 @@ SIN_TIENDA = {
     "price_monthly": 0,
     "price_annual": 0,
     "photos_per_listing": 2,
-    "active_listings": 5,
+    "active_listings": 4,
     "new_listings_per_week": 3,
     "shops": 0,
     "shop_same_module_only": True,
@@ -24,75 +23,54 @@ SIN_TIENDA = {
     "is_mode": True,
 }
 
+# Catálogo comercial aprobado: los precios son FCFA y las cuotas promocionales
+# no se infieren del nombre del plan. Los límites editoriales conservan los
+# topes que ya estaban implementados para cada nivel funcional.
 PLANS = {
     "sin_tienda": dict(SIN_TIENDA),
-    "basica": {
-        "name": "Tienda Básica",
-        "price_monthly": 0,
-        "price_annual": 0,
-        "photos_per_listing": 2,
-        "active_listings": 8,
-        "new_listings_per_week": 5,
-        "shops": 1,
-        "shop_same_module_only": True,
-        "promotions_free_per_week": 1,
-        "market_intelligence": None,
-        "auto_publications_per_week": 0,
-        "auto_substitutions_per_week": 0,
+    "gratis": {
+        "name": "Gratis",
+        "price_monthly": 0, "price_annual": 0,
+        "photos_per_listing": 2, "active_listings": 8, "new_listings_per_week": 5,
+        "shops": 1, "shop_same_module_only": True,
+        "promotions_free_per_week": 0, "market_intelligence": None,
+        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
+    },
+    "basico": {
+        "name": "Básico",
+        "price_monthly": 1000, "price_annual": 10000,
+        "photos_per_listing": 2, "active_listings": 8, "new_listings_per_week": 5,
+        "shops": 1, "shop_same_module_only": True,
+        "promotions_free_per_week": 0, "market_intelligence": None,
+        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
+    },
+    "profesional": {
+        "name": "Profesional",
+        "price_monthly": 2500, "price_annual": 25000,
+        "photos_per_listing": 5, "active_listings": 30, "new_listings_per_week": 15,
+        "shops": 1, "shop_same_module_only": True,
+        "promotions_free_per_week": 3, "market_intelligence": "basica",
+        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
     },
     "premium": {
-        "name": "Tienda Premium",
-        "price_monthly": 2500,
-        "price_annual": 25000,
-        "photos_per_listing": 5,
-        "active_listings": 30,
-        "new_listings_per_week": 15,
-        "shops": 1,
-        "shop_same_module_only": True,
-        "promotions_free_per_week": 2,
-        "market_intelligence": "basica",
-        "auto_publications_per_week": 0,
-        "auto_substitutions_per_week": 0,
+        "name": "Premium",
+        "price_monthly": 5000, "price_annual": 50000,
+        "photos_per_listing": 8, "active_listings": 50, "new_listings_per_week": 25,
+        "shops": 2, "shop_same_module_only": True, "shops_max_per_module": 2,
+        "promotions_free_per_week": 5, "market_intelligence": "avanzada",
+        "auto_publications_per_week": 3, "auto_substitutions_per_week": 3,
     },
     "business": {
-        "name": "Tienda Business",
-        "price_monthly": 10000,
-        "price_annual": 150000,
-        "photos_per_listing": 8,
-        "active_listings": 50,
-        "new_listings_per_week": 25,
-        "shops": 2,
-        "shop_same_module_only": True,
-        "promotions_free_per_week": 4,
-        "market_intelligence": "avanzada",
-        "auto_publications_per_week": 3,
-        "auto_substitutions_per_week": 3,
-    },
-    "empresarial": {
-        "name": "Tienda Empresarial",
-        "price_monthly": 50000,
-        "price_annual": 400000,
-        "photos_per_listing": 20,
-        "active_listings": None,
-        "new_listings_per_week": None,
-        "shops": 4,
-        "shop_same_module_only": False,
-        "shops_max_per_module": 2,
-        "promotions_free_per_week": None,
-        "market_intelligence": "empresarial",
-        "auto_publications_per_week": 10,
-        "auto_substitutions_per_week": 10,
+        "name": "Business",
+        "price_monthly": 10000, "price_annual": 150000,
+        "photos_per_listing": 20, "active_listings": None, "new_listings_per_week": None,
+        "shops": 2, "shop_same_module_only": False, "shops_max_per_module": 2,
+        "promotions_free_per_week": 15, "market_intelligence": "business",
+        "auto_publications_per_week": 10, "auto_substitutions_per_week": 10,
     },
 }
 
-# Promociones gratuitas semanales de la Tienda Empresarial: PENDIENTE de
-# cantidad aprobada. Deshabilitadas (0) hasta que se defina la configuración
-# comercial explícita vía VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK; sin valor
-# inventado por defecto. Con 0, la promoción de pago (1.000 FCFA/7 días)
-# sigue disponible.
-ENTERPRISE_PROMOTIONS_PER_WEEK = int(os.environ.get("VIMARKET_ENTERPRISE_PROMOTIONS_PER_WEEK", "0"))
-
-PLAN_ORDER = ["sin_tienda", "basica", "premium", "business", "empresarial"]
+PLAN_ORDER = ["sin_tienda", "gratis", "basico", "profesional", "premium", "business"]
 
 # Cuotas diarias de "Buscar con IA" por módulo (documento sección 4, Objetivo 1)
 AI_SEARCH_DAILY_QUOTA = {
@@ -230,10 +208,9 @@ LEAD_CAMPAIGN_PACKAGES = {
     },
 }
 
-# Niveles de Inteligencia de Mercado (PROMPT MAESTRO sección 6): Básica,
-# Avanzada y Empresarial. Asignación: Premium->Básica, Business->Avanzada,
-# Empresarial->Empresarial. (El nombre de un plan nunca es un nivel.)
-INTELLIGENCE_LEVELS = ["basica", "avanzada", "empresarial"]
+# Niveles de Inteligencia de Mercado: Básica, Avanzada y Business.
+# Asignación: Profesional->Básica, Premium->Avanzada, Business->Business.
+INTELLIGENCE_LEVELS = ["basica", "avanzada", "business"]
 
 # Compatibilidad mínima para habilitar llamadas (documento: Objetivo 2)
 CALL_COMPATIBILITY_THRESHOLD = 0.90

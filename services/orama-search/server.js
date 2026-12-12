@@ -11,11 +11,12 @@
 //   POST /search  {q, module, limit}    → { hits: [{id, score}] } ordenados BM25
 //
 // Autenticación: cabecera Authorization: Bearer <VIMARKET_INTERNAL_TOKEN>.
-// Escucha solo en 127.0.0.1 (nunca expuesta públicamente).
+// Por defecto escucha en 127.0.0.1; en Docker se enlaza a 0.0.0.0 dentro de la red privada del proyecto y no publica ningún puerto al exterior.
 import http from 'node:http'
 import { create, upsertMultiple, upsert, removeMultiple, search, count } from '@orama/orama'
 
 const PORT = Number(process.env.VIMARKET_ORAMA_PORT || 8710)
+const HOST = process.env.VIMARKET_ORAMA_HOST || '127.0.0.1'
 const TOKEN = process.env.VIMARKET_INTERNAL_TOKEN || ''
 if (!TOKEN) {
   console.error('VIMARKET_INTERNAL_TOKEN es obligatoria (token compartido con el backend).')
@@ -35,6 +36,7 @@ const schema = {
 }
 
 const db = await create({ schema })
+const indexedIds = new Set()
 
 function auth(req) {
   const h = req.headers.authorization || ''
@@ -82,16 +84,25 @@ const server = http.createServer(async (req, res) => {
     }
     const payload = (req.method === 'POST') ? await body(req) : {}
     if (req.method === 'POST' && url.pathname === '/index') {
-      await upsertMultiple(db, (payload.docs || []).map(toDoc))
+      // Reindexado REAL: elimina primero todos los IDs conocidos, incluidos
+      // documentos que ya no existen en PostgreSQL.
+      if (indexedIds.size) await removeMultiple(db, [...indexedIds])
+      const docs = (payload.docs || []).map(toDoc)
+      if (docs.length) await upsertMultiple(db, docs)
+      indexedIds.clear()
+      for (const doc of docs) indexedIds.add(doc.id)
       return res.end(JSON.stringify({ ok: true, docs: count(db) }))
     }
     if (req.method === 'POST' && url.pathname === '/upsert') {
       const doc = toDoc(payload.doc || {})
       await upsert(db, [doc])
+      indexedIds.add(doc.id)
       return res.end(JSON.stringify({ ok: true }))
     }
     if (req.method === 'POST' && url.pathname === '/delete') {
-      await removeMultiple(db, (payload.ids || []).map(String))
+      const ids = (payload.ids || []).map(String)
+      await removeMultiple(db, ids)
+      for (const id of ids) indexedIds.delete(id)
       return res.end(JSON.stringify({ ok: true }))
     }
     if (req.method === 'POST' && url.pathname === '/search') {
@@ -115,6 +126,6 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[orama-search] Orama v3 escuchando en 127.0.0.1:${PORT}`)
+server.listen(PORT, HOST, () => {
+  console.log(`[orama-search] Orama v3 escuchando en ${HOST}:${PORT}`)
 })

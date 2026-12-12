@@ -465,7 +465,7 @@ def test_39_42_eventos_idempotentes_reintento_recuperacion_outbox():
     from app.core import log_event
     need_rows_antes = db.query_one("SELECT COUNT(*) AS c FROM needs")["c"]
     from app.core import create_need, NeedCreate
-    u = {"id": uid, "email": "ev_p2@x.gq", "is_admin": 0, "plan": "basica"}
+    u = {"id": uid, "email": "ev_p2@x.gq", "is_admin": 0, "plan": "gratis"}
     class _Req:  # request no usado porque insertamos por el servicio interno
         pass
     orig_le_core = None

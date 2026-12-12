@@ -932,7 +932,7 @@ async function viewIntelligence() {
     if (conv) html += `<div class="panel"><h3>Conversión</h3>
       ${(conv.por_categoria || []).length || Object.keys(conv.por_categoria || {}).length ? Object.entries(conv.por_categoria).slice(0, 5).map(([c, k]) => `<span class="tag">${esc(c)}: visitas→favoritos ${k.visitas_a_favoritos ?? '—'} · visitas→contactos ${k.visitas_a_contactos ?? '—'}</span>`).join('') : '<span class="muted">Sin datos de conversión aún.</span>'}</div>`;
     const pc = data.panel_consolidado;
-    if (pc) html += `<div class="panel"><h3>Panel empresarial consolidado</h3>
+    if (pc) html += `<div class="panel"><h3>Panel Business consolidado</h3>
       <b>Totales:</b> ${pc.totales?.tiendas ?? 0} Tienda(s) · ${pc.totales?.publicaciones ?? 0} publicaciones · ${pc.totales?.vistas ?? 0} vistas · ${pc.totales?.contactos ?? 0} contactos
       ${(pc.tiendas || []).map(s => `<div class="explain">${esc(s.nombre || s.name || s.id)}: ${s.publicaciones} publicaciones · ${s.vistas} vistas</div>`).join('')}</div>`;
     const ex = data.analisis_expansion;
@@ -1004,7 +1004,7 @@ async function viewAutomations() {
   const qp = d.cuotas.publicaciones, qs = d.cuotas.sustituciones;
   const modName = k => (state.catalog.modules[k] || k);
   v.innerHTML = `<h1>⚙️ Automatizaciones</h1>
-  <p class="muted">Publicaciones y sustituciones que tú preparas y autorizas: el sistema las ejecuta por ti en la fecha o condición elegidas. Disponible en Tienda Business (3/semana) y Tienda Empresarial (10/semana), con cuotas independientes.</p>
+  <p class="muted">Publicaciones y sustituciones que tú preparas y autorizas: el sistema las ejecuta por ti en la fecha o condición elegidas. Disponible en Tienda Premium (3/semana) y Tienda Business (10/semana), con cuotas independientes.</p>
   <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
    <div class="panel"><h3>📅 Publicaciones programadas</h3>
      <p class="muted">Cuota semanal: ${qp.usadas + qp.pendientes}/${qp.limite} (${qp.pendientes} pendientes)</p>

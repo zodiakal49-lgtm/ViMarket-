@@ -41,18 +41,30 @@ def jd(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-def _ensure_index() -> None:
-    """Mantiene el índice Whoosh sincronizado con la base de datos y reindexa
-    el microservicio Orama cuando está configurado y su índice está vacío."""
+def _ensure_index(force: bool = False) -> None:
+    """Sincroniza Whoosh y Orama con PostgreSQL.
+    Detecta reinicios de Orama por discrepancia de documentos y permite un
+    refresco completo programado para reparar índices con igual cardinalidad
+    pero contenido obsoleto."""
+    import logging
+    logger = logging.getLogger("vimarket.search_index")
     try:
         rows = db.query("SELECT * FROM listings")
+        active = [listing_dict(r) for r in rows if r["status"] == "activa"]
         if search_index.doc_count() != len(rows):
             search_index.rebuild([listing_dict(r) for r in rows])
-        if orama_client.base_url() and not orama_client._indexed_once[0]:
-            if orama_client.reindex([listing_dict(r) for r in rows if r["status"] == "activa"]):
-                orama_client._indexed_once[0] = True
+        if orama_client.base_url():
+            state = orama_client.status()
+            if state["online"] and (
+                force or not orama_client._indexed_once[0]
+                or state.get("docs") != len(active)
+            ):
+                if orama_client.reindex(active):
+                    orama_client._indexed_once[0] = True
+                else:
+                    logger.error("No se pudo reindexar Orama; la búsqueda seguirá con BM25 fallback.")
     except Exception:
-        pass
+        logger.exception("Error al sincronizar índices de búsqueda; se conserva el fallback disponible.")
 
 
 def _hash_password(password: str, salt: str | None = None) -> str:
@@ -285,11 +297,17 @@ class NeedCreate(BaseModel):
     vigencia_dias: int | None = 30   # vigencia de la necesidad (§5.1); None = sin caducidad
 
 
+class ConsentUpdate(BaseModel):
+    consent_opportunities: bool | None = None
+    consent_campaigns: bool | None = None
+
+
 class IntentConfirm(BaseModel):
     """Datos que el usuario puede revisar y corregir al confirmar una intención
     detectada (PROMPT 2 §4). Todo opcional: si no se envía, se conserva el dato
     pre-estructurado desde la señal. Se valida con las MISMAS reglas que el
     formulario (módulo, categoría, presupuesto)."""
+    module: str | None = None
     title: str | None = None
     description: str | None = None
     category: str | None = None
@@ -303,6 +321,7 @@ class IntentConfirm(BaseModel):
     model: str | None = None
     condition: str | None = None
     tags: list[str] | None = None
+    complete_vehicle: bool | None = None
     wanted_offers: int | None = None
     vigencia_dias: int | None = 30
 
@@ -340,9 +359,9 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
 
     Moderación aprobada (§10): ÚNICAMENTE OCR local para detectar teléfonos
     escritos en la imagen. Un teléfono válido y de confianza alta bloquea la
-    subida (400); los casos dudosos se guardan pero se devuelven con
-    `advertencia` para revisión; sin OCR disponible la subida pasa sin tocar
-    (modo degradado honesto: nunca se bloquea una foto válida)."""
+    subida (400); los casos dudosos se guardan con advertencia. En producción,
+    la falta de Tesseract o de persistencia de la evidencia bloquea la subida
+    (503); en desarrollo se permite el modo degradado con advertencia explícita."""
     u = require_user(request)
     if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
@@ -354,24 +373,36 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
     # OCR de teléfonos ANTES de guardar: lo bloqueado no se persiste.
     from .engine import image_moderation as ocr_mod
     mod = ocr_mod.analyze(data)
-    ocr_mod.record_moderation(u["id"], "", mod["decision"],
-                              {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
-                               "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", []),
-                               "n_patrones": len(mod["evidencia"].get("phones", []))},
-                              "tesseract" if mod["ocr_usado"] else "no-ocr")
+    if not mod["ocr_usado"] and os.environ.get("VIMARKET_ENV", "").lower() == "production":
+        ocr_mod.record_moderation(
+            u["id"], "", "sin_analisis",
+            {"motivo": "tesseract_no_disponible"}, "no-ocr")
+        raise HTTPException(503, "La moderación OCR no está disponible. Instala Tesseract en el servidor antes de aceptar fotografías.")
     if mod["decision"] == "bloqueada":
+        ocr_mod.record_moderation(
+            u["id"], "", "bloqueada",
+            {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
+             "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", [])},
+            "tesseract")
         raise HTTPException(400, "La imagen contiene un número de teléfono. "
                                  "Por normativa de ViMarket el contacto se realiza por chat interno, no en las fotografías.")
     try:
         stored = storage.save_image(data, ALLOWED_IMAGE_TYPES[file.content_type])
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    # Evidencia de la moderación asociada ya a la clave guardada
-    if mod["ocr_usado"]:
-        ocr_mod.record_moderation(u["id"], stored["key"], mod["decision"],
-                                  {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
-                                   "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", [])},
-                                  "tesseract")
+    # Registrar siempre el resultado vinculado a la imagen guardada.
+    # 'sin_analisis' NO significa aprobada ni revisada: solo modo desarrollo
+    # degradado cuando Tesseract no está instalado.
+    decision_registrada = mod["decision"] if mod["ocr_usado"] else "sin_analisis"
+    registrada = ocr_mod.record_moderation(
+        u["id"], stored["key"], decision_registrada,
+        {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
+         "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", []),
+         "n_patrones": len(mod["evidencia"].get("phones", []))},
+        "tesseract" if mod["ocr_usado"] else "no-ocr")
+    if not registrada:
+        storage.delete_object(stored["key"])
+        raise HTTPException(503, "No se pudo guardar la evidencia de moderación. La fotografía no ha sido aceptada.")
     log_event(u["id"], "upload", "photo", None, None, None,
               {"bytes": len(data), "backend": stored["backend"],
                "ocr": mod["decision"] if mod["ocr_usado"] else "no_disponible"})
@@ -380,6 +411,10 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
     if mod["decision"] == "revisar":
         out["advertencia"] = ("La imagen parece contener un número de teléfono. "
                               "Ha quedado guardada para revisión; el contacto debe realizarse por chat interno.")
+    elif not mod["ocr_usado"]:
+        out["advertencia"] = ("No se pudo analizar esta imagen porque Tesseract no está instalado. "
+                              "No se considera moderada; instala Tesseract para activar la detección.")
+        out["ocr"] = "sin_analisis"
     return out
 
 
@@ -420,8 +455,26 @@ def internal_job(job_name: str, request: Request):
 
 @app.get("/api/health")
 def health():
+    from .engine import image_moderation
+    production = os.environ.get("VIMARKET_ENV", "").lower() == "production"
+    ocr_available = image_moderation.ocr_available()
+    admin_ready = bool(db.query_one("SELECT id FROM users WHERE is_admin = 1 LIMIT 1"))
     integrations = {
         "database": {"backend": db.backend(), "ok": True},
+        "admin": {"configured": admin_ready, "required": production},
+        "ocr_telefonos": {
+            "available": ocr_available,
+            "required": production,
+            "ready": ocr_available or not production,
+            "engine": "tesseract" if ocr_available else "no-ocr",
+        },
+        "jobs": {
+            "backend": os.environ.get(
+                "VIMARKET_JOBS_BACKEND",
+                "pg-boss" if db.backend() == "postgres" else "apscheduler"),
+            "worker_required": db.backend() == "postgres",
+            "internal_token_configured": bool(os.environ.get("VIMARKET_INTERNAL_TOKEN", "").strip()),
+        },
         "orama": orama_client.status(),
         "embeddings": embedding_provider.provider_status(),
         "sms": {"configured": sms.provider_configured()},
@@ -431,7 +484,13 @@ def health():
         "analytics": analytics_external.status(),
         "sentry": {"configured": bool(os.environ.get("VIMARKET_SENTRY_DSN", "").strip())},
     }
-    return {"ok": True, "service": "ViMarket", "time": db.now_iso(),
+    ready = integrations["ocr_telefonos"]["ready"]
+    if integrations["jobs"]["backend"] == "pg-boss":
+        ready = (ready and db.backend() == "postgres"
+                 and integrations["jobs"]["internal_token_configured"])
+    if production:
+        ready = ready and admin_ready
+    return {"ok": True, "ready": ready, "service": "ViMarket", "time": db.now_iso(),
             "integrations": integrations}
 
 
@@ -463,10 +522,11 @@ def register(data: Register):
     if db.query_one("SELECT id FROM users WHERE email = ?", (data.email.lower(),)):
         raise HTTPException(400, "Ya existe una cuenta con este email.")
     uid = db.execute(
-        """INSERT INTO users (email, password_hash, name, phone, user_type, city, balance, language, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO users (email, password_hash, name, phone, user_type, city, balance, language,
+               consent_opportunities, consent_campaigns, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (data.email.lower(), _hash_password(data.password), data.name, data.phone,
-         data.user_type, data.city, catalog.WELCOME_BALANCE, data.language, db.now_iso()),
+         data.user_type, data.city, catalog.WELCOME_BALANCE, data.language, 0, 0, db.now_iso()),
     )
     token = secrets.token_hex(24)
     db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)", (token, uid, db.now_iso()))
@@ -568,14 +628,15 @@ def verify_phone(data: VerifyPhone, request: Request):
 
 
 @app.post("/api/auth/consent")
-def set_consent(request: Request, consent_opportunities: bool | None = None,
-                consent_campaigns: bool | None = None):
+def set_consent(request: Request, data: ConsentUpdate):
+    """Actualiza permisos desde el cuerpo JSON usado por la PWA."""
     u = require_user(request)
-    if consent_opportunities is not None:
+    if data.consent_opportunities is not None:
         db.execute("UPDATE users SET consent_opportunities = ? WHERE id = ?",
-                   (int(consent_opportunities), u["id"]))
-    if consent_campaigns is not None:
-        db.execute("UPDATE users SET consent_campaigns = ? WHERE id = ?", (int(consent_campaigns), u["id"]))
+                   (int(data.consent_opportunities), u["id"]))
+    if data.consent_campaigns is not None:
+        db.execute("UPDATE users SET consent_campaigns = ? WHERE id = ?",
+                   (int(data.consent_campaigns), u["id"]))
     updated = db.query_one("SELECT * FROM users WHERE id = ?", (u["id"],))
     return {"ok": True, "user": _public_user(updated)}
 
@@ -721,8 +782,11 @@ def create_listing(data: ListingCreate, request: Request):
     for m in matches[:5]:
         need = db.query_one("SELECT * FROM needs WHERE id = ?", (m["need_id"],))
         if need and need["owner_id"] != u["id"]:
-            notify(need["owner_id"], "nueva_coincidencia", "Nueva oferta compatible con tu búsqueda",
-                   f"{data.title} — compatibilidad {int(m['score']*100)}%")
+            buyer = db.query_one("SELECT consent_opportunities FROM users WHERE id = ?",
+                                 (need["owner_id"],))
+            if buyer and bool(buyer.get("consent_opportunities")):
+                notify(need["owner_id"], "nueva_coincidencia", "Nueva oferta compatible con tu búsqueda",
+                       f"{data.title} — compatibilidad {int(m['score']*100)}%")
     events = _all_events()
     rec = ml.get_recommender(events, [listing_dict(r) for r in db.query("SELECT * FROM listings")])
     interested = rec.users_interested_in_listing(new_listing, events, n=10)
@@ -1401,6 +1465,14 @@ def _demanda_no_cubierta_a_referentes(need_row: dict) -> int:
     PROMPT 2 §5-§6: solo especialistas (exacto/compatible) reciben la
     notificación; 'compradores_confirmados' cuenta SOLO necesidades confirmadas,
     vigentes y de personas distintas. Idempotente por dedupe_key semanal."""
+    # La demanda solo se distribuye a vendedores si el comprador ha
+    # autorizado expresamente las oportunidades. La confirmación de una
+    # necesidad NO sustituye este consentimiento independiente.
+    propietario = db.query_one(
+        "SELECT consent_opportunities FROM users WHERE id = ?",
+        (need_row.get("owner_id"),))
+    if not propietario or not bool(propietario.get("consent_opportunities")):
+        return 0
     try:
         rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
         users = db.query("SELECT * FROM users")
@@ -1506,12 +1578,13 @@ def create_need(data: NeedCreate, request: Request):
     rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
     matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows],
                                               limit=data.wanted_offers)
-    for m in matches:
-        lrow = db.query_one("SELECT * FROM listings WHERE id = ?", (m.listing["id"],))
-        notify(lrow["owner_id"], "nueva_coincidencia", "Un comprador necesita lo que ofreces",
-               f"«{data.title}» — compatibilidad {int(m.score*100)}%")
-        notify(u["id"], "nueva_coincidencia", "Oferta compatible con tu necesidad",
-               f"«{m.listing['title']}» — compatibilidad {int(m.score*100)}%")
+    if bool(u.get("consent_opportunities")):
+        for m in matches:
+            lrow = db.query_one("SELECT * FROM listings WHERE id = ?", (m.listing["id"],))
+            notify(lrow["owner_id"], "nueva_coincidencia", "Un comprador necesita lo que ofreces",
+                   f"«{data.title}» — compatibilidad {int(m.score*100)}%")
+            notify(u["id"], "nueva_coincidencia", "Oferta compatible con tu necesidad",
+                   f"«{m.listing['title']}» — compatibilidad {int(m.score*100)}%")
     uncovered = opportunities.detect_uncovered_demand(need_dict(need), [listing_dict(r) for r in rows])
     # Escenarios A/B/C (§5.2): resultado explicado para el comprador desde el
     # primer momento, con estado de la máquina de estados de la demanda (§6.2).
@@ -1623,7 +1696,7 @@ def confirm_need(need_id: int, request: Request):
         "brand": need.get("brand"), "model": need.get("model"), "condition": need.get("condition"),
         "tags": need.get("tags"), "wanted_offers": need.get("wanted_offers"),
         "expires_at": need.get("expires_at"),
-        "consentimientos": {"oportunidades": True},
+        "consentimientos": {"oportunidades": bool(u.get("consent_opportunities"))},
     }
     # Outbox atómico (PROMPT 2 §3): la confirmación (operación de negocio) y su
     # evento need_confirmed se guardan en la MISMA transacción.
@@ -1772,34 +1845,67 @@ def intent_confirmar(detected_id: int, data: IntentConfirm | None = None, reques
         raise HTTPException(400, "Esta señal fue rechazada por ti; ya no se ofrece.")
     corr = data or IntentConfirm()
 
-    # 1) Datos originales de la intención (pre-estructurados, sin inventar) + correcciones del usuario
+    # Recuperar las consultas observadas y analizarlas con NLP local. Esto solo
+    # prellena el formulario: NUNCA confirma ni crea demanda por sí solo.
+    signals = dd.get("signals") or []
+    if isinstance(signals, str):
+        try:
+            signals = json.loads(signals)
+        except (json.JSONDecodeError, ValueError):
+            signals = []
+    query = next((q for signal in signals if isinstance(signal, dict)
+                  and signal.get("tipo") == "consultas_recientes"
+                  for q in signal.get("consultas", []) if q), None)
+    parsed_query = None
+    if query:
+        try:
+            from .engine.ai_search import parse_ai_query
+            parsed_query = parse_ai_query(query)
+        except Exception:
+            parsed_query = None
+
+    # Datos inferidos de la consulta + correcciones explícitas del usuario.
     def _valor(campo, por_defecto=None):
         v = getattr(corr, campo, None)
         return v if v is not None else por_defecto
 
-    module = _valor("module", dd["module"]) if hasattr(corr, "module") else dd["module"]
+    module = _valor("module", dd["module"])
     categoria = _valor("category", dd.get("category"))
-    titulo = _valor("title") or (f"{categoria or 'Producto'} que busco ({module})")
+    titulo = _valor("title") or query or (f"{categoria or 'Producto'} que busco ({module})")
     if module not in catalog.MODULES:
         raise HTTPException(400, "Módulo no válido.")
     if categoria and categoria not in catalog.CATEGORIES.get(module, []):
         raise HTTPException(400, "Categoría no válida para este módulo.")
-    budget_min, budget_max = _valor("budget_min"), _valor("budget_max")
+    inferred_budget_min = getattr(parsed_query, "budget_min", None) if parsed_query else None
+    inferred_budget_max = getattr(parsed_query, "budget_max", None) if parsed_query else None
+    budget_min = _valor("budget_min", inferred_budget_min)
+    budget_max = _valor("budget_max", inferred_budget_max)
     _validate_budget(budget_min, budget_max)
-    listing_type = _valor("listing_type", "venta")
+    inferred_listing_type = ("alquiler" if module == "viviendas_terrenos" and parsed_query and parsed_query.rental
+                             else catalog.LISTING_TYPES[module][0])
+    listing_type = _valor("listing_type", inferred_listing_type)
     if listing_type not in catalog.LISTING_TYPES.get(module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
+    inferred_brand = parsed_query.brands[0] if parsed_query and len(parsed_query.brands) == 1 else None
+    inferred_model = " ".join(parsed_query.model_terms) if parsed_query and parsed_query.model_terms else None
+    inferred_city = parsed_query.location if parsed_query else None
+    inferred_condition = parsed_query.condition if parsed_query else None
 
-    # 2) Creación por el MISMO esquema que el formulario + confirmación formal
+    # Snapshot de lo que el usuario revisará y confirmará.
     now = db.now_iso()
     snapshot = {
         "titulo": titulo, "module": module, "category": categoria,
         "listing_type": listing_type, "budget_min": budget_min, "budget_max": budget_max,
-        "city": _valor("city"), "any_city": bool(_valor("any_city", False)),
-        "brand": _valor("brand"), "model": _valor("model"), "condition": _valor("condition"),
-        "tags": _valor("tags", []), "wanted_offers": max(1, min(10, _valor("wanted_offers", 3) or 3)),
+        "city": _valor("city", inferred_city), "any_city": bool(_valor("any_city", False)),
+        "brand": _valor("brand", inferred_brand), "model": _valor("model", inferred_model),
+        "condition": _valor("condition", inferred_condition),
+        "tags": _valor("tags", []),
+        "complete_vehicle": bool(_valor("complete_vehicle", bool(parsed_query and parsed_query.exclude_parts))),
+        "wanted_offers": max(1, min(10, _valor("wanted_offers", 3) or 3)),
         "expires_at": _expires_at_from(_valor("vigencia_dias", 30)),
-        "consentimientos": {"oportunidades": True},
+        "consentimientos": {"oportunidades": bool(u.get("consent_opportunities"))},
+        "consulta_origen": query,
+        "senales_origen": signals,
         "origen": "intencion_detectada",
     }
     # Outbox atómico (PROMPT 2 §3 y §4): la necesidad confirmada, el feedback de
@@ -1813,8 +1919,8 @@ def intent_confirmar(detected_id: int, data: IntentConfirm | None = None, reques
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (u["id"], module, categoria, int(bool(_valor("any_category", False))), listing_type, titulo,
              _valor("description", "Necesidad confirmada a partir de tu interés detectado."), budget_max,
-             budget_min, _valor("city"), int(bool(_valor("any_city", False))), _valor("brand"),
-             _valor("model"), _valor("condition"), jd(_valor("tags", []) or []), 0,
+             budget_min,  snapshot["city"], int(bool(snapshot["any_city"])), snapshot["brand"],
+             snapshot["model"], snapshot["condition"], jd(snapshot["tags"] or []), int(snapshot["complete_vehicle"]),
              snapshot["wanted_offers"], "confirmada", now, 1, jd(snapshot), now,
              "intencion_detectada", snapshot["expires_at"], now))
         nid = getattr(cur, "lastrowid", 0) or 0

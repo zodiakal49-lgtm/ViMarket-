@@ -1,9 +1,9 @@
 """Inteligencia de Mercado de ViMarket.
 
-Niveles oficiales (catálogo nuevo):
-- Básica: plan "premium" (Tienda Premium).
-- Profesional: plan "business" (Tienda Business).
-- Empresarial: plan "empresarial" (Tienda Empresarial).
+Niveles oficiales:
+- Básica: plan Profesional (2.500 FCFA/mes).
+- Avanzada: plan Premium (5.000 FCFA/mes).
+- Business: plan Business (10.000 FCFA/mes).
 
 Reglas:
 - Solo datos reales de la base (necesidades, publicaciones, eventos).

@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS users (
     plan_period TEXT,
     plan_expires TEXT,
     balance INTEGER DEFAULT 0,
-    consent_opportunities INTEGER DEFAULT 1,
+    consent_opportunities INTEGER DEFAULT 0,
     consent_campaigns INTEGER DEFAULT 0,
     equity_score REAL DEFAULT 1.0,
     language TEXT DEFAULT 'es',
@@ -295,7 +295,10 @@ CREATE TABLE IF NOT EXISTS image_moderations (
     decision TEXT NOT NULL,
     evidencia TEXT DEFAULT '{}',
     engine TEXT DEFAULT '',
-    created_at TEXT
+    created_at TEXT,
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    review_result TEXT
 );
 
 -- Estado del sistema (marca de agua de procesamiento de eventos, etc.):
@@ -322,7 +325,7 @@ CREATE TABLE IF NOT EXISTS migrations (
     applied_at TEXT NOT NULL
 );
 
--- Publicaciones automáticas (Tienda Business 3/semana, Empresarial 10/semana)
+-- Publicaciones automáticas (Tienda Premium 3/semana, Business 10/semana)
 CREATE TABLE IF NOT EXISTS scheduled_publications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_id INTEGER NOT NULL,
@@ -366,7 +369,7 @@ CREATE TABLE IF NOT EXISTS automation_log (
     created_at TEXT
 );
 
--- Seguimiento de oportunidades (Inteligencia Empresarial)
+-- Seguimiento de oportunidades (Inteligencia Business)
 CREATE TABLE IF NOT EXISTS opportunity_tracking (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_id INTEGER NOT NULL,
@@ -666,6 +669,11 @@ ALTER TABLE needs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_origin TEXT;
 -- Historial de revisiones administrativas del motor de riesgo (PROMPT 2 §9.4)
 ALTER TABLE risk_events ADD COLUMN IF NOT EXISTS revisiones JSONB DEFAULT '[]';
+-- Revisión manual de OCR dudoso / sin análisis (solo teléfono).
+ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS reviewed_by INTEGER;
+ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS review_result TEXT;
+ALTER TABLE users ALTER COLUMN consent_opportunities SET DEFAULT 0;
 -- Consumo idempotente de eventos (PROMPT 1 §13)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
@@ -686,9 +694,13 @@ def _init_postgres() -> None:
     finally:
         conn.close()
     migrate_old_plans_once()
+    migrate_approved_plans_once()
+    migrate_opportunities_consent_once()
 
 
 MIGRATION_PLAN_CATALOG = "v1_catalogo_planes_2025"
+MIGRATION_PLAN_CATALOG_APPROVED = "v2_catalogo_planes_aprobado_2026"
+MIGRATION_OPPORTUNITIES_CONSENT = "v3_consent_oportunidades_optin_2026"
 
 
 def migrate_old_plans_once() -> bool:
@@ -727,6 +739,72 @@ def migrate_old_plans_once() -> bool:
                 WHEN 'business' THEN 'empresarial'
                 ELSE plan END
                 WHERE plan IN ('gratis','basico','profesional','premium','business')""")
+        return True
+    except Exception as exc:
+        msg = str(exc).upper()
+        if "UNIQUE" in msg or "DUPLICATE" in msg:
+            return False
+        raise
+
+
+
+def migrate_approved_plans_once() -> bool:
+    """Migra el catálogo desplegado al catálogo comercial aprobado en 2026.
+    Solo transforma claves antiguas; conserva solicitudes de pago históricas.
+    Las solicitudes aún pendientes sí se actualizan para que puedan confirmarse."""
+    try:
+        with atomic() as conn:
+            already = conn.execute(
+                "SELECT 1 FROM migrations WHERE name = ?",
+                (MIGRATION_PLAN_CATALOG_APPROVED,)).fetchone()
+            if already:
+                return False
+            conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                (MIGRATION_PLAN_CATALOG_APPROVED, now_iso()))
+            conn.execute("""UPDATE users SET plan = CASE plan
+                WHEN 'basica' THEN 'gratis'
+                WHEN 'premium' THEN 'profesional'
+                WHEN 'empresarial' THEN 'business'
+                ELSE plan END
+                WHERE plan IN ('basica','premium','empresarial')""")
+            conn.execute("""UPDATE payment_requests SET
+                amount = CASE plan
+                    WHEN 'basica' THEN 0
+                    WHEN 'premium' THEN CASE WHEN period IN ('anual','annual') THEN 25000 ELSE 2500 END
+                    WHEN 'empresarial' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 10000 END
+                    ELSE amount END,
+                plan = CASE plan
+                    WHEN 'basica' THEN 'gratis'
+                    WHEN 'premium' THEN 'profesional'
+                    WHEN 'empresarial' THEN 'business'
+                    ELSE plan END
+                WHERE status = 'pendiente'
+                  AND plan IN ('basica','premium','empresarial')""")
+        return True
+    except Exception as exc:
+        msg = str(exc).upper()
+        if "UNIQUE" in msg or "DUPLICATE" in msg:
+            return False
+        raise
+
+
+
+def migrate_opportunities_consent_once() -> bool:
+    """El consentimiento para recibir/distribuir oportunidades pasa a opt-in.
+    Se reinician los valores heredados por defecto para no tratar el silencio
+    histórico como autorización; cada usuario puede volver a activarlo."""
+    try:
+        with atomic() as conn:
+            already = conn.execute(
+                "SELECT 1 FROM migrations WHERE name = ?",
+                (MIGRATION_OPPORTUNITIES_CONSENT,)).fetchone()
+            if already:
+                return False
+            conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                (MIGRATION_OPPORTUNITIES_CONSENT, now_iso()))
+            conn.execute("UPDATE users SET consent_opportunities = 0")
         return True
     except Exception as exc:
         msg = str(exc).upper()
@@ -774,6 +852,11 @@ def init_db() -> None:
                      ("demand_origin", "TEXT")):
         if col not in ncols:
             conn.execute(f"ALTER TABLE needs ADD COLUMN {col} {ddl}")
+    # Revisión manual de moderación OCR (solo números de teléfono).
+    imcols = {r[1] for r in conn.execute("PRAGMA table_info(image_moderations)").fetchall()}
+    for col, ddl in (("reviewed_by", "INTEGER"), ("reviewed_at", "TEXT"), ("review_result", "TEXT")):
+        if col not in imcols:
+            conn.execute(f"ALTER TABLE image_moderations ADD COLUMN {col} {ddl}")
     # Historial de revisiones administrativas del motor de riesgo (PROMPT 2 §9.4)
     rcols = {r[1] for r in conn.execute("PRAGMA table_info(risk_events)").fetchall()}
     if "revisiones" not in rcols:
@@ -788,6 +871,8 @@ def init_db() -> None:
     conn.close()
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)
     migrate_old_plans_once()
+    migrate_approved_plans_once()
+    migrate_opportunities_consent_once()
 
 
 from contextlib import contextmanager

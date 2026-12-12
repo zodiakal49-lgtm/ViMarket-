@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
     plan_period   TEXT,
     plan_expires  TEXT,
     balance       INTEGER DEFAULT 0,
-    consent_opportunities INTEGER DEFAULT 1,
+    consent_opportunities INTEGER DEFAULT 0,
     consent_campaigns     INTEGER DEFAULT 0,
     equity_score  REAL DEFAULT 1.0,
     language      TEXT DEFAULT 'es',

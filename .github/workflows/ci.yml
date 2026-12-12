@@ -6,7 +6,26 @@ on:
   pull_request:
     branches: [main]
 
+# Solo interesa validar el último estado de main; evita acumular suites obsoletas
+# cuando se aplican varias correcciones consecutivas.
+concurrency:
+  group: vimarket-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  node-services:
+    name: Sintaxis de servicios Node (pg-boss + Orama v3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validar sintaxis de los servicios Node
+        run: |
+          node --check services/jobs-worker/worker.js
+          node --check services/orama-search/server.js
+
   tests-sqlite:
     name: Suite SQLite (unitaria + integración + regresión)
     runs-on: ubuntu-latest

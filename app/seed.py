@@ -23,14 +23,16 @@ def _ensure_admin():
                 "VIMARKET_ADMIN_PASSWORD debe tener al menos 8 caracteres.")
         db.execute(
             """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
-                   balance, is_admin, created_at) VALUES (?,?,?,?,1,'particular','Malabo',0,1,?)""",
+                   consent_opportunities, consent_campaigns, balance, is_admin, created_at)
+               VALUES (?,?,?,?,1,'particular','Malabo',0,0,0,1,?)""",
             (catalog.ADMIN_EMAIL, _hash_password(catalog.ADMIN_PASSWORD),
              "Administración ViMarket", "", db.now_iso()))
         print(f"[ViMarket] Administrador inicial creado: {catalog.ADMIN_EMAIL}")
     elif catalog.DEMO_MODE:
         db.execute(
             """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
-                   balance, is_admin, created_at) VALUES (?,?,?,?,1,'particular','Malabo',0,1,?)""",
+                   consent_opportunities, consent_campaigns, balance, is_admin, created_at)
+               VALUES (?,?,?,?,1,'particular','Malabo',0,0,0,1,?)""",
             ("admin@vimarket.gq", _hash_password("admin1234"), "Administración ViMarket (demo)",
              "222000000", db.now_iso()))
         print("[ViMarket] MODO DEMO: cuenta de administración de demostración creada "
@@ -65,8 +67,9 @@ def seed():
     uids = []
     for email, name, phone, city in users:
         uid = db.execute(
-            """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city, balance, created_at)
-               VALUES (?,?,?,?,1,'comerciante',?,?,?)""",
+            """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
+                   consent_opportunities, consent_campaigns, balance, created_at)
+               VALUES (?,?,?,?,1,'comerciante',?,0,0,?,?)""",
             (email, _hash_password("demo1234"), name, phone, city, 50000, db.now_iso()))
         uids.append(uid)
 
@@ -203,7 +206,8 @@ def seed():
     for email, name, city in buyers:
         bid = db.execute(
             """INSERT INTO users (email, password_hash, name, phone, phone_verified, user_type, city,
-                   consent_campaigns, balance, created_at) VALUES (?,?,?,?,1,'particular',?,1,50000,?)""",
+                   consent_opportunities, consent_campaigns, balance, created_at)
+               VALUES (?,?,?,?,1,'particular',?,0,1,50000,?)""",
             (email, _hash_password("demo1234"), name, "22200000" + str(len(buyer_ids)), city, db.now_iso()))
         buyer_ids.append(bid)
 

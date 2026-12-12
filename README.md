@@ -1,7 +1,7 @@
 # ViMarket
 
 Marketplace multivendedor de intermediación inteligente de Guinea Ecuatorial.
-Implementación 100% funcional del plan de empresa: búsqueda inteligente
+Implementación del plan de empresa: búsqueda inteligente
 trilingüe (ES/FR/EN), matching bidireccional con condiciones obligatorias y
 generación y distribución automática de oportunidades comerciales.
 
@@ -33,6 +33,39 @@ ver **[docs/EXTERNAL_SERVICES_SETUP.md](docs/EXTERNAL_SERVICES_SETUP.md)**.
 - Compradores: `comprador2@vimarket.gq`…
 - Administración demo (aislada del entorno real): `admin@vimarket.gq` / `admin1234`
 
+## Despliegue Docker (API + worker)
+
+El repositorio incluye `Dockerfile`, `services/jobs-worker/Dockerfile`, `services/orama-search/Dockerfile` y `compose.yaml`. La imagen de API instala Tesseract y los diccionarios; Orama v3 y el worker pg-boss se ejecutan como servicios privados separados. Para desplegar:
+
+```bash
+cp .env.example .env
+# Edita .env: VIMARKET_DATABASE_URL, VIMARKET_INTERNAL_TOKEN,
+# VIMARKET_ADMIN_EMAIL y VIMARKET_ADMIN_PASSWORD son necesarios.
+docker compose up --build -d
+docker compose ps
+curl http://localhost:8000/api/health
+```
+
+Usa una base PostgreSQL real (por ejemplo, Supabase) y la misma `VIMARKET_DATABASE_URL` en API y worker. Genera un token interno largo y aleatorio; nunca lo publiques ni lo reutilices como contraseña de usuario. El healthcheck no marca la API como lista si se selecciona pg-boss sin PostgreSQL o falta el token. Orama y el worker esperan a que sus dependencias estén listas. Orama no publica ningún puerto al exterior; API y servicios internos se comunican por la red privada de Compose.
+
+## Privacidad y consentimiento de oportunidades
+
+La recepción y distribución de oportunidades comerciales es **opt-in**: las cuentas nuevas empiezan con `consent_opportunities = false`. Confirmar una necesidad no activa ese permiso. El usuario lo activa o revoca desde `POST /api/auth/consent`; el motor de demandas comprueba el consentimiento vigente antes de avisar a vendedores referentes. La migración de despliegue reinicia todos los consentimientos anteriores a false: el sistema heredado no permite distinguir con fiabilidad una autorización expresa del valor por defecto. Cada usuario puede volver a activarlo voluntariamente.
+
+## Planes y límites comerciales aprobados
+
+`Sin Tienda` es una modalidad de publicación, no una suscripción: 2 fotos por publicación, 4 publicaciones activas y 3 nuevas por semana. Las Tiendas se contratan con estos planes:
+
+| Plan | Mensual | Anual | Tiendas | Promociones gratuitas/semana |
+|---|---:|---:|---:|---:|
+| Gratis | 0 FCFA | 0 FCFA | 1 | 0 |
+| Básico | 1.000 FCFA | 10.000 FCFA | 1 | 0 |
+| Profesional | 2.500 FCFA | 25.000 FCFA | 1 | 3 |
+| Premium | 5.000 FCFA | 50.000 FCFA | 2, mismo módulo | 5 |
+| Business | 10.000 FCFA | 150.000 FCFA | 2, mismo o distinto módulo | 15 |
+
+La promoción de pago cuesta 1.000 FCFA por publicación durante 7 días. La Inteligencia de Mercado se habilita por niveles: Profesional (Básica), Premium (Avanzada) y Business (Business).
+
 ## Pagos (Muni Dinero / banco — flujo manual semiautomático)
 1. El usuario solicita un plan o saldo → `POST /api/payments/request` (referencia única, estado `pendiente`).
 2. Paga por Muni Dinero o transferencia indicando la referencia.
@@ -41,13 +74,13 @@ ver **[docs/EXTERNAL_SERVICES_SETUP.md](docs/EXTERNAL_SERVICES_SETUP.md)**.
 
 ## Arquitectura
 
-- **Backend**: FastAPI + Pydantic, SQLite o PostgreSQL real (`VIMARKET_DATABASE_URL`) con esquema idéntico y transacciones atómicas (`db.atomic()`, claims con rowcount). Migraciones VERSIONADAS en la tabla `migrations`: se aplican una sola vez, en la MISMA transacción que su transformación (una interrupción revierte todo; dos instancias simultáneas no duplican). APScheduler (motor de relaciones cada 10 min + ciclo diario 06:00 + refresco horario del índice + caducidad diaria de publicaciones, todo registrado en `job_runs`). pgvector/HNSW en `db/postgres_schema.sql`.
+- **Backend**: FastAPI + Pydantic, SQLite o PostgreSQL real (`VIMARKET_DATABASE_URL`) con esquema idéntico y transacciones atómicas (`db.atomic()`, claims con rowcount). Migraciones VERSIONADAS en la tabla `migrations`: se aplican una sola vez, en la MISMA transacción que su transformación (una interrupción revierte todo; dos instancias simultáneas no duplican). Programador único por entorno: pg-boss en PostgreSQL/producción y APScheduler en desarrollo SQLite; no se ejecutan ambos sobre la misma base. pgvector/HNSW en `db/postgres_schema.sql`.
 - **Búsqueda coordinada**: Whoosh BM25F + filtro inteligente local + Orama v3 (fallback si el servicio Node no responde) + motor semántico con CUATRO estrategias vectoriales (Identidad, Características e Intención de 512 dimensiones cada una + Combinado de 1.536 por concatenación; sin padding ni truncado, dimensiones incompatibles = error visible) fusionadas por Reciprocal Rank Fusion. Corrección ortográfica (SymSpell), sinónimos trilingües (3 diccionarios + expresiones locales), autocompletado con productos sugeridos (tipo Amazon), precios y ubicaciones en lenguaje natural.
 - **Matching**: filtros obligatorios antes de puntuar (módulo, categoría, marca verificable, presupuesto min/max — una oferta sin precio no pasa un filtro de presupuesto —, ubicación por distancia Haversine, vehículo completo vs repuesto), umbral 0.55 y llamadas solo con ≥ 0.90 + teléfono verificado.
 - **Observabilidad**: `app/engine/observability.py` registra cada operación de motor (sync vectorial, búsquedas pgvector, indexación) distinguiendo éxito, sin resultados, servicio no disponible, error dimensional, de persistencia o de consulta; estado por fila (`embedding_state`) y reindexación selectiva de filas obsoletas (`stale_vector_rows()`).
-- **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Business 3/semana, Empresarial 10/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
+- **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Premium 3/semana, Business 10/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
 - **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP; "Sin Tienda" es una modalidad de publicación, no una suscripción (rechazada en `/api/payments/request`); los pagos calculan el importe desde el catálogo central y son idempotentes.
-- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Básica 1, Premium 2, Business 4 por semana; Empresarial pendiente de configuración comercial), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Profesional 3, Premium 5 y Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Decisiones de producto y visión comercial
@@ -60,20 +93,22 @@ Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercan
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
 - `static/` — PWA vanilla · `tests/` — 194 tests (pytest; SQLite: 185 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 193 passed + 1 skip)
-- `services/jobs-worker/worker.js` — worker pg-boss (Node) que consume las colas de automatizaciones y dispara los ciclos programados de los motores (ver abajo)
-- `run.py` — arranque local: API + APScheduler con los 12 trabajos periódicos, incluidos los tres ciclos de motores
+- `services/jobs-worker/worker.js` — worker pg-boss (Node), programador exclusivo de los trabajos cuando se usa PostgreSQL
+- `run.py` — arranque de la API; usa APScheduler en SQLite/local y lo desactiva automáticamente cuando el backend elegido es pg-boss
 
 ## Ciclos automáticos de los motores (PROMPT 2)
 
-Los tres ciclos están programados EN PARALELO en las dos infraestructuras existentes (sin segunda cola):
+Los tres ciclos tienen una única fuente de programación por entorno:
+- Con PostgreSQL, pg-boss es el programador principal y APScheduler queda desactivado automáticamente.
+- Con SQLite/local, APScheduler ejecuta los ciclos de desarrollo.
+- Para forzar el modo: `VIMARKET_JOBS_BACKEND=pg-boss` o `VIMARKET_JOBS_BACKEND=apscheduler`.
+- No despliegues dos programadores para la misma base de datos. Si PostgreSQL está activo, el worker pg-boss debe estar desplegado y conectado a la misma base de datos que la API.
 
-| Ciclo | APScheduler (`run.py`) | pg-boss (`worker.js`) | Endpoint interno | Función |
-|---|---|---|---|---|
-| `ciclo_eventos` | cada 60 s | cron `*/1 * * * *` | `POST /api/internal/jobs/eventos` | outbox: procesa eventos pendientes, reintenta y recupera dead-letter; búsqueda inversa oferta→demanda |
-| `ciclo_demanda` | cada 15 min | cron `*/15 * * * *` | `POST /api/internal/jobs/demanda` | reevalúa necesidades, detecta nuevas coincidencias/alternativas, caduca vencidas |
-| `ciclo_riesgos` | minuto 20 de cada hora | cron `20 * * * *` | `POST /api/internal/jobs/riesgos` | detectores preventivos + consolidación transversal de señales |
-
-Todos con `max_instances=1` y `coalesce=True` (dos instancias nunca ejecutan el mismo trabajo a la vez).
+| Ciclo | Frecuencia pg-boss | Endpoint interno | Función |
+|---|---|---|---|
+| `ciclo_eventos` | Cada minuto | `POST /api/internal/jobs/eventos` | Outbox, reintentos y búsqueda inversa oferta→demanda |
+| `ciclo_demanda` | Cada 15 minutos | `POST /api/internal/jobs/demanda` | Reevaluación de necesidades, alternativas y caducidad |
+| `ciclo_riesgos` | Minuto 20 de cada hora | `POST /api/internal/jobs/riesgos` | Detección preventiva y consolidación de riesgos |
 
 ### Variables del worker pg-boss
 
@@ -87,7 +122,7 @@ Los endpoints `/api/internal/jobs/*` rechazan con 403 cualquier petición sin el
 
 ### OCR de imágenes (moderación)
 
-El OCR usa Tesseract (binario del sistema) + phonenumbers y está limitado a la detección de NÚMEROS DE TELÉFONO. Instalación: `apt install tesseract-ocr` (o equivalente). Sin Tesseract, las subidas se marcan como "sin análisis" (nunca como revisadas) y se derivan a revisión; ningún otro análisis visual está permitido (ver `docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md` §7).
+El OCR usa Tesseract (binario del sistema) + phonenumbers y está limitado a la detección de NÚMEROS DE TELÉFONO. Instalación: `apt install tesseract-ocr` (o equivalente). En producción, sin Tesseract la subida devuelve 503 y no acepta la fotografía; en desarrollo se permite un modo degradado explícito que queda registrado como `sin_analisis`. Los casos dudosos aparecen en `/api/admin/image-moderations` y se resuelven mediante `/api/admin/image-moderations/{id}/revisar`, con auditoría de administrador y fecha. Ningún otro análisis visual está permitido (ver `docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md` §7).
 
 ## Visión integrada como funciones reales (PROMPT 1)
 

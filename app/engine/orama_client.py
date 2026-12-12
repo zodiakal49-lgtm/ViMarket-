@@ -31,16 +31,24 @@ def _headers() -> dict:
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
-def available() -> bool:
+def health() -> dict | None:
+    """Estado real del microservicio, incluido el tamaño del índice."""
     if not base_url():
-        return False
+        return None
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(f"{base_url()}/health", headers=_headers()),
                 timeout=_TIMEOUT) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return None
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else None
     except (urllib.error.URLError, OSError, ValueError):
-        return False
+        return None
+
+
+def available() -> bool:
+    return health() is not None
 
 
 def _post(path: str, payload: dict) -> dict | None:
@@ -94,6 +102,8 @@ def search(query: str, module: str | None = None, limit: int = 30) -> list[int]:
 
 def status() -> dict:
     configured = bool(base_url())
-    online = available() if configured else False
+    state = health() if configured else None
+    online = state is not None
     return {"configured": configured, "online": online,
+            "docs": int(state.get("docs", 0)) if state else None,
             "engine": "orama_v3_node" if online else "fallback_bm25_interno"}

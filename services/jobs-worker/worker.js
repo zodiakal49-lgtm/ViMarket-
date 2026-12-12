@@ -9,12 +9,12 @@
 //   VIMARKET_INTERNAL_TOKEN    Token Bearer para llamar a endpoints internos de la API
 //                              (OBLIGATORIO: si falta, el worker se detiene; los
 //                              endpoints internos jamas quedan abiertos)
-//   VIMARKET_API_URL           URL base de la API ViMarket (default http://127.0.0.1:8000)
+//   VIMARKET_API_URL           URL base de la API ViMarket (obligatoria en producción)
 //   VIMARKET_JOBS_POLL_SECONDS Intervalo de sondeo de colas (default 10)
 //
 // Trabajos que ejecuta (llamando a la API, que mantiene la logica de negocio):
-// Los cron coinciden EXACTAMENTE con los de APScheduler (run.py, PROMPT 2 §3):
-// una misma logica, dos disparadores, horarios identicos.
+// pg-boss es el unico programador en PostgreSQL/produccion. run.py desactiva
+// APScheduler automaticamente cuando el backend elegido es pg-boss.
 //   recordatorios_caducidad  -> POST /api/internal/jobs/recordatorios          (07:00)
 //   caducar_publicaciones    -> POST /api/internal/jobs/caducidad              (05:00)
 //   limpieza_huerfanos       -> POST /api/internal/jobs/limpieza_huerfanos     (04:30)
@@ -38,7 +38,23 @@ if (!DATABASE_URL) {
   process.exit(1);
 }
 
-const API_URL = (process.env.VIMARKET_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+const PRODUCTION = process.env.VIMARKET_ENV === 'production' || process.env.NODE_ENV === 'production';
+const API_URL_RAW = (process.env.VIMARKET_API_URL || '').trim();
+if (PRODUCTION && !API_URL_RAW) {
+  console.error('[jobs-worker] Falta VIMARKET_API_URL en producción: no se usará localhost como destino implícito.');
+  process.exit(1);
+}
+const API_URL = (API_URL_RAW || 'http://127.0.0.1:8000').replace(/\/$/, '');
+try {
+  const parsed = new URL(API_URL);
+  const internalHost = ['localhost', '127.0.0.1', 'api'].includes(parsed.hostname);
+  if (PRODUCTION && parsed.protocol !== 'https:' && !internalHost) {
+    throw new Error('VIMARKET_API_URL debe usar HTTPS salvo comunicación interna entre contenedores');
+  }
+} catch (err) {
+  console.error('[jobs-worker] VIMARKET_API_URL no es válida:', err.message);
+  process.exit(1);
+}
 const INTERNAL_TOKEN = (process.env.VIMARKET_INTERNAL_TOKEN || '').trim();
 const POLL_SECONDS = Number(process.env.VIMARKET_JOBS_POLL_SECONDS || 10);
 
@@ -51,8 +67,8 @@ if (!INTERNAL_TOKEN) {
 }
 
 const QUEUES = [
-  // Motores continuos (PROMPT 2): los tres ciclos estan PROGRAMADOS y son los
-  // mismos que APScheduler ejecuta en run.py (una unica logica, dos disparadores).
+  // Motores continuos: pg-boss es el programador exclusivo cuando PostgreSQL
+  // está activo; run.py no inicia APScheduler en ese mismo modo.
   { name: 'ciclo_eventos', endpoint: '/api/internal/jobs/eventos', cron: '*/1 * * * *' },
   { name: 'ciclo_demanda', endpoint: '/api/internal/jobs/demanda', cron: '*/15 * * * *' },
   { name: 'ciclo_riesgos', endpoint: '/api/internal/jobs/riesgos', cron: '20 * * * *' },

@@ -87,7 +87,7 @@ def distribution_cycle() -> dict:
 def index_refresh_cycle() -> dict:
     """Refresco de indices de busqueda (Whoosh y Orama si esta disponible)."""
     from app.core import _ensure_index
-    _ensure_index()
+    _ensure_index(force=True)
     return {"ok": True, "indices": "refrescados"}
 
 

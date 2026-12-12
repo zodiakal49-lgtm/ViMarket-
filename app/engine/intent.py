@@ -18,6 +18,7 @@ rechazar) se registra como etiqueta de aprendizaje (§7.5).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 
 NIVEL_BUSQUEDA = "busqueda"
 NIVEL_INTERES = "interes"
@@ -64,6 +65,21 @@ def classify_user_intent(events: list[dict], user_id: int,
     dias = {_t.date() if (_t := _parse_ts(e.get("ts"))) else None for e in mios} - {None}
     senales: list[dict] = []
 
+    # Consultas originales para PREFILL de la confirmación humana. No crean
+    # una necesidad ni un lead; solo conservan lo que el usuario buscó.
+    consultas = []
+    for evento in busquedas:
+        meta = evento.get("meta") or {}
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except (json.JSONDecodeError, ValueError):
+                meta = {}
+        consulta = str(meta.get("query") or "").strip() if isinstance(meta, dict) else ""
+        if consulta and consulta.casefold() not in {q.casefold() for q in consultas}:
+            consultas.append(consulta[:180])
+    consultas = consultas[:5]
+
     # Demanda confirmada: únicamente necesidad formal del usuario
     if necesidades:
         mods = sorted({e["module"] for e in necesidades})
@@ -87,6 +103,8 @@ def classify_user_intent(events: list[dict], user_id: int,
     cat_busquedas, n_busq = _dominante(busquedas)
     cat_interaccion, n_inter = _dominante(interacciones)
     module = (busquedas or interacciones or acciones or mios)[0].get("module")
+    # Una acción en otro módulo no demuestra intención sobre lo que se buscó.
+    acciones_modulo = [e for e in acciones if e.get("module") == module]
 
     interes = False
     if n_busq >= BUSQUEDAS_INTERES and len(dias) > DIAS_DISTINTOS:
@@ -111,10 +129,13 @@ def classify_user_intent(events: list[dict], user_id: int,
                     "summary": "Actividad de consulta sin señales suficientes de interés."}
         return None
 
+    if consultas:
+        senales.append({"tipo": "consultas_recientes", "consultas": consultas})
+
     # Intención: interés CONVERGENTE con acción explícita de acercamiento
-    if acciones:
+    if acciones_modulo:
         senales.append({"tipo": "accion_explicita_de_acercamiento",
-                        "acciones": sorted({e.get("event_type") for e in acciones})})
+                        "acciones": sorted({e.get("event_type") for e in acciones_modulo})})
         # reforzamiento: vuelve repetidamente a la misma publicación
         por_publicacion: dict[tuple, int] = {}
         for e in interacciones:
@@ -123,7 +144,7 @@ def classify_user_intent(events: list[dict], user_id: int,
         repetidas = [k for k, v in por_publicacion.items() if v >= VISTAS_MISMA_PUBLICACION]
         if repetidas:
             senales.append({"tipo": "revisita_misma_publicacion", "veces": len(repetidas)})
-        conf = min(0.9, 0.55 + 0.1 * len(acciones) + (0.1 if repetidas else 0.0))
+        conf = min(0.9, 0.55 + 0.1 * len(acciones_modulo) + (0.1 if repetidas else 0.0))
         return {"module": module, "category": cat_busquedas or cat_interaccion,
                 "level": NIVEL_INTENCION, "confidence": round(conf, 2),
                 "signals": senales,

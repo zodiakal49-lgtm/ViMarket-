@@ -1,0 +1,16 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+__pycache__
+*.py[cod]
+*.db
+*.sqlite*
+.venv
+venv
+node_modules
+services/jobs-worker/node_modules
+.pytest_cache
+.mypy_cache
+.ruff_cache

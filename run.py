@@ -56,10 +56,32 @@ def scheduled_jobs():
     ]
 
 
+def jobs_backend():
+    """Selecciona un solo programador. En producción exige PostgreSQL + pg-boss;
+    SQLite/APScheduler queda reservado al desarrollo local."""
+    configured = os.environ.get("VIMARKET_JOBS_BACKEND", "").strip().lower()
+    production = os.environ.get("VIMARKET_ENV", "").strip().lower() == "production"
+    if production:
+        if db.backend() != "postgres":
+            raise RuntimeError("Producción requiere VIMARKET_DATABASE_URL (PostgreSQL); SQLite no está permitido.")
+        if configured and configured != "pg-boss":
+            raise RuntimeError("En producción VIMARKET_JOBS_BACKEND debe ser pg-boss.")
+        return "pg-boss"
+    if configured:
+        if configured not in ("pg-boss", "apscheduler"):
+            raise RuntimeError("VIMARKET_JOBS_BACKEND debe ser pg-boss o apscheduler")
+        if configured == "pg-boss" and db.backend() != "postgres":
+            raise RuntimeError("pg-boss requiere VIMARKET_DATABASE_URL (PostgreSQL).")
+        return configured
+    return "pg-boss" if db.backend() == "postgres" else "apscheduler"
+
+
 def start_scheduler():
-    """Motor de relaciones trabajando sin parar (documento Objetivo 3: 'trabaja
-    constantemente y todos los d\u00edas... no para hasta que el comprador tenga su
-    producto y el vendedor su cliente')."""
+    """APScheduler solo funciona cuando es el backend elegido; nunca compite
+    con pg-boss sobre la misma base de datos."""
+    if jobs_backend() != "apscheduler":
+        print("[jobs] APScheduler desactivado: pg-boss es el programador principal.")
+        return None
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
     except Exception:
@@ -110,10 +132,14 @@ def main():
     if "--seed-only" in sys.argv:
         return
     if "--no-scheduler" not in sys.argv:
+        backend_jobs = jobs_backend()
         sched = start_scheduler()
-        if sched:
-            print("Motores continuos activos: eventos (60 s), demanda (15 min), "
-                  "riesgos (hora en punto :20), relaciones (10 min) y ciclo diario 06:00 Africa/Malabo.")
+        if backend_jobs == "pg-boss":
+            print("Programación delegada a pg-boss. Despliega services/jobs-worker con "
+                  "VIMARKET_DATABASE_URL, VIMARKET_API_URL y VIMARKET_INTERNAL_TOKEN.")
+        elif sched:
+            print("APScheduler activo para desarrollo/local: eventos (60 s), demanda (15 min), "
+                  "riesgos (minuto :20), relaciones (10 min) y ciclo diario 06:00 Africa/Malabo.")
     import uvicorn
     from app.main import app
     host = os.environ.get("VIMARKET_HOST", "127.0.0.1")
