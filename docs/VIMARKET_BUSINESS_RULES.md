@@ -88,8 +88,10 @@ servicios de ViMarket.
 
 ### Reglas aprobadas
 
-- Se concede un saldo de bienvenida de **50.000 FCFA** a cada usuario que active
-  por primera vez un plan de Tienda elegible.
+- Se concede un saldo de bienvenida de **50.000 FCFA** asociado a los planes de
+  Tienda. La concesión corresponde a todos los planes indicados; la frecuencia
+  exacta de concesión (por cuenta, por tienda o por contratación) queda pendiente
+  de confirmación y no debe suponerse.
 - Es aplicable a todos los planes de Tienda: Básica, Premium, Business y
   Empresarial.
 - El saldo se utiliza para pagar herramientas o prestaciones de ViMarket que
@@ -102,9 +104,8 @@ servicios de ViMarket.
   no se renueva automáticamente.
 - El saldo de bienvenida es independiente de las promociones gratuitas
   semanales incluidas en cada plan.
-- La concesión debe registrarse con fecha de activación, fecha de caducidad,
-  importe inicial, saldo consumido y saldo restante, para permitir trazabilidad
-  y evitar concesiones duplicadas o reinicios indebidos.
+- Cada concesión debe registrarse con fecha de activación, fecha de caducidad,
+  importe inicial, saldo consumido y saldo restante, para permitir trazabilidad.
 
 ### Detalles pendientes de definición
 
@@ -113,8 +114,8 @@ caducidad está APROBADA. Antes de implementar el monedero deben concretarse,
 sin inventar reglas:
 
 - La lista exacta de herramientas y prestaciones que aceptarán el saldo.
-- Si el beneficio se concede una sola vez por cuenta o si existen excepciones
-  comerciales autorizadas.
+- La frecuencia exacta de concesión: por cuenta, por tienda o por contratación,
+  y las excepciones comerciales autorizadas.
 - El orden de consumo cuando coincidan saldo de bienvenida, saldo comprado u
   otros créditos.
 - El tratamiento de reembolsos, cancelaciones, errores de cobro y operaciones
