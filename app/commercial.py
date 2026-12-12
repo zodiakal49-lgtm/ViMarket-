@@ -1112,11 +1112,19 @@ def admin_metrics(request: Request):
         return int(r["c"]) if r and r.get("c") is not None else 0
 
     # --- Búsqueda: consultas sin resultados (meta results = 0)
+    # se cuenta en Python: meta llega ya parseado (dict) en ambos backends y así
+    # evitamos por completo los LIKE con % que psycopg2 interpreta como placeholders
     busquedas = _c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'search'")
-    esc = "%%" if db.backend() == "postgres" else "%"
-    sin_resultados = _c(
-        "SELECT COUNT(*) AS c FROM events WHERE event_type = 'search' "
-        f"AND (meta LIKE '{esc}\"results\": 0%' OR meta LIKE '{esc}\"results\":0%')")
+    sin_resultados = 0
+    for r in db.query("SELECT meta FROM events WHERE event_type = 'search'"):
+        meta = r.get("meta") if isinstance(r, dict) else None
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except (json.JSONDecodeError, ValueError):
+                meta = {}
+        if isinstance(meta, dict) and meta.get("results") == 0:
+            sin_resultados += 1
 
     # --- Oportunidades: aceptación (claimed frente a descartadas)
     opps_claimed = _c("SELECT COUNT(*) AS c FROM opportunities WHERE claimed = 1")
