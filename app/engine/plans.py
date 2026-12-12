@@ -1,7 +1,7 @@
 """Aplicación de límites del catálogo oficial (PROMPT MAESTRO, sección 3).
 
 Modalidad de publicación: Sin Tienda. Planes de Tienda: Gratis, Básico,
-Profesional, Premium y Business. Los límites de Sin Tienda se aplican cuando
+Pro, Premium y Business. Los límites de Sin Tienda se aplican cuando
 la publicación no pertenece a una Tienda.
 """
 from __future__ import annotations
@@ -14,15 +14,11 @@ from .catalog import PLANS, SIN_TIENDA, PROMOTION_PRICE, PROMOTION_DAYS
 # Zona horaria oficial: Guinea Ecuatorial (Africa/Malabo, UTC+1 todo el año).
 MALABO_TZ = timezone(timedelta(hours=1))
 
-PLAN_MIGRATION = {
-    "basica": "gratis",
-    "premium": "profesional",
-    "empresarial": "business",
-}
+PLAN_MIGRATION = dict(catalog.LEGACY_PLAN_ALIASES)
 
 
 def get_plan(plan_key: str) -> dict:
-    return PLANS.get(plan_key, SIN_TIENDA)
+    return PLANS.get(catalog.canonical_plan_key(plan_key), SIN_TIENDA)
 
 
 def effective_limits(user: dict, has_shop: bool) -> dict:

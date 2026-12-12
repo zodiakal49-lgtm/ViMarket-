@@ -2,7 +2,7 @@
 Todos los precios en FCFA. Fuente única de verdad de planes, límites y tarifas.
 
 Modalidad de publicación: Sin Tienda (no es suscripción) y planes de Tienda:
-Gratis, Básico, Profesional, Premium y Business.
+Gratis, Básico, Pro, Premium y Business.
 """
 import os
 
@@ -23,15 +23,14 @@ SIN_TIENDA = {
     "is_mode": True,
 }
 
-# Catálogo comercial aprobado: los precios son FCFA y las cuotas promocionales
-# no se infieren del nombre del plan. Los límites editoriales conservan los
-# topes que ya estaban implementados para cada nivel funcional.
+# Catálogo comercial vigente de ViMarket. Precios y límites acordados el
+# 23-11-2026. No se reutilizan topes de catálogos anteriores.
 PLANS = {
     "sin_tienda": dict(SIN_TIENDA),
     "gratis": {
         "name": "Gratis",
         "price_monthly": 0, "price_annual": 0,
-        "photos_per_listing": 2, "active_listings": 8, "new_listings_per_week": 5,
+        "photos_per_listing": 1, "active_listings": 3, "new_listings_per_week": 6,
         "shops": 1, "shop_same_module_only": True,
         "promotions_free_per_week": 0, "market_intelligence": None,
         "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
@@ -39,38 +38,48 @@ PLANS = {
     "basico": {
         "name": "Básico",
         "price_monthly": 1000, "price_annual": 10000,
-        "photos_per_listing": 2, "active_listings": 8, "new_listings_per_week": 5,
+        "photos_per_listing": 3, "active_listings": 10, "new_listings_per_week": 10,
         "shops": 1, "shop_same_module_only": True,
         "promotions_free_per_week": 0, "market_intelligence": None,
         "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
     },
-    "profesional": {
-        "name": "Profesional",
+    "pro": {
+        "name": "Pro",
         "price_monthly": 2500, "price_annual": 25000,
-        "photos_per_listing": 5, "active_listings": 30, "new_listings_per_week": 15,
+        "photos_per_listing": 8, "active_listings": 25, "new_listings_per_week": 20,
         "shops": 1, "shop_same_module_only": True,
         "promotions_free_per_week": 3, "market_intelligence": "basica",
-        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
+        "auto_publications_per_week": 3, "auto_substitutions_per_week": 3,
     },
     "premium": {
         "name": "Premium",
         "price_monthly": 5000, "price_annual": 50000,
-        "photos_per_listing": 8, "active_listings": 50, "new_listings_per_week": 25,
+        "photos_per_listing": 10, "active_listings": 35, "new_listings_per_week": 30,
         "shops": 2, "shop_same_module_only": True, "shops_max_per_module": 2,
         "promotions_free_per_week": 5, "market_intelligence": "avanzada",
-        "auto_publications_per_week": 3, "auto_substitutions_per_week": 3,
+        "auto_publications_per_week": 5, "auto_substitutions_per_week": 5,
     },
     "business": {
         "name": "Business",
-        "price_monthly": 10000, "price_annual": 150000,
-        "photos_per_listing": 20, "active_listings": None, "new_listings_per_week": None,
+        "price_monthly": 15000, "price_annual": 150000,
+        "photos_per_listing": 15, "active_listings": 50, "new_listings_per_week": 50,
         "shops": 2, "shop_same_module_only": False, "shops_max_per_module": 2,
         "promotions_free_per_week": 15, "market_intelligence": "business",
-        "auto_publications_per_week": 10, "auto_substitutions_per_week": 10,
+        "auto_publications_per_week": 15, "auto_substitutions_per_week": 15,
     },
 }
 
-PLAN_ORDER = ["sin_tienda", "gratis", "basico", "profesional", "premium", "business"]
+PLAN_ORDER = ["sin_tienda", "gratis", "basico", "pro", "premium", "business"]
+
+LEGACY_PLAN_ALIASES = {
+    "profesional": "pro",
+    "basica": "gratis",
+    "empresarial": "business",
+}
+
+def canonical_plan_key(plan_key: str) -> str:
+    key = str(plan_key or "").strip().lower()
+    return LEGACY_PLAN_ALIASES.get(key, key)
 
 # Cuotas diarias de "Buscar con IA" por módulo (documento sección 4, Objetivo 1)
 AI_SEARCH_DAILY_QUOTA = {
@@ -209,7 +218,7 @@ LEAD_CAMPAIGN_PACKAGES = {
 }
 
 # Niveles de Inteligencia de Mercado: Básica, Avanzada y Business.
-# Asignación: Profesional->Básica, Premium->Avanzada, Business->Business.
+# Asignación: Pro->Básica, Premium->Avanzada, Business->Business.
 INTELLIGENCE_LEVELS = ["basica", "avanzada", "business"]
 
 # Compatibilidad mínima para habilitar llamadas (documento: Objetivo 2)

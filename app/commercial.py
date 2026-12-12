@@ -1024,7 +1024,7 @@ def kpis():
             "SELECT COUNT(*) AS c FROM events WHERE event_type = 'click' AND target_type = 'request_offers'"),
         "contactos_iniciados": c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'contact'"),
         "campanas_contratadas": c("SELECT COUNT(*) AS c FROM campaigns"),
-        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('basico','profesional','premium','business')"),
+        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('basico','pro','premium','business')"),
         "ingresos_por_fuente": {
             "suscripciones": -c(
                 "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",

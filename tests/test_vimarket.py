@@ -139,9 +139,9 @@ def test_catalogo_planes_aprobado():
     mensual = {k: v["price_monthly"] for k, v in catalog.PLANS.items()}
     anual = {k: v["price_annual"] for k, v in catalog.PLANS.items()}
     assert mensual == {"sin_tienda": 0, "gratis": 0, "basico": 1000,
-                       "profesional": 2500, "premium": 5000, "business": 10000}
+                       "pro": 2500, "premium": 5000, "business": 15000}
     assert anual == {"sin_tienda": 0, "gratis": 0, "basico": 10000,
-                     "profesional": 25000, "premium": 50000, "business": 150000}
+                     "pro": 25000, "premium": 50000, "business": 150000}
     assert catalog.SPONSORED_POSITIONS == {"q1_p1": 3000, "q1_p2": 2000, "q2_p1": 2000, "q2_p2": 1000}
     assert catalog.BANNER_PRICES == {"inicio": 2000, "modulo": 1000}
     assert catalog.PROMOTION_PRICE == 1000 and catalog.PROMOTION_DAYS == 7
@@ -250,8 +250,8 @@ def test_api_privacidad_y_llamadas():
 
 def test_api_monetizacion_y_home():
     h = _headers("monet@x.gq")
-    # Catálogo aprobado: Profesional incluye 3 promociones gratuitas semanales
-    assert client.post("/api/subscription", json={"plan": "profesional", "period": "mensual"}, headers=h).json()["ok"]
+    # Catálogo vigente: Pro incluye 3 promociones gratuitas semanales
+    assert client.post("/api/subscription", json={"plan": "pro", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Monet", "module": "compra_venta"}, headers=h).json()["ok"]
     r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
                     "price": 5000, "city": "Bata", "brand": "Genérica", "condition": "Nuevo",
@@ -267,11 +267,11 @@ def test_api_monetizacion_y_home():
     assert set(home.keys()) >= {"recent", "promoted", "sponsored", "banners", "open_needs", "quick_access", "module_counts"}
     kpis = client.get("/api/kpis").json()
     assert kpis["usuarios_registrados"] > 0 and "ingresos_por_fuente" in kpis
-    # Inteligencia: Profesional habilita el nivel Básica (catálogo aprobado)
+    # Inteligencia: Pro habilita el nivel Básica (catálogo aprobado)
     # Inteligencia: Tienda Básica no incluye panel; Premium habilita el nivel Básica
     assert client.get("/api/intelligence", headers=h).json()["available"] is True
     h2 = _headers("intel@x.gq")
-    assert client.post("/api/subscription", json={"plan": "profesional", "period": "mensual"}, headers=h2).json()["ok"]
+    assert client.post("/api/subscription", json={"plan": "pro", "period": "mensual"}, headers=h2).json()["ok"]
     r_int = client.get("/api/intelligence", headers=h2).json()
     assert r_int["available"] is True and r_int["nivel"] == "basica"
     # Seguimiento de oportunidades: solo nivel Empresarial
@@ -518,17 +518,27 @@ def test_compatibilidad_no_supera_filtros_obligatorios():
 def test_catalogo_planes_reglas_aprobadas():
     p = catalog.PLANS
     assert (p["basico"]["price_monthly"], p["basico"]["price_annual"]) == (1000, 10000)
-    assert (p["profesional"]["price_monthly"], p["profesional"]["price_annual"]) == (2500, 25000)
+    assert (p["pro"]["price_monthly"], p["pro"]["price_annual"]) == (2500, 25000)
     assert (p["premium"]["price_monthly"], p["premium"]["price_annual"]) == (5000, 50000)
-    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (10000, 150000)
+    assert (p["business"]["price_monthly"], p["business"]["price_annual"]) == (15000, 150000)
     assert p["sin_tienda"]["new_listings_per_week"] == 3 and p["sin_tienda"]["active_listings"] == 4
-    assert p["gratis"]["new_listings_per_week"] == 5 and p["gratis"]["active_listings"] == 8
-    assert p["profesional"]["promotions_free_per_week"] == 3
+    assert p["gratis"]["photos_per_listing"] == 1
+    assert p["gratis"]["new_listings_per_week"] == 6 and p["gratis"]["active_listings"] == 3
+    assert p["basico"]["photos_per_listing"] == 3
+    assert p["basico"]["new_listings_per_week"] == 10 and p["basico"]["active_listings"] == 10
+    assert p["pro"]["photos_per_listing"] == 8
+    assert p["pro"]["new_listings_per_week"] == 20 and p["pro"]["active_listings"] == 25
+    assert p["premium"]["photos_per_listing"] == 10
+    assert p["premium"]["new_listings_per_week"] == 30 and p["premium"]["active_listings"] == 35
+    assert p["business"]["photos_per_listing"] == 15
+    assert p["business"]["new_listings_per_week"] == 50 and p["business"]["active_listings"] == 50
+    assert [p[k]["auto_publications_per_week"] for k in ("gratis", "basico", "pro", "premium", "business")] == [0, 0, 3, 5, 15]
+    assert p["pro"]["promotions_free_per_week"] == 3
     assert p["premium"]["promotions_free_per_week"] == 5
     assert p["business"]["promotions_free_per_week"] == 15
     assert p["premium"]["shops"] == 2 and p["premium"]["shop_same_module_only"] is True
     assert p["business"]["shops"] == 2 and p["business"]["shop_same_module_only"] is False
-    assert p["profesional"]["market_intelligence"] == "basica"
+    assert p["pro"]["market_intelligence"] == "basica"
     assert p["premium"]["market_intelligence"] == "avanzada"
     assert p["business"]["market_intelligence"] == "business"
     assert catalog.INTELLIGENCE_LEVELS == ["basica", "avanzada", "business"]

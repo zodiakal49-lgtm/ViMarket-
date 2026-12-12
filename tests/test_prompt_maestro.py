@@ -218,7 +218,7 @@ def test_inteligencia_gating_backend_por_niveles():
     r = client.get("/api/intelligence", headers=h_sin).json()
     assert r["available"] is False and r["nivel"] is None
     h_pre = _headers("int_pre@x.gq")
-    assert client.post("/api/subscription", json={"plan": "profesional", "period": "mensual"}, headers=h_pre).json()["ok"]
+    assert client.post("/api/subscription", json={"plan": "pro", "period": "mensual"}, headers=h_pre).json()["ok"]
     r_pre = client.get("/api/intelligence", headers=h_pre).json()
     assert r_pre["nivel"] == "basica" and "rendimiento_publicaciones" in r_pre
     assert "panel_consolidado" not in r_pre
@@ -261,7 +261,7 @@ def test_migracion_planes_sin_perder_datos():
     mapping = db._pg_plan_migration if hasattr(db, "_pg_plan_migration") else None
     if mapping is None:
         from app.db import SCHEMA
-    old_plans = {"basica": "gratis", "premium": "profesional", "empresarial": "business"}
+    old_plans = {"basica": "gratis", "premium": "pro", "empresarial": "business"}
     for old, new in old_plans.items():
         assert new in catalog.PLAN_ORDER
 

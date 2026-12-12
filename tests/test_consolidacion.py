@@ -128,13 +128,13 @@ def test_pago_duplicado_idempotente():
     pid = db.execute(
         "INSERT INTO payment_requests (reference, user_id, kind, plan, period, amount, "
         "status, created_at) VALUES (?,?,?,?,?,?, 'pendiente', ?)",
-        (ref, uid, "suscripcion", "profesional", "mensual", 2500, db.now_iso()))
+        (ref, uid, "suscripcion", "pro", "mensual", 2500, db.now_iso()))
     r1 = client.post(f"/api/admin/payments/{pid}/confirm", headers=ah)
     assert r1.status_code == 200, r1.text
     r2 = client.post(f"/api/admin/payments/{pid}/confirm", headers=ah)
     assert r2.status_code == 400  # idempotente: nunca doble activación
     row = db.query_one("SELECT plan FROM users WHERE email = ?", (email,))
-    assert row["plan"] == "profesional"
+    assert row["plan"] == "pro"
     txs = db.query_one("SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? "
                        "AND amount = 0", (uid,))["c"]
     assert txs == 1
@@ -482,17 +482,19 @@ def test_sustitucion_concurrencia_claim():
 
 
 def test_cuotas_automatizacion_por_plan():
-    """Cuotas independientes por plan (con Tienda): Business 10/semana, Premium 3/semana; Profesional y Sin Tienda: 0 (sin automatizaciones)."""
+    """Cuotas semanales vigentes: Pro 3, Premium 5 y Business 15."""
     from app.engine import plans
     base = {"plan": "business", "id": 1}
-    assert plans.check_automation_quota(base, "publicaciones", 0, has_shop=True)["limit"] == 10
-    assert plans.check_automation_quota(base, "sustituciones", 0, has_shop=True)["limit"] == 10
-    assert plans.check_automation_quota(base, "publicaciones", 10, has_shop=True)["allowed"] is False
+    assert plans.check_automation_quota(base, "publicaciones", 0, has_shop=True)["limit"] == 15
+    assert plans.check_automation_quota(base, "sustituciones", 0, has_shop=True)["limit"] == 15
+    assert plans.check_automation_quota(base, "publicaciones", 15, has_shop=True)["allowed"] is False
     ent = dict(base, plan="premium")
-    assert plans.check_automation_quota(ent, "publicaciones", 0, has_shop=True)["limit"] == 3
-    assert plans.check_automation_quota(ent, "sustituciones", 2, has_shop=True)["allowed"] is True
-    assert plans.check_automation_quota(ent, "sustituciones", 3, has_shop=True)["allowed"] is False
-    for p in ("profesional", "basico", "gratis", "sin_tienda"):
+    assert plans.check_automation_quota(ent, "publicaciones", 0, has_shop=True)["limit"] == 5
+    assert plans.check_automation_quota(ent, "sustituciones", 4, has_shop=True)["allowed"] is True
+    assert plans.check_automation_quota(ent, "sustituciones", 5, has_shop=True)["allowed"] is False
+    pro = dict(base, plan="pro")
+    assert plans.check_automation_quota(pro, "publicaciones", 0, has_shop=True)["limit"] == 3
+    for p in ("basico", "gratis", "sin_tienda"):
         u = dict(base, plan=p)
         assert plans.check_automation_quota(u, "publicaciones", 0, has_shop=True)["limit"] == 0
 
@@ -509,7 +511,35 @@ def test_migracion_catalogo_comercial_aprobado_2026():
         cuentas[email] = {"old": plan}
     db.execute("DELETE FROM migrations WHERE name = ?", (db.MIGRATION_PLAN_CATALOG_APPROVED,))
     assert db.migrate_approved_plans_once() is True
-    expected = {"basica": "gratis", "premium": "profesional", "empresarial": "business"}
+    expected = {"basica": "gratis", "premium": "premium", "empresarial": "business"}
     for email, values in cuentas.items():
         assert db.query_one("SELECT plan FROM users WHERE email = ?", (email,))["plan"] == expected[values["old"]]
     assert db.migrate_approved_plans_once() is False
+
+
+def test_migracion_catalogo_vigente_v4_y_solicitudes_pendientes():
+    """El catálogo nuevo normaliza Pro y recalcula solo pagos pendientes."""
+    cuentas = []
+    for suffix, old_plan in (("pro", "profesional"), ("gratis", "basica"), ("business", "empresarial")):
+        email = f"catalogo_v4_{suffix}@x.gq"
+        reg = client.post("/api/auth/register", json={
+            "email": email, "password": "secret1", "name": suffix, "city": "Bata"})
+        assert reg.status_code == 200
+        uid = db.query_one("SELECT id FROM users WHERE email = ?", (email,))["id"]
+        db.execute("UPDATE users SET plan = ? WHERE id = ?", (old_plan, uid))
+        ref = f"V4-{suffix}-{uid}"
+        amount = 2500 if suffix == "pro" else (10000 if suffix == "business" else 0)
+        pid = db.execute(
+            "INSERT INTO payment_requests (reference, user_id, kind, plan, period, amount, status, created_at) "
+            "VALUES (?,?,?,?,?,?,'pendiente',?)",
+            (ref, uid, "suscripcion", old_plan, "mensual", amount, db.now_iso()))
+        cuentas.append((uid, old_plan, pid))
+    db.execute("DELETE FROM migrations WHERE name = ?", (db.MIGRATION_CURRENT_PLAN_CATALOG,))
+    assert db.migrate_current_plan_catalog_once() is True
+    expected = {"profesional": "pro", "basica": "gratis", "empresarial": "business"}
+    for uid, old_plan, pid in cuentas:
+        assert db.query_one("SELECT plan FROM users WHERE id = ?", (uid,))["plan"] == expected[old_plan]
+        pay = db.query_one("SELECT plan, amount FROM payment_requests WHERE id = ?", (pid,))
+        assert pay["plan"] == expected[old_plan]
+        assert pay["amount"] == {"pro": 2500, "gratis": 0, "business": 15000}[expected[old_plan]]
+    assert db.migrate_current_plan_catalog_once() is False

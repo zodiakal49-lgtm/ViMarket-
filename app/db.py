@@ -695,19 +695,21 @@ def _init_postgres() -> None:
         conn.close()
     migrate_old_plans_once()
     migrate_approved_plans_once()
+    migrate_current_plan_catalog_once()
     migrate_opportunities_consent_once()
 
 
 MIGRATION_PLAN_CATALOG = "v1_catalogo_planes_2025"
 MIGRATION_PLAN_CATALOG_APPROVED = "v2_catalogo_planes_aprobado_2026"
+MIGRATION_CURRENT_PLAN_CATALOG = "v4_catalogo_planes_vigente_2026"
 MIGRATION_OPPORTUNITIES_CONSENT = "v3_consent_oportunidades_optin_2026"
 
 
 def migrate_old_plans_once() -> bool:
     """Migración VERSIONADA, ATÓMICA y de una sola ejecución: sustituye los
     planes del catálogo ANTIGUO por el catálogo oficial (PROMPT MAESTRO)
-    preservando datos: gratis->sin_tienda, basico->basica, profesional->premium,
-    premium->business, business->empresarial.
+    preservando la identidad comercial actual: gratis->sin_tienda,
+    profesional->pro; Básico, Premium y Business conservan su identidad.
 
     El registro en `migrations` y la transformación de planes se ejecutan en la
     MISMA transacción: si el proceso se interrumpe a mitad, todo se revierte y
@@ -733,10 +735,10 @@ def migrate_old_plans_once() -> bool:
                 (MIGRATION_PLAN_CATALOG, now_iso()))
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'gratis' THEN 'sin_tienda'
-                WHEN 'basico' THEN 'basica'
-                WHEN 'profesional' THEN 'premium'
-                WHEN 'premium' THEN 'business'
-                WHEN 'business' THEN 'empresarial'
+                WHEN 'basico' THEN 'basico'
+                WHEN 'profesional' THEN 'pro'
+                WHEN 'premium' THEN 'premium'
+                WHEN 'business' THEN 'business'
                 ELSE plan END
                 WHERE plan IN ('gratis','basico','profesional','premium','business')""")
         return True
@@ -764,23 +766,20 @@ def migrate_approved_plans_once() -> bool:
                 (MIGRATION_PLAN_CATALOG_APPROVED, now_iso()))
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'basica' THEN 'gratis'
-                WHEN 'premium' THEN 'profesional'
                 WHEN 'empresarial' THEN 'business'
                 ELSE plan END
-                WHERE plan IN ('basica','premium','empresarial')""")
+                WHERE plan IN ('basica','empresarial')""")
             conn.execute("""UPDATE payment_requests SET
                 amount = CASE plan
                     WHEN 'basica' THEN 0
-                    WHEN 'premium' THEN CASE WHEN period IN ('anual','annual') THEN 25000 ELSE 2500 END
-                    WHEN 'empresarial' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 10000 END
+                    WHEN 'empresarial' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 15000 END
                     ELSE amount END,
                 plan = CASE plan
                     WHEN 'basica' THEN 'gratis'
-                    WHEN 'premium' THEN 'profesional'
                     WHEN 'empresarial' THEN 'business'
                     ELSE plan END
                 WHERE status = 'pendiente'
-                  AND plan IN ('basica','premium','empresarial')""")
+                  AND plan IN ('basica','empresarial')""")
         return True
     except Exception as exc:
         msg = str(exc).upper()
@@ -788,6 +787,57 @@ def migrate_approved_plans_once() -> bool:
             return False
         raise
 
+
+
+def migrate_current_plan_catalog_once() -> bool:
+    """Migra el catálogo comercial sustituido al vigente, una sola vez.
+    Solo actualiza planes de usuario y solicitudes pendientes. Pagos confirmados
+    e historial financiero permanecen intactos."""
+    try:
+        with atomic() as conn:
+            already = conn.execute("SELECT 1 FROM migrations WHERE name = ?",
+                                   (MIGRATION_CURRENT_PLAN_CATALOG,)).fetchone()
+            if already:
+                return False
+            conn.execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                         (MIGRATION_CURRENT_PLAN_CATALOG, now_iso()))
+            # v2 pudo haber convertido cuentas Premium a la clave Profesional.
+            # Se conserva Premium cuando la última activación registrada dice
+            # Premium; las demás cuentas Profesional pasan a Pro.
+            conn.execute("""UPDATE users SET plan = CASE plan
+                WHEN 'profesional' THEN CASE WHEN EXISTS (
+                    SELECT 1 FROM transactions t
+                    WHERE t.user_id = users.id
+                      AND t.concept LIKE 'Suscripción%'
+                      AND lower(t.concept) LIKE '%premium%'
+                      AND t.id = (SELECT MAX(t2.id) FROM transactions t2
+                                  WHERE t2.user_id = users.id
+                                    AND t2.concept LIKE 'Suscripción%')
+                ) THEN 'premium' ELSE 'pro' END
+                WHEN 'basica' THEN 'gratis'
+                WHEN 'empresarial' THEN 'business'
+                ELSE plan END
+                WHERE plan IN ('profesional','basica','empresarial')""")
+            conn.execute("""UPDATE payment_requests SET
+                amount = CASE plan
+                    WHEN 'basica' THEN 0
+                    WHEN 'profesional' THEN CASE WHEN period IN ('anual','annual') THEN 25000 ELSE 2500 END
+                    WHEN 'empresarial' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 15000 END
+                    WHEN 'business' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 15000 END
+                    ELSE amount END,
+                plan = CASE plan
+                    WHEN 'basica' THEN 'gratis'
+                    WHEN 'profesional' THEN 'pro'
+                    WHEN 'empresarial' THEN 'business'
+                    ELSE plan END
+                WHERE status = 'pendiente'
+                  AND plan IN ('basica','profesional','empresarial','business')""")
+        return True
+    except Exception as exc:
+        msg = str(exc).upper()
+        if "UNIQUE" in msg or "DUPLICATE" in msg:
+            return False
+        raise
 
 
 def migrate_opportunities_consent_once() -> bool:
@@ -872,6 +922,7 @@ def init_db() -> None:
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)
     migrate_old_plans_once()
     migrate_approved_plans_once()
+    migrate_current_plan_catalog_once()
     migrate_opportunities_consent_once()
 
 

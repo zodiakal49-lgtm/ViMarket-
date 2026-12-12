@@ -52,19 +52,21 @@ Usa una base PostgreSQL real (por ejemplo, Supabase) y la misma `VIMARKET_DATABA
 
 La recepción y distribución de oportunidades comerciales es **opt-in**: las cuentas nuevas empiezan con `consent_opportunities = false`. Confirmar una necesidad no activa ese permiso. El usuario lo activa o revoca desde `POST /api/auth/consent`; el motor de demandas comprueba el consentimiento vigente antes de avisar a vendedores referentes. La migración de despliegue reinicia todos los consentimientos anteriores a false: el sistema heredado no permite distinguir con fiabilidad una autorización expresa del valor por defecto. Cada usuario puede volver a activarlo voluntariamente.
 
-## Planes y límites comerciales aprobados
+## Catálogo comercial vigente
 
-`Sin Tienda` es una modalidad de publicación, no una suscripción: 2 fotos por publicación, 4 publicaciones activas y 3 nuevas por semana. Las Tiendas se contratan con estos planes:
+La fuente única de verdad es `app/engine/catalog.py`. `Sin Tienda` es una modalidad de publicación, no una suscripción: 2 fotos por publicación, 4 publicaciones activas y 3 nuevas por semana.
 
-| Plan | Mensual | Anual | Tiendas | Promociones gratuitas/semana |
-|---|---:|---:|---:|---:|
-| Gratis | 0 FCFA | 0 FCFA | 1 | 0 |
-| Básico | 1.000 FCFA | 10.000 FCFA | 1 | 0 |
-| Profesional | 2.500 FCFA | 25.000 FCFA | 1 | 3 |
-| Premium | 5.000 FCFA | 50.000 FCFA | 2, mismo módulo | 5 |
-| Business | 10.000 FCFA | 150.000 FCFA | 2, mismo o distinto módulo | 15 |
+| Plan | Mensual (FCFA) | Anual (FCFA) | Fotos/publicación | Nuevas/semana | Activas | Tiendas |
+|---|---:|---:|---:|---:|---:|---|
+| Gratis | 0 | 0 | 1 | 6 | 3 | 1 |
+| Básico | 1.000 | 10.000 | 3 | 10 | 10 | 1 |
+| Pro | 2.500 | 25.000 | 8 | 20 | 25 | 1 |
+| Premium | 5.000 | 50.000 | 10 | 30 | 35 | 2, mismo módulo |
+| Business | 15.000 | 150.000 | 15 | 50 | 50 | 2, mismo o distinto módulo |
 
-La promoción de pago cuesta 1.000 FCFA por publicación durante 7 días. La Inteligencia de Mercado se habilita por niveles: Profesional (Básica), Premium (Avanzada) y Business (Business).
+Promociones gratuitas por semana: Gratis 0, Básico 0, Pro 3, Premium 5 y Business 15. Publicaciones programadas y sustituciones automáticas por semana: Gratis 0, Básico 0, Pro 3, Premium 5 y Business 15. Inteligencia de Mercado: Pro (Básica), Premium (Avanzada) y Business (Business). Premium permite dos Tiendas del mismo módulo; Business permite dos Tiendas del mismo o de distintos módulos, a elección del titular.
+
+La promoción de pago sigue costando 1.000 FCFA por publicación durante 7 días.
 
 ## Pagos (Muni Dinero / banco — flujo manual semiautomático)
 1. El usuario solicita un plan o saldo → `POST /api/payments/request` (referencia única, estado `pendiente`).
@@ -78,9 +80,9 @@ La promoción de pago cuesta 1.000 FCFA por publicación durante 7 días. La Int
 - **Búsqueda coordinada**: Whoosh BM25F + filtro inteligente local + Orama v3 (fallback si el servicio Node no responde) + motor semántico con CUATRO estrategias vectoriales (Identidad, Características e Intención de 512 dimensiones cada una + Combinado de 1.536 por concatenación; sin padding ni truncado, dimensiones incompatibles = error visible) fusionadas por Reciprocal Rank Fusion. Corrección ortográfica (SymSpell), sinónimos trilingües (3 diccionarios + expresiones locales), autocompletado con productos sugeridos (tipo Amazon), precios y ubicaciones en lenguaje natural.
 - **Matching**: filtros obligatorios antes de puntuar (módulo, categoría, marca verificable, presupuesto min/max — una oferta sin precio no pasa un filtro de presupuesto —, ubicación por distancia Haversine, vehículo completo vs repuesto), umbral 0.55 y llamadas solo con ≥ 0.90 + teléfono verificado.
 - **Observabilidad**: `app/engine/observability.py` registra cada operación de motor (sync vectorial, búsquedas pgvector, indexación) distinguiendo éxito, sin resultados, servicio no disponible, error dimensional, de persistencia o de consulta; estado por fila (`embedding_state`) y reindexación selectiva de filas obsoletas (`stale_vector_rows()`).
-- **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Premium 3/semana, Business 10/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
+- **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Pro 3/semana, Premium 5/semana, Business 15/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
 - **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP; "Sin Tienda" es una modalidad de publicación, no una suscripción (rechazada en `/api/payments/request`); los pagos calculan el importe desde el catálogo central y son idempotentes.
-- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Profesional 3, Premium 5 y Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Pro 3, Premium 5 y Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Decisiones de producto y visión comercial
