@@ -70,60 +70,76 @@ en FCFA.
   reinicio/cómputo que se defina para la implementación; este documento no
   inventa una hora o zona horaria de reinicio.
 
-## Saldo de bienvenida para todos los planes de Tienda
+## Promoción de conversión: Sin Tienda → Con Tienda
 
-**APROBADO** — Estrategia de captación y activación de vendedores.
+**APROBADO** — Incentivo para convertir usuarios Sin Tienda en propietarios de
+una Tienda y fomentar que prueben las herramientas comerciales de ViMarket.
 
-Todos los planes de Tienda —**Básica, Premium, Business y Empresarial**— reciben
-un saldo de bienvenida de **50.000 FCFA**. No es un beneficio exclusivo del
-plan Empresarial.
+### Cuándo debe aparecer la invitación
 
-### Objetivo comercial
+- El usuario está utilizando ViMarket en modalidad **Sin Tienda**.
+- Cuando intenta realizar una acción o utilizar una prestación y alcanza o
+  supera un límite de su modalidad Sin Tienda, ViMarket debe mostrarle una
+  invitación contextual para crear una Tienda.
+- No se debe limitar este aviso únicamente al intento de publicar. Debe poder
+  aparecer ante cualquier límite aplicable de Sin Tienda.
+- El mensaje debe explicar qué obtiene al pasar a Con Tienda, presentar los
+  planes disponibles y destacar la promoción de bienvenida de **50.000 FCFA**.
+- La invitación debe conducir al flujo de creación de Tienda y selección de un
+  plan.
 
-El saldo busca incentivar que los vendedores creen una Tienda en ViMarket y
-puedan probar las herramientas y prestaciones comerciales de la plataforma.
-La intención es que conozcan su utilidad mediante el uso real durante el primer
-mes y aumente la probabilidad de que continúen utilizando y contratando los
-servicios de ViMarket.
+### Incentivo promocional aprobado
 
-### Reglas aprobadas
-
-- Se concede un saldo de bienvenida de **50.000 FCFA** asociado a los planes de
-  Tienda. La concesión corresponde a todos los planes indicados; la frecuencia
-  exacta de concesión (por cuenta, por tienda o por contratación) queda pendiente
-  de confirmación y no debe suponerse.
-- Es aplicable a todos los planes de Tienda: Básica, Premium, Business y
-  Empresarial.
-- El saldo se utiliza para pagar herramientas o prestaciones de ViMarket que
-  admitan expresamente ese medio de pago. No equivale a dinero en efectivo ni
-  puede retirarse o transferirse a otra persona.
-- Su vigencia es de **un mes desde la fecha y hora de concesión**.
-- Al cumplirse ese mes, el saldo caduca automáticamente, tanto si no se ha usado
-  como si queda una parte sin gastar.
-- El saldo no utilizado no se conserva, no se acumula para el siguiente mes y
-  no se renueva automáticamente.
-- El saldo de bienvenida es independiente de las promociones gratuitas
+- Al crear una Tienda y elegir un plan de Tienda, el usuario recibe **50.000
+  FCFA gratis** como saldo promocional para probar y adquirir herramientas y
+  prestaciones de ViMarket que admitan expresamente ese saldo.
+- La promoción es válida para cualquiera de los cuatro planes: **Básica,
+  Premium, Business y Empresarial**. No es exclusiva del plan Empresarial.
+- El saldo promocional no es efectivo, no se puede retirar ni transferir a otra
+  persona.
+- El saldo tiene una vigencia de **un mes desde su concesión**.
+- Al cumplirse ese mes, caduca todo el saldo restante, incluso si no se ha
+  utilizado. No se conserva ni se acumula para el mes siguiente.
+- Este saldo promocional es independiente de las promociones gratuitas
   semanales incluidas en cada plan.
-- Cada concesión debe registrarse con fecha de activación, fecha de caducidad,
-  importe inicial, saldo consumido y saldo restante, para permitir trazabilidad.
+- No debe presentarse como una asignación mensual recurrente ni como una
+  cantidad de dinero que se entrega por el mero hecho de visualizar los planes:
+  la concesión está vinculada a crear la Tienda y elegir un plan.
 
-### Detalles pendientes de definición
+### Mensaje promocional orientativo
 
-La decisión sobre el importe, los planes beneficiarios, el objetivo y la
-caducidad está APROBADA. Antes de implementar el monedero deben concretarse,
-sin inventar reglas:
+> **¡Crea tu Tienda y recibe 50.000 FCFA GRATIS!**
+>
+> Elige el plan que mejor se adapte a tu negocio y utiliza tus 50.000 FCFA de
+> saldo promocional para probar y adquirir herramientas de ViMarket. ¡Aprovecha
+> el primer mes!
 
-- La lista exacta de herramientas y prestaciones que aceptarán el saldo.
-- La frecuencia exacta de concesión: por cuenta, por tienda o por contratación,
-  y las excepciones comerciales autorizadas.
-- El orden de consumo cuando coincidan saldo de bienvenida, saldo comprado u
-  otros créditos.
-- El tratamiento de reembolsos, cancelaciones, errores de cobro y operaciones
+El texto final puede adaptarse al espacio y al diseño de la interfaz, pero debe
+conservar el significado: crear una Tienda, elegir un plan y recibir 50.000 FCFA
+promocionales para utilizar herramientas de ViMarket.
+
+### Reglas de caducidad y control
+
+- La concesión debe registrarse con fecha y hora, importe inicial, saldo
+  consumido, saldo restante y fecha de caducidad.
+- La fecha de caducidad será un mes después de la concesión.
+- Al vencer, el saldo no utilizado debe expirar automáticamente.
+- La mecánica exacta de elegibilidad frente a cuentas que ya tuvieron una
+  Tienda, cancelaciones, reactivaciones o múltiples tiendas queda pendiente de
+  definición antes de implementar; no se deben inventar excepciones ni permitir
+  reinicios indebidos.
+
+### Detalles pendientes antes de implementar
+
+- Qué herramientas y prestaciones concretas aceptarán el saldo promocional.
+- Cómo se tratarán reembolsos, cancelaciones, errores de cobro y operaciones
   revertidas.
 - La presentación del saldo, su historial y los avisos de próxima caducidad.
 
-Estos detalles pendientes no alteran las reglas ya aprobadas ni autorizan a
-cambiar el importe o extender su vigencia.
+La estrategia, el importe de 50.000 FCFA, los cuatro planes beneficiarios, el
+momento de concesión tras crear la Tienda y elegir un plan, y la caducidad de un
+mes quedan **APROBADOS**. No se deben marcar como IMPLEMENTADOS hasta que el
+usuario lo autorice y el código esté realmente terminado y verificado.
 
 ## Modalidad Sin Tienda
 
