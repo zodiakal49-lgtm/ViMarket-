@@ -1048,6 +1048,126 @@ def kpis():
 
 
 # ---------------------------------------------------------------------------
+# §9.4-§9.5 Revisión administrativa de riesgos (motor transversal de seguridad)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/admin/risks")
+def admin_risks(request: Request, solo_pendientes: bool = True):
+    """Eventos de riesgo detectados preventivamente por el motor transversal
+    (duplicados, cuentas relacionadas, precios anómalos, creación masiva).
+    Ninguna acción grave se aplica sin pasar por aquí: revisión/apelación."""
+    require_admin(request)
+    if solo_pendientes:
+        rows = db.query("SELECT * FROM risk_events WHERE revisado = 0 ORDER BY score DESC, id DESC LIMIT 200")
+    else:
+        rows = db.query("SELECT * FROM risk_events ORDER BY id DESC LIMIT 200")
+    out = []
+    for r in rows:
+        d = dict(r)
+        if isinstance(d.get("senales"), str):
+            try:
+                d["senales"] = json.loads(d["senales"])
+            except (json.JSONDecodeError, ValueError):
+                pass
+        out.append(d)
+    return {"results": out}
+
+
+class RiskReview(BaseModel):
+    accion: str
+    resultado: str = ""
+
+
+@app.post("/api/admin/risks/{risk_id}/revisar")
+def admin_review_risk(risk_id: int, data: RiskReview, request: Request):
+    """Revisión administrativa de un evento de riesgo (§9.4): acción aplicada,
+    resultado de la revisión y auditoría (quién y cuándo). Acciones graduales
+    válidas: observacion, verificacion_adicional, limitacion_temporal,
+    suspension, descartado (falso positivo)."""
+    admin = require_admin(request)
+    validas = {"observacion", "verificacion_adicional", "limitacion_temporal", "suspension", "descartado"}
+    if data.accion not in validas:
+        raise HTTPException(400, f"Acción no válida. Usa una de: {', '.join(sorted(validas))}.")
+    n = db.execute_rowcount(
+        "UPDATE risk_events SET accion = ?, revisado = 1, resultado = ? WHERE id = ?",
+        (data.accion, f"{data.resultado} | por admin {admin['id']} el {db.now_iso()}", risk_id))
+    if n == 0:
+        raise HTTPException(404, "Evento de riesgo no encontrado.")
+    return {"ok": True, "id": risk_id, "accion": data.accion}
+
+
+# ---------------------------------------------------------------------------
+# §18 Métricas reales (solo datos medidos en la BD; nunca simuladas)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/admin/metrics")
+def admin_metrics(request: Request):
+    """Métricas de calidad de los motores a partir de DATOS REALES de eventos,
+    oportunidades, demandas y trabajos. Si una métrica no tiene observaciones
+    suficientes se devuelve None con su contador, jamás un número inventado."""
+    require_admin(request)
+
+    def _c(sql: str, params: tuple = ()) -> int:
+        r = db.query_one(sql, params)
+        return int(r["c"]) if r and r.get("c") is not None else 0
+
+    # --- Búsqueda: consultas sin resultados (meta results = 0)
+    busquedas = _c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'search'")
+    sin_resultados = _c(
+        "SELECT COUNT(*) AS c FROM events WHERE event_type = 'search' "
+        "AND (meta LIKE '%\"results\": 0%' OR meta LIKE '%\"results\":0%')")
+
+    # --- Oportunidades: aceptación (claimed frente a descartadas)
+    opps_claimed = _c("SELECT COUNT(*) AS c FROM opportunities WHERE claimed = 1")
+    opps_dismissed = _c("SELECT COUNT(*) AS c FROM opportunities WHERE dismissed = 1")
+    opps_total = _c("SELECT COUNT(*) AS c FROM opportunities")
+    aceptacion = round(opps_claimed / (opps_claimed + opps_dismissed), 4) if (opps_claimed + opps_dismissed) else None
+
+    # --- Intención: confirmaciones frente a rechazos de señales detectadas
+    dd_confirmadas = _c("SELECT COUNT(*) AS c FROM detected_demands WHERE feedback = 'confirmada'")
+    dd_rechazadas = _c("SELECT COUNT(*) AS c FROM detected_demands WHERE feedback = 'rechazada'")
+    dd_pendientes = _c("SELECT COUNT(*) AS c FROM detected_demands WHERE feedback IS NULL")
+
+    # --- Demandas: resolución por estado real de la máquina de estados
+    por_estado = {}
+    for r in db.query("SELECT demand_state AS estado, COUNT(*) AS c FROM needs GROUP BY demand_state"):
+        por_estado[r["estado"] or "(sin estado)"] = int(r["c"])
+
+    # --- Seguridad: señales detectadas y revisiones
+    riesgos_total = _c("SELECT COUNT(*) AS c FROM risk_events")
+    riesgos_revision = _c("SELECT COUNT(*) AS c FROM risk_events WHERE revisado = 0")
+    riesgos_falsos_positivos = _c("SELECT COUNT(*) AS c FROM risk_events WHERE accion = 'descartado'")
+
+    # --- Infraestructura: fallos de jobs
+    jobs_ok = _c("SELECT COUNT(*) AS c FROM job_runs WHERE ok = 1")
+    jobs_fallos = _c("SELECT COUNT(*) AS c FROM job_runs WHERE ok = 0")
+    eventos_pendientes = _c("SELECT COUNT(*) AS c FROM events WHERE processed = 0")
+    eventos_error = _c("SELECT COUNT(*) AS c FROM events WHERE processed = 2")
+
+    # --- Actividad por módulo
+    por_modulo = {r["module"]: int(r["c"])
+                  for r in db.query("SELECT module, COUNT(*) AS c FROM listings GROUP BY module")}
+
+    return {
+        "busqueda": {"consultas": busquedas, "sin_resultados": sin_resultados,
+                     "tasa_sin_resultados": round(sin_resultados / busquedas, 4) if busquedas else None},
+        "oportunidades": {"total": opps_total, "aceptadas": opps_claimed,
+                          "descartadas": opps_dismissed, "tasa_aceptacion": aceptacion},
+        "intencion": {"confirmadas": dd_confirmadas, "rechazadas": dd_rechazadas,
+                      "pendientes_de_feedback": dd_pendientes,
+                      "tasa_confirmacion": round(dd_confirmadas / (dd_confirmadas + dd_rechazadas), 4)
+                      if (dd_confirmadas + dd_rechazadas) else None},
+        "demandas": {"por_estado": por_estado},
+        "seguridad": {"eventos_detectados": riesgos_total, "pendientes_revision": riesgos_revision,
+                      "falsos_positivos_descartados": riesgos_falsos_positivos},
+        "infraestructura": {"jobs_ok": jobs_ok, "jobs_fallidos": jobs_fallos,
+                            "eventos_pendientes": eventos_pendientes, "eventos_en_error": eventos_error},
+        "actividad_por_modulo": por_modulo,
+        "nota": "Todas las métricas provienen de datos reales persistidos; None significa sin observaciones suficientes.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # PWA estática
 # ---------------------------------------------------------------------------
 

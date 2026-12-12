@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 import os
 
 from . import analytics_external, db, obs, ratelimit, sms, storage
-from .engine import ai_search, analytics, catalog, embedding_provider, matching, ml, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
+from .engine import ai_search, analytics, catalog, demand as demand_engine, embedding_provider, intent as intent_engine, matching, ml, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
@@ -199,6 +199,9 @@ def need_dict(n: dict) -> dict:
         "tags": n.get("tags", []), "complete_vehicle": bool(n.get("complete_vehicle")),
         "status": n.get("status", "activa"), "search_signals": n.get("search_signals", 0),
         "views": n.get("views", 0), "wanted_offers": n.get("wanted_offers", 3),
+        "demand_state": n.get("demand_state") or "pendiente_confirmacion",
+        "demand_version": n.get("demand_version", 1),
+        "expires_at": n.get("expires_at"),
         "created_at": n.get("created_at"),
     }
 
@@ -271,6 +274,7 @@ class NeedCreate(BaseModel):
     tags: list[str] = Field(default_factory=list)
     complete_vehicle: bool = False
     wanted_offers: int = 3
+    vigencia_dias: int | None = 30   # vigencia de la necesidad (§5.1); None = sin caducidad
 
 
 class NeedUpdate(BaseModel):
@@ -302,7 +306,13 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 async def upload_photo(request: Request, file: UploadFile = File(...)):
     """Subida de fotografías mediante el adaptador de almacenamiento (local o
     Cloudflare R2 si VIMARKET_STORAGE=r2). Máximo 5 MB; solo JPEG/PNG/WebP
-    verificados por magic bytes. Devuelve la URL para incluirla en `photos`."""
+    verificados por magic bytes. Devuelve la URL para incluirla en `photos`.
+
+    Moderación aprobada (§10): ÚNICAMENTE OCR local para detectar teléfonos
+    escritos en la imagen. Un teléfono válido y de confianza alta bloquea la
+    subida (400); los casos dudosos se guardan pero se devuelven con
+    `advertencia` para revisión; sin OCR disponible la subida pasa sin tocar
+    (modo degradado honesto: nunca se bloquea una foto válida)."""
     u = require_user(request)
     if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
@@ -311,14 +321,36 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
         raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
     if not any(data.startswith(m) and MAGIC_BYTES[m] == file.content_type for m in MAGIC_BYTES):
         raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
+    # OCR de teléfonos ANTES de guardar: lo bloqueado no se persiste.
+    from .engine import image_moderation as ocr_mod
+    mod = ocr_mod.analyze(data)
+    ocr_mod.record_moderation(u["id"], "", mod["decision"],
+                              {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
+                               "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", []),
+                               "n_patrones": len(mod["evidencia"].get("phones", []))},
+                              "tesseract" if mod["ocr_usado"] else "no-ocr")
+    if mod["decision"] == "bloqueada":
+        raise HTTPException(400, "La imagen contiene un número de teléfono. "
+                                 "Por normativa de ViMarket el contacto se realiza por chat interno, no en las fotografías.")
     try:
         stored = storage.save_image(data, ALLOWED_IMAGE_TYPES[file.content_type])
     except RuntimeError as e:
         raise HTTPException(503, str(e))
+    # Evidencia de la moderación asociada ya a la clave guardada
+    if mod["ocr_usado"]:
+        ocr_mod.record_moderation(u["id"], stored["key"], mod["decision"],
+                                  {"telefonos_validos": mod["evidencia"].get("telefonos_validos", []),
+                                   "telefonos_dudosos": mod["evidencia"].get("telefonos_dudosos", [])},
+                                  "tesseract")
     log_event(u["id"], "upload", "photo", None, None, None,
-              {"bytes": len(data), "backend": stored["backend"]})
-    return {"url": stored["url"], "key": stored["key"], "bytes": len(data),
-            "content_type": file.content_type, "backend": stored["backend"]}
+              {"bytes": len(data), "backend": stored["backend"],
+               "ocr": mod["decision"] if mod["ocr_usado"] else "no_disponible"})
+    out = {"url": stored["url"], "key": stored["key"], "bytes": len(data),
+           "content_type": file.content_type, "backend": stored["backend"]}
+    if mod["decision"] == "revisar":
+        out["advertencia"] = ("La imagen parece contener un número de teléfono. "
+                              "Ha quedado guardada para revisión; el contacto debe realizarse por chat interno.")
+    return out
 
 
 @app.delete("/api/uploads/{name}")
@@ -1300,6 +1332,90 @@ def _validate_budget(budget_min: float | None, budget_max: float | None) -> None
         raise HTTPException(400, "El precio mínimo no puede superar al precio máximo.")
 
 
+def _expires_at_from(vigencia_dias: int | None) -> str | None:
+    """Fecha de caducidad de la necesidad según su vigencia declarada (§5.1).
+    None = sin caducidad. Máximo razonable: 180 días."""
+    if vigencia_dias is None:
+        return None
+    dias = max(1, min(180, int(vigencia_dias)))
+    return (datetime.now(timezone.utc) + timedelta(days=dias)).isoformat()
+
+
+def _evaluar_demanda(need_row: dict) -> dict:
+    """Clasificación A/B/C de una necesidad frente al catálogo ACTIVO real
+    (§5.2). Si la búsqueda falla por un problema técnico, se devuelve
+    'fallo_tecnico' en lugar de fingir una inexistencia de ofertas."""
+    try:
+        rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
+        return demand_engine.evaluate_demand(need_dict(need_row),
+                                             [listing_dict(r) for r in rows])
+    except Exception:
+        return {"estado": "fallo_tecnico", "mensaje": "La evaluación de tu demanda no pudo completarse; se reintentará automáticamente.",
+                "coincidencias": [], "alternativas": [], "demanda_no_cubierta": False}
+
+
+def _demanda_no_cubierta_a_referentes(need_row: dict) -> int:
+    """§5.2 escenario C, paso 8: notifica a los vendedores REFERENTES de la
+    categoría que existe demanda no cubierta, con datos AGREGADOS y SIN datos
+    personales del comprador (ni identidad, ni contacto, ni señales privadas).
+    Idempotente por dedupe_key semanal. Devuelve nº de vendedores notificados."""
+    try:
+        rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
+        users = db.query("SELECT * FROM users")
+        users_by_id = {x["id"]: x for x in users}
+        referentes = demand_engine.referent_sellers(need_row["module"], need_row.get("category"),
+                                                    [listing_dict(r) for r in rows], users_by_id)
+        # Agrupación de demandas equivalentes confirmadas (más señal de mercado)
+        misma_cat = [dict(n) for n in db.query(
+            "SELECT * FROM needs WHERE module = ? AND status IN ('activa','confirmada')",
+            (need_row["module"],))
+            if (n.get("category") or None) == (need_row.get("category") or None)]
+        equivalentes = demand_engine.group_equivalent_needs(misma_cat)
+        grupo = next((g for g in equivalentes if need_row["id"] in g["need_ids"]), None)
+        semana = datetime.now(timezone.utc).isocalendar()
+        notificados = 0
+        for ref in referentes:
+            dedupe = f"dnc:{need_row['id']}:{ref['seller_id']}:{semana[0]}-W{semana[1]:02d}"
+            payload = {
+                "tipo": "demanda_no_cubierta",
+                "module": need_row["module"],
+                "category": need_row.get("category"),
+                "requisitos_generales": {
+                    "titulo_generico": (need_row.get("category") or need_row.get("module")),
+                    "presupuesto_max": bool(need_row.get("budget_max")),
+                    "ciudades": sorted({c for c in ([need_row.get("city")] if need_row.get("city") else []) if c}),
+                },
+                # DATOS AGREGADOS del grupo de demanda equivalente, sin identidad:
+                "compradores_confirmados": (grupo or {}).get("compradores_confirmados", 1),
+                "presupuestos_rango": {
+                    "min": min((grupo or {}).get("presupuestos", []) or [0]) or None,
+                    "max": max((grupo or {}).get("presupuestos", []) or [0]) or None,
+                },
+                "no_lleva_datos_personales": True,
+            }
+            insertada = False
+            if db.backend() == "postgres":
+                sql = ("INSERT INTO opportunities (seller_id, type, payload, distributed_at, dedupe_key) "
+                       "VALUES (?,?,?,?,?) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING")
+            else:
+                sql = ("INSERT OR IGNORE INTO opportunities (seller_id, type, payload, distributed_at, dedupe_key) "
+                       "VALUES (?,?,?,?,?)")
+            try:
+                insertada = db.execute_rowcount(sql, (ref["seller_id"], "demanda_no_cubierta",
+                                                      jd(payload), db.now_iso(), dedupe)) > 0
+            except Exception:
+                insertada = False
+            if insertada:
+                notify(ref["seller_id"], "demanda_no_cubierta",
+                       "Hay compradores buscando en tu categoría",
+                       f"Se detectó demanda sin oferta suficiente en «{need_row.get('category') or need_row['module']}» "
+                       f"(datos agregados, compradores: {payload['compradores_confirmados']}).")
+                notificados += 1
+        return notificados
+    except Exception:
+        return 0
+
+
 @app.post("/api/needs")
 def create_need(data: NeedCreate, request: Request):
     u = require_user(request)
@@ -1311,12 +1427,13 @@ def create_need(data: NeedCreate, request: Request):
     nid = db.execute(
         """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
                budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
-               wanted_offers, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               wanted_offers, demand_state, expires_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (u["id"], data.module, data.category, int(data.any_category), data.listing_type, data.title,
          data.description, data.budget_max, data.budget_min, data.city, int(data.any_city), data.brand,
          data.model, data.condition, jd(data.tags), int(data.complete_vehicle),
-         max(1, min(10, data.wanted_offers)), db.now_iso()),
+         max(1, min(10, data.wanted_offers)), "pendiente_confirmacion",
+         _expires_at_from(data.vigencia_dias), db.now_iso()),
     )
     log_event(u["id"], "need_created", "need", nid, data.module, data.category, {"title": data.title})
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
@@ -1331,8 +1448,12 @@ def create_need(data: NeedCreate, request: Request):
         notify(u["id"], "nueva_coincidencia", "Oferta compatible con tu necesidad",
                f"«{m.listing['title']}» — compatibilidad {int(m.score*100)}%")
     uncovered = opportunities.detect_uncovered_demand(need_dict(need), [listing_dict(r) for r in rows])
+    # Escenarios A/B/C (§5.2): resultado explicado para el comprador desde el
+    # primer momento, con estado de la máquina de estados de la demanda (§6.2).
+    resultado = _evaluar_demanda(need)
     return {"ok": True, "id": nid, "instant_matches": [m.to_dict() for m in matches],
-            "uncovered_demand": uncovered}
+            "uncovered_demand": uncovered, "resultado": resultado,
+            "demand_state": need_dict(need)["demand_state"]}
 
 
 @app.get("/api/needs")
@@ -1373,7 +1494,243 @@ def need_matches(need_id: int, request: Request):
         raise HTTPException(404, "Necesidad no encontrada.")
     rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
     matches = matching.match_need_to_listings(need_dict(need), [listing_dict(r) for r in rows], limit=10)
-    return {"results": [m.to_dict() for m in matches]}
+    return {"results": [m.to_dict() for m in matches],
+            "demand_state": need_dict(need)["demand_state"]}
+
+
+# ---------------------------------------------------------------- §6 DEMANDA CONFIRMADA: máquina de estados
+# Estados persistentes en needs.demand_state (§6.2): pendiente_confirmacion →
+# confirmada/en_busqueda → con_coincidencias | con_alternativas | no_resuelta →
+# pausada | cancelada | satisfecha | caducada. Los estados reflejan la situación
+# real; nunca son etiquetas decorativas.
+
+
+def _get_need_propio(need_id: int, u: dict) -> dict:
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    if not need or need["owner_id"] != u["id"]:
+        raise HTTPException(404, "Necesidad no encontrada.")
+    return need
+
+
+def _actualizar_estado_demanda(need_id: int, estado: str) -> None:
+    db.execute("UPDATE needs SET demand_state = ?, demand_updated_at = ? WHERE id = ?",
+               (estado, db.now_iso(), need_id))
+
+
+@app.get("/api/needs/{need_id}/resultado")
+def need_resultado(need_id: int, request: Request):
+    """Resultado A/B/C actual de la necesidad, con estado de la máquina (§6.2)."""
+    u = require_user(request)
+    need = _get_need_propio(need_id, u)
+    resultado = _evaluar_demanda(need)
+    # El estado persistido se sincroniza con la evaluación actual (salvo
+    # estados finales administrativos: pausada/cancelada/satisfecha/caducada).
+    estado_actual = need.get("demand_state") or "pendiente_confirmacion"
+    if estado_actual not in ("pausada", "cancelada", "satisfecha", "caducada"):
+        mapa = {"con_coincidencias": "con_coincidencias",
+                "con_alternativas": "con_alternativas",
+                "no_resuelta": "no_resuelta"}
+        nuevo = mapa.get(resultado["estado"], estado_actual)
+        if need.get("demand_confirmed_at") and nuevo == estado_actual and estado_actual == "confirmada":
+            nuevo = "en_busqueda"
+        if nuevo != estado_actual:
+            _actualizar_estado_demanda(need_id, nuevo)
+            estado_actual = nuevo
+    return {"id": need_id, "demand_state": estado_actual,
+            "demand_version": need.get("demand_version", 1),
+            "expires_at": need.get("expires_at"), "resultado": resultado}
+
+
+@app.post("/api/needs/{need_id}/confirmar")
+def confirm_need(need_id: int, request: Request):
+    """Confirmación de la demanda (§6.3): fija fecha/hora, versión, y guarda un
+    SNAPSHOT inmutable de las condiciones con las que se confirmó. Ejecuta la
+    evaluación A/B/C y fija el estado real. Si queda NO RESUELTA, activa el
+    escenario C: vendedores referentes informados con datos agregados."""
+    u = require_user(request)
+    need = _get_need_propio(need_id, u)
+    if (need.get("demand_state") or "") in ("cancelada", "satisfecha", "caducada"):
+        raise HTTPException(400, "Esta necesidad ya está cerrada; crea una nueva si la necesitas.")
+    snapshot = {
+        "titulo": need.get("title"), "module": need.get("module"), "category": need.get("category"),
+        "listing_type": need.get("listing_type"), "budget_min": need.get("budget_min"),
+        "budget_max": need.get("budget_max"), "city": need.get("city"), "any_city": bool(need.get("any_city")),
+        "brand": need.get("brand"), "model": need.get("model"), "condition": need.get("condition"),
+        "tags": need.get("tags"), "wanted_offers": need.get("wanted_offers"),
+        "expires_at": need.get("expires_at"),
+        "consentimientos": {"oportunidades": True},
+    }
+    db.execute(
+        "UPDATE needs SET demand_state = 'confirmada', demand_confirmed_at = ?, demand_snapshot = ?, demand_updated_at = ? WHERE id = ?",
+        (db.now_iso(), jd(snapshot), db.now_iso(), need_id))
+    log_event(u["id"], "need_confirmed", "need", need_id, need["module"], need["category"],
+              {"version": need.get("demand_version", 1)})
+    # Evaluación A/B/C al confirmar + estado real resultante
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    resultado = _evaluar_demanda(need)
+    if resultado["estado"] == "con_coincidencias":
+        _actualizar_estado_demanda(need_id, "con_coincidencias")
+    elif resultado["estado"] == "con_alternativas":
+        _actualizar_estado_demanda(need_id, "con_alternativas")
+    elif resultado["estado"] == "no_resuelta":
+        _actualizar_estado_demanda(need_id, "no_resuelta")
+        _demanda_no_cubierta_a_referentes(need)
+    else:
+        _actualizar_estado_demanda(need_id, "en_busqueda")
+    return {"ok": True, "id": need_id, "demand_state": db.query_one(
+        "SELECT demand_state FROM needs WHERE id = ?", (need_id,))["demand_state"],
+        "resultado": resultado}
+
+
+@app.post("/api/needs/{need_id}/pausar")
+def pause_need(need_id: int, request: Request):
+    """Pausa: deja de distribuirse y reevaluarse sin perder sus condiciones."""
+    u = require_user(request)
+    _get_need_propio(need_id, u)
+    _actualizar_estado_demanda(need_id, "pausada")
+    return {"ok": True, "id": need_id, "demand_state": "pausada"}
+
+
+@app.post("/api/needs/{need_id}/reactivar")
+def resume_need(need_id: int, request: Request):
+    """Reactiva una necesidad pausada (vuelve a evaluación real)."""
+    u = require_user(request)
+    need = _get_need_propio(need_id, u)
+    if (need.get("demand_state") or "") != "pausada":
+        raise HTTPException(400, "Solo puede reactivarse una necesidad pausada.")
+    resultado = _evaluar_demanda(need)
+    mapa = {"con_coincidencias": "con_coincidencias", "con_alternativas": "con_alternativas",
+            "no_resuelta": "no_resuelta"}
+    nuevo = mapa.get(resultado["estado"], "en_busqueda")
+    _actualizar_estado_demanda(need_id, nuevo)
+    return {"ok": True, "id": need_id, "demand_state": nuevo, "resultado": resultado}
+
+
+@app.post("/api/needs/{need_id}/cancelar")
+def cancel_need(need_id: int, request: Request):
+    u = require_user(request)
+    need = _get_need_propio(need_id, u)
+    _actualizar_estado_demanda(need_id, "cancelada")
+    log_event(u["id"], "need_cancelled", "need", need_id, need["module"], need["category"])
+    return {"ok": True, "id": need_id, "demand_state": "cancelada"}
+
+
+@app.post("/api/needs/{need_id}/satisfecha")
+def satisfy_need(need_id: int, request: Request):
+    """El comprador cierra su necesidad como satisfecha: etiqueta FIABLE de
+    aprendizaje para el sistema (§7.5)."""
+    u = require_user(request)
+    need = _get_need_propio(need_id, u)
+    _actualizar_estado_demanda(need_id, "satisfecha")
+    log_event(u["id"], "need_satisfied", "need", need_id, need["module"], need["category"])
+    return {"ok": True, "id": need_id, "demand_state": "satisfecha"}
+
+
+# ---------------------------------------------------------------- §7 DETECCIÓN DE INTENCIÓN
+# Determinista y explicable. NUNCA convierte una predicción en demanda:
+# la confirmación humana es obligatoria (§7.4) y su respuesta se registra
+# como etiqueta de aprendizaje (§7.5).
+
+
+def _detectar_demanda_intencionada(u: dict) -> dict | None:
+    """Clasifica la intención del usuario con sus eventos permitidos y persiste
+    (upsert idempotente) la demanda detectada en detected_demands. Privacidad:
+    detected_demands NO se expone a vendedores; solo alimentan métricas
+    agregadas y la confirmación AL PROPIO usuario."""
+    nivel = intent_engine.classify_user_intent(_all_events(), u["id"])
+    if not nivel:
+        return None
+    dedupe = f"dd:{u['id']}:{nivel['module']}:{nivel.get('category') or '(sin)'}"
+    previa = db.query_one("SELECT * FROM detected_demands WHERE dedupe_key = ?", (dedupe,))
+    signals_json = json.dumps(nivel["signals"], ensure_ascii=False)
+    if previa:
+        db.execute("UPDATE detected_demands SET level = ?, confidence = ?, signals = ?, summary = ?, updated_at = ? WHERE id = ?",
+                   (nivel["level"], nivel["confidence"], signals_json, nivel["summary"], db.now_iso(), previa["id"]))
+        nivel["id"] = previa["id"]
+        nivel["feedback"] = previa.get("feedback")
+    else:
+        nid = db.execute(
+            "INSERT INTO detected_demands (user_id, module, category, summary, level, confidence, signals, need_id, dedupe_key, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (u["id"], nivel["module"], nivel.get("category"), nivel["summary"], nivel["level"],
+             nivel["confidence"], signals_json, None, dedupe, db.now_iso(), db.now_iso()))
+        nivel["id"] = nid
+        nivel["feedback"] = None
+    nivel["pide_confirmacion"] = False
+    nivel["pregunta"] = None
+    if intent_engine.pide_confirmacion(nivel["level"], nivel["confidence"]) and nivel["feedback"] is None:
+        nivel["pide_confirmacion"] = True
+        nivel["pregunta"] = intent_engine.CONFIRMACION_PREGUNTA.format(
+            categoria=(nivel.get("category") or "productos de tu interés"),
+            modulo=nivel["module"])
+    return nivel
+
+
+@app.get("/api/intent/mi-estado")
+def intent_mi_estado(request: Request):
+    """Estado de intención del PROPIO usuario (§7.2-§7.4). Niveles: busqueda /
+    interes / intencion / demanda_confirmada. Solo con intención acreditada
+    (≥0.6) se ofrece la confirmación humana. Una búsqueda aislada JAMÁS genera
+    una demanda ni un lead: devuelve nivel 'busqueda' de baja confianza."""
+    u = require_user(request)
+    nivel = _detectar_demanda_intencionada(u)
+    if not nivel:
+        return {"level": None, "summary": "Sin actividad reciente suficiente para estimar intención.",
+                "signals": [], "pide_confirmacion": False}
+    return nivel
+
+
+@app.post("/api/intent/{detected_id}/confirmar")
+def intent_confirmar(detected_id: int, request: Request):
+    """El usuario CONFIRMA la necesidad detectada (§7.4): se crea una demanda
+    REAL (need) pre-estructurada desde las señales y se marca confirmada.
+    La confirmación es una etiqueta fiable de aprendizaje (§7.5)."""
+    u = require_user(request)
+    dd = db.query_one("SELECT * FROM detected_demands WHERE id = ?", (detected_id,))
+    if not dd or dd["user_id"] != u["id"]:
+        raise HTTPException(404, "Señal de intención no encontrada.")
+    if dd.get("feedback") == "rechazada":
+        raise HTTPException(400, "Esta señal fue rechazada por ti; ya no se ofrece.")
+    # Crear la necesidad estructurada desde la señal (sin inventar requisitos)
+    try:
+        signals = json.loads(dd.get("signals") or "[]")
+    except (json.JSONDecodeError, ValueError):
+        signals = []
+    categoria = dd.get("category")
+    titulo = (f"Interés en {categoria or dd['module']}")
+    nid = db.execute(
+        """INSERT INTO needs (owner_id, module, category, listing_type, title, description,
+               wanted_offers, demand_state, created_at)
+           VALUES (?,?,?,?,?,?,?, 'confirmada', ?)""",
+        (u["id"], dd["module"], categoria, "venta", titulo,
+         "Necesidad creada a partir de tu confirmación de interés.", 3, db.now_iso()))
+    db.execute("UPDATE detected_demands SET feedback = 'confirmada', need_id = ?, level = 'demanda_confirmada', updated_at = ? WHERE id = ?",
+               (nid, db.now_iso(), detected_id))
+    log_event(u["id"], "need_confirmed", "need", nid, dd["module"], categoria, {"origen": "intencion_confirmada"})
+    # Evaluación A/B/C inmediata de la nueva demanda confirmada
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
+    resultado = _evaluar_demanda(need)
+    if resultado["estado"] == "no_resuelta":
+        _actualizar_estado_demanda(nid, "no_resuelta")
+        _demanda_no_cubierta_a_referentes(need)
+    else:
+        _actualizar_estado_demanda(nid, "con_coincidencias" if resultado["estado"] == "con_coincidencias" else "con_alternativas")
+    return {"ok": True, "need_id": nid, "resultado": resultado}
+
+
+@app.post("/api/intent/{detected_id}/rechazar")
+def intent_rechazar(detected_id: int, request: Request):
+    """El usuario rechaza la sugerencia (§7.5): etiqueta FIABLE de aprendizaje.
+    No se vuelve a pedir confirmación de esta señal y NUNCA se presenta su
+    actividad como demanda real."""
+    u = require_user(request)
+    dd = db.query_one("SELECT * FROM detected_demands WHERE id = ?", (detected_id,))
+    if not dd or dd["user_id"] != u["id"]:
+        raise HTTPException(404, "Señal de intención no encontrada.")
+    db.execute("UPDATE detected_demands SET feedback = 'rechazada', updated_at = ? WHERE id = ?",
+               (db.now_iso(), detected_id))
+    log_event(u["id"], "intent_rechazada", "detected_demand", detected_id, dd["module"], dd.get("category"))
+    return {"ok": True, "id": detected_id, "feedback": "rechazada"}
 
 
 @app.patch("/api/needs/{need_id}")
@@ -1407,8 +1764,40 @@ def update_need(need_id: int, data: NeedUpdate, request: Request):
         raise HTTPException(400, "Nada que actualizar.")
     params.append(need_id)
     db.execute(f"UPDATE needs SET {', '.join(fields)} WHERE id = ?", tuple(params))
-    _sync_need_vectors(need_dict(db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))))
-    return {"ok": True, "id": need_id}
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
+    _sync_need_vectors(need_dict(need))
+    # §6.3: si la necesidad CONFIRMADA se modifica sustancialmente (título,
+    # categoría, marca, modelo, o presupuesto ±20%), su significado cambió:
+    # nueva versión y nueva confirmación antes de volver a distribuirse.
+    sustancial = False
+    if need.get("demand_confirmed_at"):
+        try:
+            snap = json.loads(need.get("demand_snapshot") or "{}")
+        except (json.JSONDecodeError, ValueError):
+            snap = {}
+        cambios = []
+        if data.title is not None and data.title != snap.get("titulo"):
+            cambios.append("titulo")
+        if data.category is not None and data.category != snap.get("category"):
+            cambios.append("categoria")
+        if data.city is not None and data.city != snap.get("city"):
+            cambios.append("ubicacion")
+        for campo, previo in (("budget_max", snap.get("budget_max")), ("budget_min", snap.get("budget_min"))):
+            nuevo = {"budget_max": data.budget_max, "budget_min": data.budget_min}[campo]
+            if nuevo is not None and previo:
+                if abs(nuevo - float(previo)) > 0.2 * abs(float(previo)):
+                    cambios.append(campo)
+        if cambios:
+            sustancial = True
+            db.execute("UPDATE needs SET demand_version = COALESCE(demand_version, 1) + 1, "
+                       "demand_state = 'pendiente_confirmacion', demand_confirmed_at = NULL, demand_updated_at = ? WHERE id = ?",
+                       (db.now_iso(), need_id))
+            notify(u["id"], "reconfirmacion",
+                   "Tu necesidad cambió sustancialmente",
+                   "Cambios: " + ", ".join(sorted(set(cambios))) + ". Confírmala de nuevo para seguir distribuyéndola.")
+    return {"ok": True, "id": need_id,
+            "cambio_sustancial": sustancial,
+            "demand_state": need_dict(need)["demand_state"] if not sustancial else "pendiente_confirmacion"}
 
 
 @app.delete("/api/needs/{need_id}")

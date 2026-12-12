@@ -250,6 +250,62 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     PRIMARY KEY (user_id, module, day)
 );
 
+-- Demanda detectada proactivamente (PROMPT 1 §7): niveles de comportamiento
+-- (busqueda/interes/intencion/demanda_confirmada) con confianza, procedencia
+-- de las senales y registro de aprendizaje (confirmacion/rechazo del usuario).
+-- NUNCA se expone a vendedores: solo agregados sin identidad.
+CREATE TABLE IF NOT EXISTS detected_demands (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    module TEXT NOT NULL,
+    category TEXT,
+    summary TEXT DEFAULT '',
+    level TEXT NOT NULL DEFAULT 'busqueda',
+    confidence REAL DEFAULT 0.0,
+    signals TEXT DEFAULT '[]',
+    feedback TEXT,
+    need_id INTEGER,
+    dedupe_key TEXT UNIQUE,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+-- Seguridad transversal (PROMPT 1 §9): senales de riesgo con puntuacion,
+-- motivo, version de reglas, accion gradual y revision administrativa.
+CREATE TABLE IF NOT EXISTS risk_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    tipo TEXT NOT NULL,
+    senales TEXT DEFAULT '[]',
+    score REAL DEFAULT 0.0,
+    motivo TEXT DEFAULT '',
+    version TEXT DEFAULT '',
+    accion TEXT DEFAULT 'observacion',
+    revisado INTEGER DEFAULT 0,
+    resultado TEXT,
+    dedupe_key TEXT UNIQUE,
+    created_at TEXT
+);
+
+-- Moderacion de imagenes: SOLO OCR de numeros de telefono (PROMPT 1 §10).
+CREATE TABLE IF NOT EXISTS image_moderations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    storage_key TEXT,
+    decision TEXT NOT NULL,
+    evidencia TEXT DEFAULT '{}',
+    engine TEXT DEFAULT '',
+    created_at TEXT
+);
+
+-- Estado del sistema (marca de agua de procesamiento de eventos, etc.):
+-- consumidores idempotentes y reanudables.
+CREATE TABLE IF NOT EXISTS system_state (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS job_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_name TEXT NOT NULL,
@@ -545,6 +601,70 @@ CREATE TABLE IF NOT EXISTS opportunity_tracking (
 );
 ALTER TABLE promotions ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'pagada';
 ALTER TABLE scheduled_publications ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+
+-- Demanda detectada proactivamente (PROMPT 1 §7): niveles, confianza,
+-- procedencia y registro de aprendizaje. Nunca se expone a vendedores.
+CREATE TABLE IF NOT EXISTS detected_demands (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    module TEXT NOT NULL,
+    category TEXT,
+    summary TEXT DEFAULT '',
+    level TEXT NOT NULL DEFAULT 'busqueda',
+    confidence REAL DEFAULT 0.0,
+    signals JSONB DEFAULT '[]',
+    feedback TEXT,
+    need_id BIGINT,
+    dedupe_key TEXT UNIQUE,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Seguridad transversal (PROMPT 1 §9): senales, puntuacion, accion gradual,
+-- version de reglas y revision administrativa.
+CREATE TABLE IF NOT EXISTS risk_events (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT,
+    tipo TEXT NOT NULL,
+    senales JSONB DEFAULT '[]',
+    score REAL DEFAULT 0.0,
+    motivo TEXT DEFAULT '',
+    version TEXT DEFAULT '',
+    accion TEXT DEFAULT 'observacion',
+    revisado INTEGER DEFAULT 0,
+    resultado TEXT,
+    dedupe_key TEXT UNIQUE,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Moderacion de imagenes: SOLO OCR de numeros de telefono (PROMPT 1 §10).
+CREATE TABLE IF NOT EXISTS image_moderations (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT,
+    storage_key TEXT,
+    decision TEXT NOT NULL,
+    evidencia JSONB DEFAULT '{}',
+    engine TEXT DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Estado del sistema: marca de agua del procesamiento de eventos (idempotencia).
+CREATE TABLE IF NOT EXISTS system_state (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Maquina de estados de la demanda (PROMPT 1 §6.2) y vigencia de necesidades
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_state TEXT DEFAULT 'pendiente_confirmacion';
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_confirmed_at TIMESTAMPTZ;
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_version INTEGER DEFAULT 1;
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_snapshot JSONB;
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_updated_at TIMESTAMPTZ;
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+-- Consumo idempotente de eventos (PROMPT 1 §13)
+ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
 """
 
 
@@ -639,6 +759,22 @@ def init_db() -> None:
         conn.execute("ALTER TABLE opportunities ADD COLUMN dedupe_key TEXT UNIQUE")
     if "dismissed" not in ocols:
         conn.execute("ALTER TABLE opportunities ADD COLUMN dismissed INTEGER DEFAULT 0")
+    # Maquina de estados de la demanda (PROMPT 1 §6.2) y vigencia de necesidades
+    ncols = {r[1] for r in conn.execute("PRAGMA table_info(needs)").fetchall()}
+    for col, ddl in (("demand_state", "TEXT DEFAULT 'pendiente_confirmacion'"),
+                     ("demand_confirmed_at", "TEXT"),
+                     ("demand_version", "INTEGER DEFAULT 1"),
+                     ("demand_snapshot", "TEXT"),
+                     ("demand_updated_at", "TEXT"),
+                     ("expires_at", "TEXT")):
+        if col not in ncols:
+            conn.execute(f"ALTER TABLE needs ADD COLUMN {col} {ddl}")
+    # Consumo idempotente de eventos (PROMPT 1 §13): marca de agua + errores
+    ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "processed" not in ecols:
+        conn.execute("ALTER TABLE events ADD COLUMN processed INTEGER DEFAULT 0")
+    if "process_error" not in ecols:
+        conn.execute("ALTER TABLE events ADD COLUMN process_error TEXT")
     conn.commit()
     conn.close()
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)

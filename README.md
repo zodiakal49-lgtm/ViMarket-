@@ -59,6 +59,21 @@ Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercan
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
-- `static/` — PWA vanilla · `tests/` — 149 tests (pytest; PostgreSQL real con pgserver)
+- `static/` — PWA vanilla · `tests/` — 171 tests (pytest; suite PostgreSQL real con pgserver: 179 passed)
+
+## Visión integrada como funciones reales (PROMPT 1)
+
+Los requisitos de `docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md` están IMPLEMENTADOS, conectados y probados:
+
+- **Escenarios A/B/C** (`app/engine/demand.py` + endpoints): coincidencias exactas explicadas; hasta 5 alternativas útiles que NUNCA incumplen condiciones innegociables y explican qué cumple/no cumple cada una; demanda no resuelta persistida y reevaluada de forma continua.
+- **Máquina de estados de la demanda** (§6): pendiente_confirmacion → confirmada (con snapshot inmutable de condiciones, versión y fecha) → con_coincidencias / con_alternativas / no_resuelta → pausada / cancelada / satisfecha / caducada. Un cambio sustancial (título, categoría, presupuesto ±20%) exige reconfirmación.
+- **Detección de intención** (`app/engine/intent.py`, §7): niveles busqueda → interes → intencion → demanda_confirmada, deterministas y explicables. Una búsqueda aislada JAMÁS es una demanda ni un lead. La confirmación humana crea una necesidad real; el rechazo se registra como etiqueta de aprendizaje.
+- **Vendedores referentes y demanda no cubierta** (§5.2-C): al confirmarse una demanda sin oferta, los vendedores referentes (señales verificables: activos, ventas, reputación) reciben la señal con datos AGREGADOS, sin identidad ni contacto del comprador.
+- **Motor transversal de seguridad** (`app/engine/risk.py`, §9): duplicados textuales (RapidFuzz), cuentas relacionadas (NetworkX sobre teléfonos verificados y contactos de Tienda), precios anómalos (mediana ×8/÷8) y creación masiva de cuentas. Puntuación gradual 0-100; una señal débil NUNCA sanciona; revisión y apelación por administración (`/api/admin/risks`).
+- **OCR de imágenes limitado a teléfonos** (`app/engine/image_moderation.py`, §10): tesseract + phonenumbers (región GQ) en local; teléfono válido de confianza alta bloquea la subida, caso dudoso deriva a revisión con advertencia, sin OCR disponible nunca se bloquea. Sin análisis visual de ningún otro tipo.
+- **Eventos idempotentes** (`app/jobs.py`, §13): la tabla `events` es el outbox persistente; consumo por marca de agua, dead-letter (`processed=2`) con recuperación al ciclo siguiente, consumidores idempotentes (dos entregas jamás duplican efectos).
+- **Ciclos de trabajo continuo**: `eventos` (búsqueda inversa oferta→demanda, señales de intención), `demanda` (reevaluación continua, caducidad por vigencia, aviso al comprador cuando su demanda se cubre) y `riesgos` (detectores preventivos).
+- **Métricas reales** (`/api/admin/metrics`, §18): solo datos medidos (búsquedas sin resultados, aceptación de oportunidades, confirmaciones vs rechazos de intención, demanda por estado, riesgos y revisiones, fallos de jobs); sin observaciones suficientes se devuelve None, nunca un número inventado.
+- **Índice Whoosh auto-reparable**: ante corrupción en disco se reconstruye desde la base de datos (fuente de verdad) y reintenta una vez; nunca se sustituye en silencio por un índice vacío.
 
 100% gratuito y local: sin servicios de pago obligatorios ni comisiones entre usuarios.

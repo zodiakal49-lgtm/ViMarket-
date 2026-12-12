@@ -27,6 +27,11 @@ scipy>=1.12             # matrices dispersas para el recomendador
 # Objetivo 1 — PostgreSQL real (adaptador de producción, pgvector + HNSW)
 psycopg2-binary>=2.9    # driver PostgreSQL usado por app/db.py cuando VIMARKET_DATABASE_URL está definida
 
+# Vision aprobada — moderacion de imagenes (UNICAMENTE OCR para detectar telefonos)
+pytesseract>=0.3.10     # OCR local (requiere binario tesseract-ocr en el sistema)
+pillow>=10.0            # decodificacion de imagenes para el OCR local
+phonenumbers>=8.13      # validacion de telefonos detectados (region GQ, sin API de pago)
+
 # Integraciones externas preparadas (requieren credenciales para activarse)
 boto3>=1.34             # adaptador Cloudflare R2 / S3 para fotografías (VIMARKET_STORAGE=r2)
 sentry-sdk>=2.0         # seguimiento de errores (solo con VIMARKET_SENTRY_DSN)

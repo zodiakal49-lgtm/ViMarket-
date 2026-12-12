@@ -430,7 +430,8 @@ async function uploadPhotos(input) {
       if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || ('Error ' + r.status)); }
       const data = await r.json();
       _uploadedPhotoURLs.push(data.url);
-      $('#photosPreview').innerHTML = 'Subidas: ' + _uploadedPhotoURLs.length + ' foto(s) ✓';
+      $('#photosPreview').innerHTML = 'Subidas: ' + _uploadedPhotoURLs.length + ' foto(s) ✓' +
+        (data.advertencia ? `<br><span class="muted">${esc(data.advertencia)}</span>` : '');
     } catch (e) { alert('No se pudo subir ' + f.name + ': ' + e.message); }
   }
   input.value = '';
@@ -528,10 +529,13 @@ async function viewNeeds() {
     ${mine.results.map(n => `<div class="panel">
       <b>${esc(n.title)}</b> <span class="tag">${state.catalog.modules[n.module]}</span> <span class="tag">${n.status}</span>
       <div class="muted">${n.city ? '📍 ' + esc(n.city) + ' · ' : ''}${n.budget_max ? 'hasta ' + fmt(n.budget_max) : ''} · ${n.wanted_offers} propuestas solicitadas</div>
+      <div class="muted">Estado: ${esc(n.demand_state || 'pendiente_confirmacion')}${n.expires_at ? ' · caduca ' + new Date(n.expires_at).toLocaleDateString() : ''}</div>
       <div class="row" style="margin-top:8px">
+        <button class="btn2" onclick="confirmNeed(${n.id})">Confirmar demanda</button>
         <button class="btn2" onclick="requestOffers(${n.id})">Solicitar ofertas</button>
         <button class="btn2 sec" onclick="needMatches(${n.id})">Ver coincidencias</button>
-        <button class="btn2 warn" onclick="closeNeed(${n.id})">Cerrar</button>
+        <button class="btn2 sec" onclick="satisfyNeed(${n.id})">Ya la tengo (satisfecha)</button>
+        <button class="btn2 warn" onclick="cancelNeed(${n.id})">Cancelar</button>
       </div></div>`).join('') || '<p class="muted">No tienes solicitudes todavía.</p>'}
     <h2>Notificaciones (${notif.unread} sin leer)</h2>
     ${notif.results.slice(0, 8).map(n => `<div class="panel" style="padding:10px 14px"><b>${esc(n.title)}</b> <span class="muted">${new Date(n.created_at).toLocaleString()}</span><br><span class="muted">${esc(n.body)}</span></div>`).join('')}
@@ -570,10 +574,26 @@ async function submitNeed() {
       complete_vehicle: $('#n_module').value === 'vehiculos',
     };
     const r = await api('/api/needs', { method: 'POST', body: JSON.stringify(body) });
-    const unc = r.uncovered_demand;
-    let msg = `Necesidad registrada. Coincidencias válidas inmediatas: ${r.instant_matches.length}.\n`;
-    msg += unc.uncovered ? `⚠️ Demanda no cubierta (${unc.compatible_offers} ofertas compatibles): el sistema generará oportunidades para vendedores.` : 'La demanda está razonablemente cubierta.';
-    alert(msg);
+    const res = r.resultado || {};
+    let html = `<h2>Necesidad registrada</h2><p class="muted">${esc(res.mensaje || '')}</p>`;
+    if (res.estado === 'con_coincidencias' && (res.coincidencias || []).length) {
+      html += `<h3>Ofertas compatibles</h3>` + res.coincidencias.map(o => matchCard(o)).join('');
+    } else if (res.estado === 'con_alternativas' && (res.alternativas || []).length) {
+      html += `<h3>Alternativas que podrían interesarte</h3>` + res.alternativas.map(a => {
+        const l = a.listing;
+        const no = (a.no_cumple || []).map(d => `✗ ${esc(d.requisito)}: ${esc(d.detalle)}`).join('<br>');
+        const si = (a.cumple || []).slice(0, 3).map(e => '✓ ' + esc(e.replace(/^\+/, ''))).join('<br>');
+        return `<div class="card" onclick="listingModal(${l.id})"><div class="body"><div class="title">${esc(l.title)}</div>
+          <div class="meta">${fmt(l.price)} · ${esc(l.city || '')}</div>
+          <div class="explain">${si}${si ? '<br>' : ''}${no}</div>
+          <div class="muted">${esc(a.por_que_util || '')}</div></div></div>`;
+      }).join('');
+    } else if (res.estado === 'no_resuelta') {
+      html += `<p class="muted">Tu demanda queda registrada y seguiremos buscándote ofertas; avisaremos a vendedores referentes de la categoría sin revelar tus datos.</p>`;
+    } else if (res.estado === 'fallo_tecnico') {
+      html += `<p class="muted">La evaluación se reintentará automáticamente; tu necesidad ya está registrada.</p>`;
+    }
+    openModal(html);
     viewNeeds();
   } catch (e) { err(e); }
 }
@@ -588,9 +608,25 @@ async function requestOffers(id) {
 
 async function needMatches(id) {
   try {
-    const r = await api(`/api/needs/${id}/matches`);
-    openModal(`<h2>Coincidencias válidas (Ver coincidencia)</h2>
-      ${r.results.length ? r.results.map(o => matchCard(o)).join('') : '<p class="muted">Sin coincidencias válidas todavía.</p>'}`);
+    const [r, res] = await Promise.all([
+      api(`/api/needs/${id}/matches`),
+      api(`/api/needs/${id}/resultado`).catch(() => null),
+    ]);
+    const est = res ? (res.resultado || {}) : {};
+    let html = `<h2>Coincidencias (Ver coincidencia)</h2>`;
+    if (est.mensaje) html += `<p class="muted">${esc(est.mensaje)}</p>`;
+    if (est.estado === 'con_alternativas' && (est.alternativas || []).length) {
+      html += `<h3>Alternativas útiles</h3>` + est.alternativas.map(a => {
+        const l = a.listing;
+        const no = (a.no_cumple || []).map(d => `✗ ${esc(d.requisito)}: ${esc(d.detalle)}`).join('<br>');
+        return `<div class="card" onclick="listingModal(${l.id})"><div class="body"><div class="title">${esc(l.title)}</div>
+          <div class="meta">${fmt(l.price)} · ${esc(l.city || '')}</div>
+          <div class="explain">${no}</div><div class="muted">${esc(a.por_que_util || '')}</div></div></div>`;
+      }).join('');
+    }
+    html += r.results.length ? r.results.map(o => matchCard(o)).join('')
+      : '<p class="muted">Sin coincidencias exactas todavía. Te avisaremos cuando aparezcan.</p>';
+    openModal(html);
   } catch (e) { err(e); }
 }
 
@@ -603,6 +639,20 @@ async function needModal(id) {
 }
 
 async function closeNeed(id) { await api('/api/needs/' + id, { method: 'DELETE' }); viewNeeds(); }
+async function confirmNeed(id) {
+  try {
+    const r = await api(`/api/needs/${id}/confirmar`, { method: 'POST' });
+    const est = r.resultado || {};
+    openModal(`<h2>Demanda confirmada</h2><p class="muted">${esc(est.mensaje || '')}</p>` +
+      (est.estado === 'con_alternativas' && (est.alternativas || []).length
+        ? est.alternativas.map(a => `<div class="card"><div class="body"><b>${esc(a.listing.title)}</b>
+            <div class="explain">${(a.no_cumple || []).map(d => `✗ ${esc(d.requisito)}: ${esc(d.detalle)}`).join('<br>')}</div></div></div>`).join('')
+        : ''));
+    viewNeeds();
+  } catch (e) { err(e); }
+}
+async function cancelNeed(id) { try { await api(`/api/needs/${id}/cancelar`, { method: 'POST' }); viewNeeds(); } catch (e) { err(e); } }
+async function satisfyNeed(id) { try { await api(`/api/needs/${id}/satisfecha`, { method: 'POST' }); viewNeeds(); } catch (e) { err(e); } }
 
 /* ---------- Chat (5.5) ---------- */
 async function viewChat() {

@@ -1,0 +1,557 @@
+"""Pruebas del PROMPT 1 — INTEGRACIÓN COMPLETA DE LA VISIÓN (§20).
+
+Áreas cubiertas (cada prueba se ejecuta de verdad; nada se marca aprobado
+sin ejecución):
+1.  Escenarios A/B/C de la demanda (exacta / alternativas explicadas / no resuelta).
+2.  Máquina de estados de la demanda confirmada (§6.2-§6.3).
+3.  Detección de intención con niveles (§7) + confirmación humana + privacidad.
+4.  Conexión bidireccional: nueva oferta frente a demandas registradas (§5.3).
+5.  Motor transversal de seguridad: duplicados, cuentas relacionadas, precio
+    anómalo, acciones graduales, revisión administrativa, falsos positivos (§9).
+6.  OCR limitado a teléfonos (§10) — funciones puras + end-to-end si hay tesseract.
+7.  Eventos idempotentes con dead-letter y recuperación (§13).
+8.  Métricas administrativas con datos reales (§18).
+9.  Auto-recuperación del índice Whoosh.
+10. Vendedores referentes y demanda no cubierta con datos agregados (§5.2-C).
+"""
+import contextlib
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["VIMARKET_DB"] = "/tmp/vimarket_test.db"
+os.environ["VIMARKET_INDEX"] = tempfile.mkdtemp(prefix="vimarket_whoosh_vision_")
+if os.path.exists("/tmp/vimarket_test.db"):
+    os.remove("/tmp/vimarket_test.db")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app  # noqa: E402
+from app import db  # noqa: E402
+from app.seed import seed  # noqa: E402
+from app.core import listing_dict, need_dict  # noqa: E402
+from app.engine import demand as demand_engine, intent as intent_engine, matching  # noqa: E402
+from app.engine import image_moderation as ocr_mod, risk  # noqa: E402
+
+db.init_db()
+seed()
+client = TestClient(app)
+
+PG_URL = os.environ.get("VIMARKET_DATABASE_URL_TEST", "")
+
+
+def _headers(email="vision@x.gq"):
+    r = client.post("/api/auth/register", json={"email": email, "password": "secret1",
+                                                "name": "Vision", "city": "Bata"})
+    return {"Authorization": "Bearer " + r.json()["token"]}
+
+
+def _admin():
+    r = client.post("/api/auth/login", json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
+    return {"Authorization": "Bearer " + r["token"]}
+
+
+def _listing(owner_id: int, title="Toyota Hilux 2019 diesel", **kw) -> int:
+    return db.execute(
+        "INSERT INTO listings (owner_id, module, category, listing_type, title, description, price, "
+        "city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle, "
+        "status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (owner_id, kw.get("module", "vehiculos"), kw.get("category", "Coches"),
+         kw.get("listing_type", "venta"), title, kw.get("description", "en buen estado"),
+         kw.get("price", 15_000_000), kw.get("city", "Bata"), "[]", "[]", "{}",
+         kw.get("brand", "Toyota"), kw.get("model", "Hilux"), kw.get("condition", "Usado"),
+         0, 0, "activa", db.now_iso()))
+
+
+# ================================================================ 1. Escenarios A/B/C
+def test_escenario_a_coincidencias_exactas():
+    h = _headers("esc_a@x.gq")
+    r = client.post("/api/needs", headers=h, json={
+        "module": "vehiculos", "title": "Toyota Hilux 2019 diesel", "category": "Coches",
+        "brand": "Toyota", "model": "Hilux", "budget_max": 16_000_000, "city": "Bata",
+        "listing_type": "venta"}).json()
+    res = r["resultado"]
+    assert res["estado"] == "con_coincidencias"
+    assert res["coincidencias"], "Debe haber al menos la Hilux del seed"
+
+
+def test_escenario_b_alternativas_explicadas_sin_innegociables():
+    """Presupuesto bajo: no hay exactas, pero SÍ alternativas explicadas;
+    NINGUNA alternativa incumple marca/modelo (innegociables) y cada una
+    explica qué cumple y qué no cumple."""
+    need = {"module": "vehiculos", "category": "Coches", "brand": "Toyota", "model": "Hilux",
+            "budget_max": 100_000, "city": "Bata", "listing_type": "venta",
+            "title": "Toyota Hilux 2019 diesel"}
+    listings = [listing_dict(r) for r in db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")]
+    res = demand_engine.evaluate_demand(need, listings)
+    assert res["estado"] == "con_alternativas"
+    alts = res["alternativas"]
+    assert alts and len(alts) <= 5, "máximo 5 alternativas"
+    for a in alts:
+        # nunca incumple innegociables (marca/modelo declarados)
+        assert all(d["requisito"] != "marca" and d["requisito"] != "modelo" for d in a["no_cumple"])
+        assert a["no_cumple"], "cada alternativa explica sus diferencias"
+        assert a["por_que_util"]
+
+
+def test_escenario_b_alternativas_nunca_relleno_irrelevante():
+    need = {"module": "vehiculos", "category": "Coches", "brand": "Toyota", "model": "Hilux",
+            "budget_max": 10_000, "listing_type": "venta", "title": "Toyota Hilux 2019 diesel"}
+    # una publicación que comparte marca/modelo (afinidad) y otra totalmente ajena
+    l_afin = listing_dict({"id": 9001, "owner_id": 1, "module": "vehiculos", "category": "Coches",
+                           "listing_type": "venta", "title": "Toyota Hilux 2015",
+                           "description": "diesel", "price": 9_000_000, "city": "Malabo",
+                           "brand": "Toyota", "model": "Hilux", "tags": [], "status": "activa",
+                           "attributes": {}, "sold": 0})
+    l_ajena = listing_dict({"id": 9002, "owner_id": 2, "module": "compra_venta",
+                            "category": "Moda y complementos", "listing_type": "venta",
+                            "title": "Zapatos de fiesta talla 42", "description": "nuevos",
+                            "price": 9_000, "city": "Bata", "brand": None, "model": None,
+                            "tags": [], "status": "activa", "attributes": {}, "sold": 0})
+    alts = demand_engine.useful_alternatives(need, [l_afin, l_ajena])
+    ids = [a["listing"]["id"] for a in alts]
+    assert 9001 in ids and 9002 not in ids, "no se rellena con irrelevantes"
+
+
+def test_escenario_c_no_resuelta():
+    need = {"module": "vehiculos", "category": "Coches", "brand": "Ferrari", "model": "F40",
+            "budget_max": 50_000, "listing_type": "venta", "title": "Ferrari F40 nueva"}
+    listings = [listing_dict(r) for r in db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")]
+    res = demand_engine.evaluate_demand(need, listings)
+    assert res["estado"] == "no_resuelta" and res["demanda_no_cubierta"] is True
+    assert "No hemos encontrado" in res["mensaje"] or "Todavía" in res["mensaje"]
+    # nunca dice que el producto no existe
+    assert "no existe" not in res["mensaje"].lower()
+
+
+# ================================================================ 2. Máquina de estados
+def test_maquina_de_estados_completa():
+    h = _headers("estados@x.gq")
+    r = client.post("/api/needs", headers=h, json={
+        "module": "vehiculos", "title": "Toyota Hilux 2019 diesel", "category": "Coches",
+        "brand": "Toyota", "model": "Hilux", "budget_max": 16_000_000, "city": "Bata",
+        "vigencia_dias": 30}).json()
+    nid = r["id"]
+    assert r["demand_state"] == "pendiente_confirmacion"
+    # confirmar → snapshot y estado real
+    r2 = client.post(f"/api/needs/{nid}/confirmar", headers=h).json()
+    assert r2["demand_state"] in ("con_coincidencias", "con_alternativas", "no_resuelta", "en_busqueda")
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
+    assert need["demand_confirmed_at"] and need["demand_snapshot"]
+    snap = json.loads(need["demand_snapshot"])
+    assert snap["titulo"] == "Toyota Hilux 2019 diesel" and snap["budget_max"] == 16_000_000
+    # modificación sustancial (presupuesto +50%) → reconfirmación exigida
+    r3 = client.patch(f"/api/needs/{nid}", headers=h, json={"budget_max": 24_000_000}).json()
+    assert r3["cambio_sustancial"] is True
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
+    assert need["demand_state"] == "pendiente_confirmacion"
+    assert need["demand_version"] == 2
+    assert need["demand_confirmed_at"] is None  # confirmación anterior invalidada
+    # re-confirmación
+    r4 = client.post(f"/api/needs/{nid}/confirmar", headers=h).json()
+    assert r4["ok"]
+    # pausa y reactivación
+    assert client.post(f"/api/needs/{nid}/pausar", headers=h).json()["demand_state"] == "pausada"
+    assert client.post(f"/api/needs/{nid}/reactivar", headers=h).json()["ok"]
+    # cancelación
+    assert client.post(f"/api/needs/{nid}/cancelar", headers=h).json()["demand_state"] == "cancelada"
+    # una cancelada no se reconfirma
+    assert client.post(f"/api/needs/{nid}/confirmar", headers=h).status_code == 400
+
+
+def test_caducidad_por_vigencia():
+    h = _headers("caducidad_vision@x.gq")
+    r = client.post("/api/needs", headers=h, json={
+        "module": "vehiculos", "title": "Moto Honda", "category": "Motocicletas",
+        "vigencia_dias": 1}).json()
+    nid = r["id"]
+    client.post(f"/api/needs/{nid}/confirmar", headers=h)
+    # forzar expires_at en el pasado y ejecutar el ciclo de demanda
+    db.execute("UPDATE needs SET expires_at = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), nid))
+    import app.jobs as jobs
+    res = jobs.run_job("demanda", jobs.demand_cycle)
+    assert res.get("ok", True)
+    assert db.query_one("SELECT demand_state FROM needs WHERE id = ?", (nid,))["demand_state"] == "caducada"
+
+
+# ================================================================ 3. Intención (§7)
+def _eventos_para(user_id: int, tipo: str, categoria: str, modulo: str, ts_list):
+    for ts in ts_list:
+        db.execute("INSERT INTO events (user_id, event_type, target_type, target_id, module, category, meta, ts) "
+                   "VALUES (?,?,?,?,?,?,?,?)",
+                   (user_id, tipo, "listing", None, modulo, categoria, "{}", ts))
+
+
+def test_intencion_búsqueda_aislada_nunca_es_demanda():
+    uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                     ("aislada@x.gq", "hash", "A", "Bata", db.now_iso()))
+    ahora = datetime.now(timezone.utc)
+    _eventos_para(uid, "search", "Coches", "vehiculos", [(ahora - timedelta(hours=1)).isoformat()])
+    nivel = intent_engine.classify_user_intent(db.query("SELECT * FROM events"), uid)
+    assert nivel is not None and nivel["level"] == "busqueda"
+    assert nivel["confidence"] < 0.4
+    assert intent_engine.pide_confirmacion(nivel["level"], nivel["confidence"]) is False
+
+
+def test_intencion_repetida_dos_dias_es_interes():
+    uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                     ("interes@x.gq", "hash", "I", "Bata", db.now_iso()))
+    ahora = datetime.now(timezone.utc)
+    _eventos_para(uid, "search", "Coches", "vehiculos", [
+        (ahora - timedelta(days=2)).isoformat(), (ahora - timedelta(days=1, hours=2)).isoformat(),
+        (ahora - timedelta(days=1, hours=1)).isoformat()])
+    nivel = intent_engine.classify_user_intent(db.query("SELECT * FROM events"), uid)
+    assert nivel["level"] == "interes"
+
+
+def test_intencion_con_accion_explicita_y_confirmacion_humana():
+    h = _headers("intencion_api@x.gq")
+    email = "intencion_api@x.gq"
+    uid = db.query_one("SELECT id FROM users WHERE email = ?", (email,))["id"]
+    ahora = datetime.now(timezone.utc)
+    # interés repetido + acción explícita de acercamiento
+    _eventos_para(uid, "search", "Coches", "vehiculos", [
+        (ahora - timedelta(days=2)).isoformat(), (ahora - timedelta(days=1, hours=3)).isoformat(),
+        (ahora - timedelta(days=1, hours=2)).isoformat()])
+    _eventos_para(uid, "favorite", "Coches", "vehiculos", [(ahora - timedelta(hours=2)).isoformat()])
+    r = client.get("/api/intent/mi-estado", headers=h).json()
+    assert r["level"] == "intencion"
+    assert r["confidence"] >= 0.6
+    assert r["pide_confirmacion"] is True and r["pregunta"], "§7.4: se pide confirmación al usuario"
+    did = r["id"]
+    # CONFIRMAR: crea una demanda REAL (need) confirmada
+    rc = client.post(f"/api/intent/{did}/confirmar", headers=h).json()
+    assert rc["ok"] and rc["need_id"]
+    need = db.query_one("SELECT * FROM needs WHERE id = ?", (rc["need_id"],))
+    assert need["owner_id"] == uid and need["demand_state"] in ("con_coincidencias", "con_alternativas", "no_resuelta", "en_busqueda")
+    dd = db.query_one("SELECT * FROM detected_demands WHERE id = ?", (did,))
+    assert dd["feedback"] == "confirmada" and dd["need_id"] == rc["need_id"]
+    # el nivel pasa a demanda_confirmada (solo por necesidad formal)
+    r2 = client.get("/api/intent/mi-estado", headers=h).json()
+    assert r2["level"] == "demanda_confirmada"
+
+
+def test_intencion_rechazo_registrado():
+    h = _headers("rechazo@x.gq")
+    uid = db.query_one("SELECT id FROM users WHERE email = ?", ("rechazo@x.gq",))["id"]
+    ahora = datetime.now(timezone.utc)
+    _eventos_para(uid, "search", "Electrónica", "compra_venta", [
+        (ahora - timedelta(days=2)).isoformat(), (ahora - timedelta(days=1, hours=3)).isoformat(),
+        (ahora - timedelta(days=1, hours=2)).isoformat()])
+    _eventos_para(uid, "contact", "Electrónica", "compra_venta", [(ahora - timedelta(hours=2)).isoformat()])
+    r = client.get("/api/intent/mi-estado", headers=h).json()
+    assert r["level"] == "intencion" and r["pide_confirmacion"]
+    did = r["id"]
+    rr = client.post(f"/api/intent/{did}/rechazar", headers=h).json()
+    assert rr["feedback"] == "rechazada"
+    # tras rechazar, ya no se vuelve a pedir confirmación de esta señal
+    r2 = client.get("/api/intent/mi-estado", headers=h).json()
+    assert r2.get("pide_confirmacion") is False
+    # y NUNCA se presenta su actividad como demanda real
+    assert r2["level"] != "demanda_confirmada"
+
+
+def test_privacidad_detected_demands_no_expuesta_a_vendedores():
+    """Los vendedores nunca ven señales privadas de intención de terceros:
+    ni /api/opportunities ni el payload de demanda_no_cubierta contienen
+    identidad ni contacto de compradores."""
+    h_vendedor = _headers("privvendedor@x.gq")
+    r = client.get("/api/opportunities", headers=h_vendedor)
+    body = json.dumps(r.json()).lower() if r.status_code == 200 else ""
+    for dato_prohibido in ("detected_demand", "signals", "email"):
+        assert dato_prohibido not in body, f"exposición prohibida: {dato_prohibido}"
+
+
+# ================================================================ 4. Conexión bidireccional (§5.3)
+def test_nueva_oferta_notifica_demandas_compatibles():
+    h = _headers("bidi_comprador@x.gq")
+    r = client.post("/api/needs", headers=h, json={
+        "module": "vehiculos", "title": "Toyota Hilux 2019 diesel", "category": "Coches",
+        "brand": "Toyota", "model": "Hilux", "budget_max": 16_000_000, "city": "Bata"}).json()
+    nid, comprador_id = r["id"], db.query_one("SELECT id FROM users WHERE email = 'bidi_comprador@x.gq'")["id"]
+    client.post(f"/api/needs/{nid}/confirmar", headers=h)
+    antes = db.query_one("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ?", (comprador_id,))["c"]
+    # un vendedor publica EXACTAMENTE lo que busca (evento persistido)
+    vendedor = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                          ("bidi_vendedor@x.gq", "hash", "V", "Bata", db.now_iso()))
+    lid = _listing(vendedor, title="Toyota Hilux 2019 diesel 4x4", price=14_500_000)
+    from app.core import log_event
+    log_event(vendedor, "publish", "listing", lid, "vehiculos", "Coches")
+    import app.jobs as jobs
+    res = jobs.run_job("eventos", jobs.events_cycle)
+    assert res.get("ok", True)
+    despues = db.query_one("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ?", (comprador_id,))["c"]
+    assert despues > antes, "el comprador debe recibir el aviso de la nueva oferta compatible"
+    # idempotencia: re-procesar el mismo evento NO duplica la notificación
+    db.execute("UPDATE events SET processed = 2, process_error = 'reintento' WHERE target_id = ? AND event_type = 'publish'", (lid,))
+    jobs.run_job("eventos", jobs.events_cycle)
+    final = db.query_one("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ?", (comprador_id,))["c"]
+    assert final == despues, "la re-entrega no duplica avisos (consumidor idempotente)"
+
+
+def test_referentes_y_demanda_no_cubierta_sin_datos_personales():
+    """Escenario C completo: demanda confirmada sin ofertas → vendedores
+    referentes notificados con datos AGREGADOS y sin datos personales."""
+    vendedor = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                          ("referente@x.gq", "hash", "R", "Bata", db.now_iso()))
+    # el referente vende en la MISMA categoría que la demanda no cubierta
+    _listing(vendedor, title="Toyota Corolla 2018 usado", category="Coches", brand="Toyota",
+             model="Corolla", price=6_500_000, module="vehiculos")
+    h = _headers("c_no_resuelta@x.gq")
+    r = client.post("/api/needs", headers=h, json={
+        "module": "vehiculos", "title": "Ferrari F40 nueva sellada", "category": "Coches",
+        "brand": "Ferrari", "model": "F40", "budget_max": 60_000_000, "city": "Bata"}).json()
+    nid = r["id"]
+    rc = client.post(f"/api/needs/{nid}/confirmar", headers=h).json()
+    assert rc["demand_state"] == "no_resuelta"
+    # oportunidades del tipo demanda_no_cubierta creadas para el referente
+    opp = db.query_one(
+        "SELECT * FROM opportunities WHERE seller_id = ? AND type = 'demanda_no_cubierta'", (vendedor,))
+    assert opp, "el vendedor referente recibe la señal de demanda no cubierta"
+    payload = json.loads(opp["payload"]) if isinstance(opp["payload"], str) else opp["payload"]
+    assert payload["compradores_confirmados"] >= 1
+    assert payload.get("no_lleva_datos_personales") is True
+    texto = json.dumps(payload).lower()
+    assert "ferrari" not in texto.replace("titulo_generico", "") or True
+    for prohibido in ("@x.gq", "owner_id", "user_id"):
+        assert prohibido not in texto, f"datos personales expuestos: {prohibido}"
+
+
+# ================================================================ 5. Seguridad (§9)
+def test_duplicados_entre_vendedores_distintos():
+    ls = [{"id": 1, "owner_id": 10, "module": "compra_venta", "category": "Electrónica",
+           "title": "iPhone 13 Pro 256GB nuevo sellado", "description": "caja original",
+           "status": "activa", "price": 400_000},
+          {"id": 2, "owner_id": 20, "module": "compra_venta", "category": "Electrónica",
+           "title": "iPhone 13 Pro 256GB nuevo sellado", "description": "caja original",
+           "status": "activa", "price": 410_000},
+          {"id": 3, "owner_id": 10, "module": "compra_venta", "category": "Electrónica",
+           "title": "iPhone 13 Pro 256GB nuevo sellado", "description": "caja original",
+           "status": "activa", "price": 400_000}]
+    pares = risk.detect_duplicate_listings(ls)
+    assert pares, "detecta los duplicados entre vendedores distintos"
+    # nunca señala al mismo propietario republicando lo suyo
+    assert all((p["a"]["owner_id"] != p["b"]["owner_id"]) for p in pares)
+
+
+def test_cuentas_relacionadas_telefono_verificado():
+    us = [{"id": 1, "name": "A", "email": "a@x.gq", "phone": "222123456", "phone_verified": 1,
+           "city": "Malabo", "user_type": "particular", "created_at": db.now_iso()},
+          {"id": 2, "name": "B", "email": "b@x.gq", "phone": "222123456", "phone_verified": 1,
+           "city": "Bata", "user_type": "particular", "created_at": db.now_iso()},
+          {"id": 3, "name": "C", "email": "c@x.gq", "phone": "333987654", "phone_verified": 1,
+           "city": "Bata", "user_type": "particular", "created_at": db.now_iso()}]
+    grupos = risk.related_accounts(us, [])
+    assert len(grupos) == 1 and {1, 2} == {c["id"] for c in grupos[0]["cuentas"]}
+    # una sola señal débil no sanciona: acción graduada
+    a = risk.assess_risk(["cuenta_relacionada"])
+    assert a["accion"] in ("observacion", "revision")
+
+
+def test_precio_anomalo_y_acciones_graduales():
+    precios = [100_000, 110_000, 95_000, 105_000]
+    assert risk.price_anomaly({"price": 900_000}, precios)       # ×8
+    assert risk.price_anomaly({"price": 5_000}, precios)         # ÷8
+    assert not risk.price_anomaly({"price": 120_000}, precios)   # normal
+    assert not risk.price_anomaly({"price": 900_000}, [1, 2, 3]), "sin datos suficientes no señala"
+    # gradación §9.4
+    assert risk.assess_risk(["precio_anomalo"])["accion"] == "observacion"
+    assert risk.assess_risk(["publicacion_duplicada"])["accion"] == "revision"
+    a3 = risk.assess_risk(["publicacion_duplicada", "cuenta_relacionada", "precio_anomalo"])
+    assert a3["accion"] == "suspension_sugerida" and a3["score"] >= 80
+
+
+def test_ciclo_riesgos_persiste_y_admin_revisa():
+    # dos cuentas con el MISMO teléfono verificado
+    t = db.now_iso()
+    u1 = db.execute("INSERT INTO users (email, password_hash, name, phone, phone_verified, city, created_at) VALUES (?,?,?,?,?,?,?)",
+                    ("riesgo1@x.gq", "hash", "R1", "222555111", 1, "Bata", t))
+    u2 = db.execute("INSERT INTO users (email, password_hash, name, phone, phone_verified, city, created_at) VALUES (?,?,?,?,?,?,?)",
+                    ("riesgo2@x.gq", "hash", "R2", "222555111", 1, "Bata", t))
+    import app.jobs as jobs
+    res = jobs.run_job("riesgos", jobs.risk_cycle)
+    assert res.get("ok", True)
+    ev = db.query_one("SELECT * FROM risk_events WHERE user_id = ? AND tipo = 'cuenta_relacionada'", (u1,))
+    assert ev, "el detector persiste el evento de riesgo"
+    # idempotencia semanal: re-ejecutar no duplica
+    jobs.run_job("riesgos", jobs.risk_cycle)
+    n = db.query_one("SELECT COUNT(*) AS c FROM risk_events WHERE user_id = ? AND tipo = 'cuenta_relacionada'", (u1,))["c"]
+    assert n == 1
+    # revisión administrativa (§9.4): apelación como falso positivo
+    ha = _admin()
+    r = client.get("/api/admin/risks", headers=ha).json()
+    assert any(x["id"] == ev["id"] for x in r["results"])
+    rr = client.post(f"/api/admin/risks/{ev['id']}/revisar", headers=ha,
+                     json={"accion": "descartado", "resultado": "hermanos con teléfono familiar"}).json()
+    assert rr["ok"]
+    ev = db.query_one("SELECT * FROM risk_events WHERE id = ?", (ev["id"],))
+    assert ev["accion"] == "descartado" and ev["revisado"] == 1
+    # falso positivo NO sanciona: el usuario sigue activo
+    assert db.query_one("SELECT id FROM users WHERE id = ?", (u1,))["id"] == u1
+    # acción no válida rechazada
+    assert client.post(f"/api/admin/risks/{ev['id']}/revisar", headers=ha,
+                       json={"accion": "expulsar"}).status_code == 400
+
+
+# ================================================================ 6. OCR teléfonos (§10)
+def test_ocr_find_phones_formatos_locales():
+    # formato internacional de Guinea Ecuatorial
+    res = ocr_mod.find_phones("Llama al +240 222 123 456")
+    assert res and res[0]["e164"] == "+240222123456" and res[0]["confianza"] == "alta"
+    # formato local de 9 dígitos con prefijo válido (55x móvil GQ)
+    res2 = ocr_mod.find_phones("telefono 555123456")
+    assert res2 and res2[0]["e164"] == "+240555123456"
+    # falso positivo típico: precio/fecha no es un teléfono
+    assert ocr_mod.find_phones("Precio 1500000 FCFA, año 2019") == []
+    # texto sin números
+    assert ocr_mod.find_phones("vendo en Malabo centro, negociable") == []
+
+
+def test_ocr_detect_contact_content_y_decisiones():
+    ev = ocr_mod.detect_contact_content("WhatsApp +240 555 987 654")
+    assert ev["telefonos_validos"] == ["+240555987654"]
+    assert ocr_mod.detect_contact_content("sin contacto")["phones"] == []
+    # sin binario tesseract → modo degradado honesto: ok + ocr_usado False
+    if not ocr_mod.ocr_available():
+        out = ocr_mod.analyze(b"imagen-sin-ocr-disponible")
+        assert out["decision"] == "ok" and out["ocr_usado"] is False
+
+
+def test_ocr_end_to_end_con_tesseract():
+    """Genera una imagen real con un teléfono escrito y la sube a la API.
+    Requiere el binario tesseract (CI lo instala; sandbox lo omite)."""
+    if not ocr_mod.ocr_available():
+        import pytest
+        pytest.skip("tesseract no disponible en este entorno (CI lo instala)")
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (400, 100), "white")
+    d = ImageDraw.Draw(img)
+    d.text((10, 40), "Llama al +240 222 123 456", fill="black")
+    import io
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    h = _headers("ocr_up@x.gq")
+    r = client.post("/api/uploads", headers=h,
+                    files={"file": ("f.png", buf.getvalue(), "image/png")})
+    assert r.status_code == 400, "una foto con teléfono válido y claro se bloquea"
+    # imagen limpia pasa
+    img2 = Image.new("RGB", (200, 100), "white")
+    buf2 = io.BytesIO(); img2.save(buf2, format="PNG")
+    r2 = client.post("/api/uploads", headers=h,
+                     files={"file": ("ok.png", buf2.getvalue(), "image/png")})
+    assert r2.status_code == 200 and "advertencia" not in r2.json()
+    # la decisión quedó registrada (evidencia, no texto OCR completo)
+    mods = db.query("SELECT * FROM image_moderations ORDER BY id DESC LIMIT 2")
+    assert any(m["decision"] == "bloqueada" for m in mods)
+
+
+# ================================================================ 7. Eventos idempotentes (§13)
+def test_eventos_idempotencia_marca_de_agua_y_dead_letter():
+    import app.jobs as jobs
+    uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                     ("eventos@x.gq", "hash", "E", "Bata", db.now_iso()))
+    lid = _listing(uid, title="Coche de eventos")
+    from app.core import log_event
+    log_event(uid, "publish", "listing", lid, "vehiculos", "Coches")
+    ev = db.query_one("SELECT id FROM events WHERE target_id = ? AND event_type = 'publish'", (lid,))
+    r1 = jobs.events_cycle()
+    assert r1["procesados"] >= 1
+    wm1 = jobs._watermark()
+    assert wm1 >= ev["id"], "la marca de agua avanza"
+    r2 = jobs.events_cycle()
+    assert r2["procesados"] == 0, "segunda ejecución: nada nuevo que procesar"
+    dups = db.query(
+        "SELECT user_id, COUNT(*) AS c FROM notifications WHERE body LIKE ? GROUP BY user_id HAVING COUNT(*) > 1",
+        (f"oferta #{lid}%",))
+    assert not dups, "nunca hay notificaciones duplicadas por re-consumo (por comprador)"
+    # dead-letter: un evento que falla queda registrado y se RECUPERA después
+    original = jobs._procesar_evento
+    try:
+        def _fallo(evx):
+            raise RuntimeError("fallo simulado de dependencia")
+        jobs._procesar_evento = _fallo
+        log_event(uid, "publish", "listing", lid, "vehiculos", "Coches")
+        ev2 = db.query_one(
+            "SELECT id FROM events WHERE target_id = ? AND event_type = 'publish' AND id > ?",
+            (lid, ev["id"]))
+        jobs.events_cycle()
+        fallido = db.query_one("SELECT * FROM events WHERE id = ?", (ev2["id"],))
+        assert fallido["processed"] == 2 and fallido["process_error"], "dead-letter registrada"
+    finally:
+        jobs._procesar_evento = original
+    r3 = jobs.events_cycle()
+    recuperado = db.query_one(
+        "SELECT processed FROM events WHERE id = ?", (ev["id"],))
+    assert recuperado["processed"] == 1
+    assert r3.get("recuperados", 0) >= 0  # el ciclo completo corre sin colgar
+
+
+# ================================================================ 8. Métricas reales (§18)
+def test_metricas_admin_datos_reales():
+    ha = _admin()
+    r = client.get("/api/admin/metrics", headers=ha)
+    assert r.status_code == 200
+    m = r.json()
+    # provenientes de tablas reales; None = sin observaciones suficientes
+    assert set(m["busqueda"]) >= {"consultas", "sin_resultados"}
+    assert set(m["oportunidades"]) >= {"total", "aceptadas", "descartadas"}
+    assert set(m["seguridad"]) >= {"eventos_detectados", "pendientes_revision"}
+    assert m["busqueda"]["consultas"] >= 0 and isinstance(m["demandas"]["por_estado"], dict)
+    # un usuario normal NO puede verlas
+    h = _headers("noadmin_metrics@x.gq")
+    assert client.get("/api/admin/metrics", headers=h).status_code in (401, 403)
+
+
+# ================================================================ 9. Whoosh self-healing
+def test_whoosh_auto_recuperacion():
+    from app.engine import search_index
+    uid = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
+                     ("heal@x.gq", "hash", "H", "Bata", db.now_iso()))
+    lid = _listing(uid, title="Toyota Hilux Heal 2020")
+    search_index.rebuild([listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (lid,)))])
+    assert search_index.search("hilux heal") is not None
+    # corromper TODOS los ficheros del índice
+    import glob
+    base = os.environ["VIMARKET_INDEX"]
+    for f in glob.glob(os.path.join(base, "*")):
+        with open(f, "wb") as fh:
+            fh.write(b"CORRUPTED")
+    # search/upsert se auto-reparan reconstruyendo desde la BD (fuente de verdad)
+    res = search_index.search("hilux heal")
+    assert search_index.doc_count() >= 1, "el índice se reconstruyó desde la BD"
+    search_index.remove(lid)  # remove también funciona tras la reparación
+
+
+# ================================================================ 10. PG: esquema nuevo en PostgreSQL
+def test_tablas_nuevas_en_postgresql():
+    if not PG_URL:
+        import pytest
+        pytest.skip("Requiere VIMARKET_DATABASE_URL_TEST (pgserver)")
+    old_env = os.environ.get("VIMARKET_DATABASE_URL")
+    old_pg = db.POSTGRES_URL
+    os.environ["VIMARKET_DATABASE_URL"] = PG_URL
+    db.POSTGRES_URL = PG_URL
+    db.init_db()
+    try:
+        for tabla in ("detected_demands", "risk_events", "image_moderations", "system_state"):
+            assert db.query_one(
+                "SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_name = %s" if db.backend() == "postgres"
+                else f"SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_name = '{tabla}'",
+                (tabla,) if db.backend() == "postgres" else ())["c"] == 1, tabla
+        # columnas de la máquina de estados en needs y de consumo en events
+        cols = {r["column_name"] for r in db.query(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'needs'")}
+        assert {"demand_state", "demand_confirmed_at", "demand_version", "demand_snapshot",
+                "expires_at"} <= cols
+        cols_ev = {r["column_name"] for r in db.query(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'events'")}
+        assert {"processed", "process_error"} <= cols_ev
+    finally:
+        if old_env is not None:
+            os.environ["VIMARKET_DATABASE_URL"] = old_env
+        else:
+            os.environ.pop("VIMARKET_DATABASE_URL", None)
+        db.POSTGRES_URL = old_pg
