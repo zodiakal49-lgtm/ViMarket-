@@ -187,9 +187,35 @@ def create_shop(data: ShopCreate, request: Request):
     check = plans.check_shop_creation(u, len(mine), data.module, [s["module"] for s in mine])
     if not check["allowed"]:
         raise HTTPException(400, " ".join(check["reasons"]))
+    primera_tienda = len(mine) == 0
     sid = db.execute(
         "INSERT INTO shops (owner_id, name, description, module, contact, identity, created_at) VALUES (?,?,?,?,?,?,?)",
         (u["id"], data.name, data.description, data.module, data.contact, data.identity, db.now_iso()))
+    # Saldo de bienvenida (DECISIÓN APROBADA): al crear la primera Tienda con
+    # un plan elegido, el usuario recibe 50.000 FCFA de saldo promocional para
+    # probar y adquirir herramientas de ViMarket. Caduca UN MES después: todo
+    # lo que quede sin usar expira (barrido diario + caducidad perezosa). No es
+    # recurrente y solo se concede UNA VEZ por cuenta, aunque borre y vuelva a
+    # crear Tiendas (welcome_granted evita reinicios indebidos).
+    if primera_tienda:
+        refresco = dict(db.query_one("SELECT * FROM users WHERE id = ?", (u["id"],)))
+        if not refresco.get("welcome_granted"):
+            expira = (datetime.now(timezone.utc)
+                      + timedelta(days=catalog.WELCOME_BALANCE_DAYS)).isoformat()
+            db.execute(
+                "UPDATE users SET balance = balance + ?, welcome_balance = ?, "
+                "welcome_expires_at = ?, welcome_granted = 1 WHERE id = ?",
+                (catalog.WELCOME_BALANCE, catalog.WELCOME_BALANCE, expira, u["id"]))
+            db.execute(
+                "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+                (u["id"], catalog.WELCOME_BALANCE,
+                 "Saldo de bienvenida (caduca en 30 días)",
+                 refresco["balance"] + catalog.WELCOME_BALANCE, db.now_iso()))
+            notify(u["id"], "bienvenida", "¡Tu Tienda incluye 50.000 FCFA de saldo!",
+                   "Has recibido 50.000 FCFA de saldo promocional para probar y adquirir "
+                   "herramientas de ViMarket. Caduca en un mes: solo expira lo que no uses.")
+            log_event(u["id"], "bienvenida", "shop", sid,
+                      meta={"importe": catalog.WELCOME_BALANCE, "caduca_dias": catalog.WELCOME_BALANCE_DAYS})
     return {"ok": True, "id": sid, "plan": check["plan"]}
 
 
@@ -469,8 +495,9 @@ def subscription(data: SubscribeIn, request: Request):
     res = monetization.subscribe(user_mut, data.plan, data.period, [], catalog.PLANS)
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo procesar la suscripción."))
-    db.execute("UPDATE users SET balance = ?, plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
-               (user_mut["balance"], user_mut["plan"], user_mut["plan_period"], user_mut["plan_expires"], u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0), user_mut["plan"],
+                user_mut["plan_period"], user_mut["plan_expires"], u["id"]))
     db.execute(
         "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
         (u["id"], -res["price"], f"Suscripción {res['plan']} ({data.period})", user_mut["balance"], db.now_iso()))
@@ -492,7 +519,8 @@ def wallet_credit(request: Request, amount: int = Query(...)):
         raise HTTPException(404, "Usuario no encontrado.")
     user_mut = dict(target)
     res = monetization.credit(user_mut, amount, "Recarga administrada", [])
-    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], target_id))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0), target_id))
     db.execute("INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
                (target_id, amount, "Recarga administrada", user_mut["balance"], db.now_iso()))
     return res
@@ -613,8 +641,8 @@ def admin_confirm_payment(payment_id: int, request: Request):
             else:
                 res = monetization.credit(user_mut, int(pay["amount"]),
                                           f"Pago verificado {pay['reference']}", [])
-                conn.execute("UPDATE users SET balance = ? WHERE id = ?",
-                             (user_mut["balance"], user_mut["id"]))
+                conn.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+                             (user_mut["balance"], user_mut.get("welcome_balance", 0), user_mut["id"]))
                 conn.execute(
                     """INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)""",
                     (user_mut["id"], int(pay["amount"]), f"Pago verificado {pay['reference']} ({pay['method']})",
@@ -677,7 +705,8 @@ def create_banner(data: BannerIn, request: Request):
     res = monetization.contract_banner(user_mut, data.space, data.module, data.content_url, data.weeks, [])
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo contratar el banner."))
-    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
     bid = db.execute(
         "INSERT INTO banners (user_id, space, module, content_url, title, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?,?,?)",
         (u["id"], res["space"], res["module"], data.content_url, data.title, res["weeks"], res["price"],
@@ -719,7 +748,8 @@ def create_sponsored(data: SponsoredIn, request: Request):
     res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, [])
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo contratar la posición patrocinada."))
-    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
     db.execute("UPDATE listings SET featured = 1 WHERE id = ?", (data.listing_id,))
     sid = db.execute(
         "INSERT INTO sponsored (user_id, position, listing_id, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?)",
@@ -805,7 +835,8 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
     res = monetization.execute_lead_campaign(user_mut, products, data.package_size, events, users, [], campaigns_rows)
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo ejecutar la campaña."))
-    db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
     campaign = res["campaign"]
     # ID de campaña directo de la inserción (nunca MAX(id): dos campañas
     # simultáneas devolverían el mismo id).
@@ -879,7 +910,7 @@ def get_intelligence(request: Request, days: int = 7):
         result["behavior_segments"] = ml.behavior_segments(
             events, owners={l["id"]: l.get("owner_id") for l in listings})
         result["seller_influence"] = ml.seller_influence(events, listings)
-    if plans.has_intelligence(u, "business"):
+    if plans.has_intelligence(u, "empresarial"):
         tracking = db.query(
             "SELECT * FROM opportunity_tracking WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 200",
             (u["id"],))
@@ -895,8 +926,8 @@ _OPP_TRACKING_STATES = ("detectada", "en_evaluacion", "atendida", "descartada")
 
 
 def _require_enterprise_intelligence(u):
-    if not plans.has_intelligence(u, "business"):
-        raise HTTPException(403, "Requiere Inteligencia de Mercado Business (plan Business).")
+    if not plans.has_intelligence(u, "empresarial"):
+        raise HTTPException(403, "Requiere Inteligencia de Mercado Empresarial (plan Empresarial).")
 
 
 @app.get("/api/intelligence/opportunities")
@@ -1024,7 +1055,8 @@ def kpis():
             "SELECT COUNT(*) AS c FROM events WHERE event_type = 'click' AND target_type = 'request_offers'"),
         "contactos_iniciados": c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'contact'"),
         "campanas_contratadas": c("SELECT COUNT(*) AS c FROM campaigns"),
-        "suscripciones_activas": c("SELECT COUNT(*) AS c FROM users WHERE plan IN ('basico','pro','premium','business')"),
+        "suscripciones_activas": c(
+            "SELECT COUNT(*) AS c FROM users WHERE plan IN ('basica','premium','business','empresarial')"),
         "ingresos_por_fuente": {
             "suscripciones": -c(
                 "SELECT COALESCE(SUM(amount),0) AS c FROM transactions WHERE amount < 0 AND concept LIKE ?",

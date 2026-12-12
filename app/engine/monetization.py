@@ -33,12 +33,63 @@ def balance_of(user: dict) -> int:
     return int(user.get("balance", 0))
 
 
+def welcome_remaining(user: dict) -> int:
+    """Saldo de bienvenida SIN consumir y AÚN vigente (DECISIÓN APROBADA:
+    50.000 FCFA al registrarse, caduca a los 30 días)."""
+    if int(user.get("welcome_balance", 0) or 0) <= 0:
+        return 0
+    exp = user.get("welcome_expires_at")
+    if not exp:
+        return 0
+    try:
+        exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return 0
+    if datetime.now(timezone.utc) >= exp_dt:
+        return 0
+    return int(user["welcome_balance"])
+
+
+def apply_welcome_expiry(user: dict) -> int:
+    """Caduca el saldo de bienvenida vencido del usuario (mutación en memoria).
+    Devuelve los FCFA expirados (0 si nada que caducar). El llamador debe
+    persistir balance/welcome_balance (patrón UPDATE users SET balance = ?)."""
+    restante = int(user.get("welcome_balance", 0) or 0)
+    if restante <= 0:
+        return 0
+    exp = user.get("welcome_expires_at")
+    if not exp:
+        return 0
+    try:
+        exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return 0
+    if datetime.now(timezone.utc) < exp_dt:
+        return 0
+    # Caduca lo que quede SIN usar: el saldo total baja exactamente lo que
+    # quedaba de bienvenida (nunca por debajo de 0).
+    user["balance"] = max(0, int(user.get("balance", 0) or 0) - restante)
+    user["welcome_balance"] = 0
+    return restante
+
+
 def charge(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
-    """Cobro confirmado sobre el saldo interno. Solo carga si hay saldo."""
+    """Cobro confirmado sobre el saldo interno. Solo carga si hay saldo.
+    CONSUMO PRIMERO EL SALDO DE BIENVENIDA (DECISIÓN APROBADA): así solo
+    caduca lo verdaderamente sin usar. El llamador persiste balance y
+    welcome_balance (UPDATE users SET balance = ?, welcome_balance = ?)."""
     current = balance_of(user)
     if current < amount:
         return {"ok": False, "reason": f"Saldo insuficiente ({current} FCFA disponibles, {amount} FCFA requeridos).", "balance": current}
     user["balance"] = current - amount
+    # El cargo consume también el tramo de bienvenida (primero lo que caduca)
+    welcome = int(user.get("welcome_balance", 0) or 0)
+    if welcome > 0:
+        user["welcome_balance"] = max(0, welcome - amount)
     entry = {
         "user_id": user.get("id"),
         "amount": -amount,

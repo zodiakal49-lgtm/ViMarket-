@@ -322,9 +322,9 @@ def test_fichas_obligatorias_por_categoria():
 
 def test_precio_anual_business_150000():
     assert catalog.PLANS["business"]["price_annual"] == 150_000
-    assert catalog.PLANS["business"]["price_monthly"] == 15_000
-    assert catalog.PLANS["pro"]["price_annual"] == 25_000
-    assert catalog.PLANS["premium"]["price_annual"] == 50_000
+    assert catalog.PLANS["business"]["price_monthly"] == 10_000
+    assert catalog.PLANS["premium"]["price_annual"] == 25_000
+    assert catalog.PLANS["empresarial"]["price_annual"] == 400_000
 
 
 # ---------------------------------------------------------------- Fase 6.4: campañas de leads

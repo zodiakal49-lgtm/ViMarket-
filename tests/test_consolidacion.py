@@ -57,18 +57,27 @@ def _upgrade_to(h_email, plan):
 
 # ---------------------------------------------------------------- 3.1 Migración versionada
 def test_migracion_transforma_planes_historicos_una_vez():
-    """Datos históricos representativos: el mapeo antiguo se aplica sobre la BD."""
+    """Datos históricos representativos: la cadena de migraciones versionadas
+    (v1..v5) lleva los planes al catálogo APROBADO preservando su posición
+    comercial: Profesional (2.500) -> Premium; Empresarial con evidencia de
+    suscripción -> Empresarial; el resto conserva su plan vigente."""
     email = "hist@old.gq"
     r = client.post("/api/auth/register", json={"email": email, "password": "secret1",
                                                 "name": "H", "city": "Bata"})
     h = {"Authorization": "Bearer " + r.json()["token"]}
-    db.execute("UPDATE users SET plan = 'premium' WHERE email = ?", (email,))
-    # Simular BD histórica: eliminar el registro de la migración versionada
-    db.execute("DELETE FROM migrations WHERE name = ?", (db.MIGRATION_PLAN_CATALOG,))
-    applied = db.migrate_old_plans_once()
-    assert applied is True
-    row = db.query_one("SELECT plan FROM users WHERE email = ?", (email,))
-    assert row["plan"] == "business"  # premium ANTIGUO -> business
+    uid = db.query_one("SELECT id FROM users WHERE email = ?", (email,))["id"]
+    # Cuenta Profesional del catálogo SUSTITUIDO (2.500 FCFA/mes)
+    db.execute("UPDATE users SET plan = 'profesional' WHERE id = ?", (uid,))
+    # Simular BD histórica: eliminar los registros de las migraciones versionadas
+    for name in (db.MIGRATION_PLAN_CATALOG, db.MIGRATION_PLAN_CATALOG_APPROVED,
+                 db.MIGRATION_CURRENT_PLAN_CATALOG, db.MIGRATION_APPROVED_CATALOG_FINAL):
+        db.execute("DELETE FROM migrations WHERE name = ?", (name,))
+    assert db.migrate_old_plans_once() is True
+    db.migrate_approved_plans_once()
+    db.migrate_current_plan_catalog_once()
+    db.migrate_approved_catalog_final_once()
+    row = db.query_one("SELECT plan FROM users WHERE id = ?", (uid,))
+    assert row["plan"] == "premium"  # Profesional (2.500 FCFA/mes) -> Premium
 
 
 def test_migracion_no_repite_transformacion_en_arranques():
@@ -128,13 +137,13 @@ def test_pago_duplicado_idempotente():
     pid = db.execute(
         "INSERT INTO payment_requests (reference, user_id, kind, plan, period, amount, "
         "status, created_at) VALUES (?,?,?,?,?,?, 'pendiente', ?)",
-        (ref, uid, "suscripcion", "pro", "mensual", 2500, db.now_iso()))
+        (ref, uid, "suscripcion", "premium", "mensual", 2500, db.now_iso()))
     r1 = client.post(f"/api/admin/payments/{pid}/confirm", headers=ah)
     assert r1.status_code == 200, r1.text
     r2 = client.post(f"/api/admin/payments/{pid}/confirm", headers=ah)
     assert r2.status_code == 400  # idempotente: nunca doble activación
     row = db.query_one("SELECT plan FROM users WHERE email = ?", (email,))
-    assert row["plan"] == "pro"
+    assert row["plan"] == "premium"
     txs = db.query_one("SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? "
                        "AND amount = 0", (uid,))["c"]
     assert txs == 1
@@ -223,7 +232,7 @@ def test_intelligence_contrato_real_bd():
     r = client.get("/api/intelligence", headers=h)
     assert r.status_code == 200
     data = r.json()
-    assert data["nivel"] == "avanzada"
+    assert data["nivel"] == "basica"  # Premium habilita el nivel Básica (aprobado)
     rp = data["rendimiento_publicaciones"]["publicaciones"]
     mine = [p for p in rp if p["listing_id"] == lid]
     assert mine and mine[0]["visualizaciones"] == 6
@@ -250,14 +259,14 @@ def test_intelligence_niveles_y_permisos():
     r = client.get("/api/intelligence", headers=h)
     assert r.status_code == 200
     data = r.json()
-    assert data["nivel"] == "business"
+    assert data["nivel"] == "avanzada"  # Business habilita el nivel Avanzada (aprobado)
     assert "comparador_precios" in data
     email_p = "intel_prem@x.gq"
     hp = _headers(email_p)
     _upgrade_to(email_p, "premium")
     rp = client.get("/api/intelligence", headers=hp).json()
-    assert rp["nivel"] == "avanzada"
-    assert "comparador_precios" not in rp
+    assert rp["nivel"] == "basica"  # Premium habilita el nivel Básica
+    assert "behavior_segments" not in rp  # segmentación: solo nivel Avanzada o superior
     # Sin plan -> sin panel
     email_n = "intel_ninguno@x.gq"
     hn = _headers(email_n)
@@ -482,19 +491,20 @@ def test_sustitucion_concurrencia_claim():
 
 
 def test_cuotas_automatizacion_por_plan():
-    """Cuotas semanales vigentes: Pro 3, Premium 5 y Business 15."""
+    """Cuotas semanales aprobadas: Business 3 y Empresarial 10; Básica y
+    Premium sin automatizaciones."""
     from app.engine import plans
     base = {"plan": "business", "id": 1}
-    assert plans.check_automation_quota(base, "publicaciones", 0, has_shop=True)["limit"] == 15
-    assert plans.check_automation_quota(base, "sustituciones", 0, has_shop=True)["limit"] == 15
-    assert plans.check_automation_quota(base, "publicaciones", 15, has_shop=True)["allowed"] is False
-    ent = dict(base, plan="premium")
-    assert plans.check_automation_quota(ent, "publicaciones", 0, has_shop=True)["limit"] == 5
-    assert plans.check_automation_quota(ent, "sustituciones", 4, has_shop=True)["allowed"] is True
-    assert plans.check_automation_quota(ent, "sustituciones", 5, has_shop=True)["allowed"] is False
-    pro = dict(base, plan="pro")
-    assert plans.check_automation_quota(pro, "publicaciones", 0, has_shop=True)["limit"] == 3
-    for p in ("basico", "gratis", "sin_tienda"):
+    assert plans.check_automation_quota(base, "publicaciones", 0, has_shop=True)["limit"] == 3
+    assert plans.check_automation_quota(base, "sustituciones", 0, has_shop=True)["limit"] == 3
+    assert plans.check_automation_quota(base, "publicaciones", 3, has_shop=True)["allowed"] is False
+    emp = dict(base, plan="empresarial")
+    assert plans.check_automation_quota(emp, "publicaciones", 0, has_shop=True)["limit"] == 10
+    assert plans.check_automation_quota(emp, "sustituciones", 9, has_shop=True)["allowed"] is True
+    assert plans.check_automation_quota(emp, "sustituciones", 10, has_shop=True)["allowed"] is False
+    prem = dict(base, plan="premium")
+    assert plans.check_automation_quota(prem, "publicaciones", 0, has_shop=True)["limit"] == 0
+    for p in ("basica", "premium", "sin_tienda"):
         u = dict(base, plan=p)
         assert plans.check_automation_quota(u, "publicaciones", 0, has_shop=True)["limit"] == 0
 

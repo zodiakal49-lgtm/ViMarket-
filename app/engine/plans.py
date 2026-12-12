@@ -1,7 +1,7 @@
 """Aplicación de límites del catálogo oficial (PROMPT MAESTRO, sección 3).
 
-Modalidad de publicación: Sin Tienda. Planes de Tienda: Gratis, Básico,
-Pro, Premium y Business. Los límites de Sin Tienda se aplican cuando
+Modalidad de publicación: Sin Tienda. Planes de Tienda aprobados: Básica,
+Premium, Business y Empresarial. Los límites de Sin Tienda se aplican cuando
 la publicación no pertenece a una Tienda.
 """
 from __future__ import annotations
@@ -78,11 +78,12 @@ def week_window_start(now: datetime | None = None) -> datetime:
 
 
 def free_promotions_per_week(user: dict, has_shop: bool) -> int:
-    """Promociones gratuitas incluidas en el plan (0 para Sin Tienda)."""
+    """Promociones gratuitas incluidas en el plan (0 para Sin Tienda).
+    DECISIÓN APROBADA: Básica 1, Premium 2, Business 4, Empresarial 10."""
     if not has_shop:
         return 0
     plan = get_plan(user.get("plan", "sin_tienda"))
-    return int(plan.get("promotions_free_per_week") or 0)
+    return plan["promotions_free_per_week"] or 0
 
 
 def check_promotion(user: dict, week_promotions_count: int, has_shop: bool = True,
@@ -134,7 +135,6 @@ def plan_summary() -> list[dict]:
         if p.get("is_mode"):
             continue
         p["key"] = key
-        p["promotions_free_per_week"] = int(p.get("promotions_free_per_week") or 0)
         out.append(p)
     return out
 

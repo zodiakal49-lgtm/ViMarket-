@@ -36,7 +36,10 @@ def run_job(name: str, fn) -> dict:
 
 
 def expiry_cycle() -> dict:
-    """Marca como 'expirada' las publicaciones activas caducadas (VIMARKET_LISTING_DAYS)."""
+    """Marca como 'expirada' las publicaciones activas caducadas
+    (VIMARKET_LISTING_DAYS) y caduca el SALDO DE BIENVENIDA vencido
+    (DECISIÓN APROBADA: 50.000 FCFA al registrarse, 30 días; lo que quede
+    sin usar expira). Idempotente: dos ejecuciones no doble-descuentan."""
     from app import db
     now = datetime.now(timezone.utc).isoformat()
     cur = db.query_one(
@@ -45,7 +48,25 @@ def expiry_cycle() -> dict:
     db.execute(
         "UPDATE listings SET status = 'expirada' WHERE status = 'activa' AND expires_at IS NOT NULL AND expires_at < ?",
         (now,))
-    return {"expiradas": cur["c"]}
+    # Caducidad del saldo de bienvenida: baja el saldo EXACTAMENTE lo que
+    # queda de bienvenida vencido (sin bajar de 0) y pone el tramo a 0.
+    vencidos = db.query(
+        "SELECT id, balance, welcome_balance FROM users "
+        "WHERE welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at < ?",
+        (now,))
+    welcome_caducado = 0
+    for v in vencidos:
+        restante = int(v["welcome_balance"] or 0)
+        nuevo = max(0, int(v["balance"] or 0) - restante)
+        db.execute(
+            "UPDATE users SET balance = ?, welcome_balance = 0 WHERE id = ? AND welcome_balance > 0",
+            (nuevo, v["id"]))
+        db.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+            (v["id"], -restante, "Caducidad del saldo de bienvenida (30 días)", nuevo, now))
+        welcome_caducado += restante
+    return {"expiradas": cur["c"], "usuarios_bienvenida_caducado": len(vencidos),
+            "fcfa_bienvenida_caducado": welcome_caducado}
 
 
 def reminder_cycle() -> dict:

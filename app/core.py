@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 import os
 
 from . import analytics_external, db, obs, ratelimit, sms, storage
-from .engine import ai_search, analytics, catalog, demand as demand_engine, embedding_provider, intent as intent_engine, matching, ml, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
+from .engine import ai_search, analytics, catalog, demand as demand_engine, embedding_provider, intent as intent_engine, matching, ml, monetization, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
 
 app = FastAPI(title="ViMarket", version="1.0.0",
               description="Marketplace multivendedor de intermediación inteligente")
@@ -108,6 +108,8 @@ def _public_user(u: dict) -> dict:
         "phone_verified": bool(u["phone_verified"]), "user_type": u["user_type"],
         "city": u["city"], "plan": u["plan"], "plan_period": u["plan_period"],
         "plan_expires": u["plan_expires"], "balance": u["balance"],
+        "welcome_balance": monetization.welcome_remaining(u),
+        "welcome_expires_at": u.get("welcome_expires_at"),
         "consent_opportunities": bool(u["consent_opportunities"]),
         "consent_campaigns": bool(u["consent_campaigns"]),
         "is_admin": bool(u["is_admin"]),
@@ -130,7 +132,25 @@ def current_user(request: Request) -> dict | None:
     except (ValueError, TypeError):
         db.execute("DELETE FROM sessions WHERE token = ?", (token,))
         return None
-    return db.query_one("SELECT * FROM users WHERE id = ?", (sess["user_id"],))
+    return _caducar_bienvenida_si_vencido(
+        db.query_one("SELECT * FROM users WHERE id = ?", (sess["user_id"],)))
+
+
+def _caducar_bienvenida_si_vencido(u: dict | None) -> dict | None:
+    """Caducidad PEREZOSA del saldo de bienvenida (DECISIÓN APROBADA): al
+    autenticarse (login o cualquier petición con token), si el bienvenida ya
+    venció, lo que quede SIN usar se descuenta, se persiste y queda registrado
+    en el historial (además del barrido diario en expiry_cycle). Idempotente."""
+    if not u:
+        return u
+    expirado = monetization.apply_welcome_expiry(u)
+    if expirado:
+        db.execute("UPDATE users SET balance = ?, welcome_balance = 0 WHERE id = ?",
+                   (u["balance"], u["id"]))
+        db.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+            (u["id"], -expirado, "Caducidad del saldo de bienvenida (30 días)", u["balance"], db.now_iso()))
+    return u
 
 
 def require_user(request: Request) -> dict:
@@ -510,6 +530,9 @@ def get_catalog():
         "lead_packages": catalog.LEAD_CAMPAIGN_PACKAGES,
         "intelligence_levels": catalog.INTELLIGENCE_LEVELS,
         "call_threshold": catalog.CALL_COMPATIBILITY_THRESHOLD,
+        "saldo_bienvenida": {"amount": catalog.WELCOME_BALANCE,
+                             "dias": catalog.WELCOME_BALANCE_DAYS,
+                             "nota": "Se concede al crear tu primera Tienda con un plan elegido; sirve para contratar servicios de ViMarket y lo que quede sin usar caduca pasados esos días."},
     }
 
 
@@ -521,12 +544,17 @@ def register(data: Register):
         raise HTTPException(400, "La contraseña debe tener al menos 6 caracteres.")
     if db.query_one("SELECT id FROM users WHERE email = ?", (data.email.lower(),)):
         raise HTTPException(400, "Ya existe una cuenta con este email.")
+    # El saldo de bienvenida (DECISIÓN APROBADA: 50.000 FCFA, caduca a los 30
+    # días) NO se concede al registrarse: se concede al crear la primera Tienda
+    # con un plan elegido (ver create_shop en commercial.py). Un registro
+    # empieza con saldo 0 y sin tramo de bienvenida.
     uid = db.execute(
-        """INSERT INTO users (email, password_hash, name, phone, user_type, city, balance, language,
-               consent_opportunities, consent_campaigns, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO users (email, password_hash, name, phone, user_type, city, balance,
+                               welcome_balance, welcome_expires_at, language,
+                               consent_opportunities, consent_campaigns, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (data.email.lower(), _hash_password(data.password), data.name, data.phone,
-         data.user_type, data.city, catalog.WELCOME_BALANCE, data.language, 0, 0, db.now_iso()),
+         data.user_type, data.city, 0, 0, None, data.language, 0, 0, db.now_iso()),
     )
     token = secrets.token_hex(24)
     db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)", (token, uid, db.now_iso()))
@@ -548,7 +576,7 @@ def login(data: Login):
         db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (upgraded, u["id"]))
     token = secrets.token_hex(24)
     db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)", (token, u["id"], db.now_iso()))
-    return {"token": token, "user": _public_user(u)}
+    return {"token": token, "user": _public_user(_caducar_bienvenida_si_vencido(dict(u)))}
 
 
 @app.post("/api/auth/logout")
@@ -1102,7 +1130,11 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         if not check["allowed"]:
             raise HTTPException(400, check["reason"])
         if check.get("free"):
-            # Promoción gratuita incluida en el plan: sin cargo.
+            # Promoción gratuita incluida en el plan: sin cargo. Misma regla que
+            # la de pago: una publicación YA promocionada no se re-promociona
+            # (evita extender la vigencia consumiendo otra cuota gratuita).
+            if l.get("promoted_until") and l["promoted_until"] > db.now_iso():
+                raise HTTPException(400, "Esta publicación ya está promocionada.")
             promoted_until = (datetime.now(timezone.utc)
                               + timedelta(days=check["days"])).isoformat()
             db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
@@ -1118,7 +1150,8 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
         if not res.get("ok"):
             raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
-        db.execute("UPDATE users SET balance = ? WHERE id = ?", (user_mut["balance"], u["id"]))
+        db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
+                   (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
         db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
                    (res["promoted_until"], listing_id))
         db.execute(

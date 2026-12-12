@@ -26,6 +26,21 @@ def _headers(email="pm@x.gq"):
     return {"Authorization": "Bearer " + r.json()["token"]}
 
 
+def _con_plan(email, plan):
+    """Flujo comercial APROBADO: Básica (gratuita) -> crear la Tienda (concede
+    el saldo de bienvenida de 50.000 FCFA) -> contratar el plan pedido con ese
+    saldo. Un registro nuevo empieza con saldo 0."""
+    h = _headers(email)
+    assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"},
+                       headers=h).json()["ok"]
+    assert client.post("/api/shops", json={"name": "Tienda " + email.split("@")[0],
+                                           "module": "compra_venta"}, headers=h).json()["ok"]
+    if plan != "basica":
+        assert client.post("/api/subscription", json={"plan": plan, "period": "mensual"},
+                           headers=h).json()["ok"]
+    return h
+
+
 def _admin_headers():
     r = client.post("/api/auth/login", json={"email": "admin@vimarket.gq", "password": "admin1234"}).json()
     return {"Authorization": "Bearer " + r["token"]}
@@ -108,11 +123,7 @@ def test_matching_oferta_dentro_y_fuera_de_presupuesto():
 
 # ---------------------------------------------------------------- Automatizaciones (secciones 7-8)
 def _prepare_business_user(email):
-    h = _headers(email)
-    assert client.post("/api/subscription", json={"plan": "business", "period": "mensual"}, headers=h).json()["ok"]
-    assert client.post("/api/shops", json={"name": "Tienda Auto " + email, "module": "compra_venta"},
-                       headers=h).json()["ok"]
-    return h
+    return _con_plan(email, "business")
 
 
 def test_automatizacion_rechazada_sin_plan():
@@ -217,20 +228,17 @@ def test_inteligencia_gating_backend_por_niveles():
     h_sin = _headers("int_sin@x.gq")
     r = client.get("/api/intelligence", headers=h_sin).json()
     assert r["available"] is False and r["nivel"] is None
-    h_pre = _headers("int_pre@x.gq")
-    assert client.post("/api/subscription", json={"plan": "pro", "period": "mensual"}, headers=h_pre).json()["ok"]
+    h_pre = _con_plan("int_pre@x.gq", "premium")
     r_pre = client.get("/api/intelligence", headers=h_pre).json()
     assert r_pre["nivel"] == "basica" and "rendimiento_publicaciones" in r_pre
     assert "panel_consolidado" not in r_pre
-    h_pro = _headers("int_pro@x.gq")
-    assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h_pro).json()["ok"]
+    h_pro = _con_plan("int_pro@x.gq", "business")
     r_pro = client.get("/api/intelligence", headers=h_pro).json()
     assert r_pro["nivel"] == "avanzada" and "comparador_precios" in r_pro
     assert "panel_consolidado" not in r_pro
-    h_emp = _headers("int_emp@x.gq")
-    assert client.post("/api/subscription", json={"plan": "business", "period": "mensual"}, headers=h_emp).json()["ok"]
+    h_emp = _con_plan("int_emp@x.gq", "empresarial")
     r_emp = client.get("/api/intelligence", headers=h_emp).json()
-    assert r_emp["nivel"] == "business" and "panel_consolidado" in r_emp
+    assert r_emp["nivel"] == "empresarial" and "panel_consolidado" in r_emp
     assert "seguimiento_oportunidades" in r_emp
 
 
@@ -247,8 +255,7 @@ def test_inteligencia_datos_reales_y_muestras():
 
 
 def test_inteligencia_tracking_estados_validos():
-    h = _headers("int_track@x.gq")
-    assert client.post("/api/subscription", json={"plan": "business", "period": "mensual"}, headers=h).json()["ok"]
+    h = _con_plan("int_track@x.gq", "empresarial")
     bad = client.post("/api/intelligence/opportunities", headers=h,
                       json={"title": "x", "status": "inventado"})
     assert bad.status_code == 400
@@ -261,7 +268,8 @@ def test_migracion_planes_sin_perder_datos():
     mapping = db._pg_plan_migration if hasattr(db, "_pg_plan_migration") else None
     if mapping is None:
         from app.db import SCHEMA
-    old_plans = {"basica": "gratis", "premium": "pro", "empresarial": "business"}
+    old_plans = {"gratis": "sin_tienda", "basico": "basica", "profesional": "premium",
+                 "premium": "business", "business": "empresarial"}
     for old, new in old_plans.items():
         assert new in catalog.PLAN_ORDER
 

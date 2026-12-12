@@ -65,7 +65,7 @@ def test_pago_sin_tienda_rechazado():
 def test_pago_plan_gratuito_rechazado():
     h = _headers("pc2_basica@x.gq")
     r = client.post("/api/payments/request", headers=h,
-                    json={"kind": "suscripcion", "plan": "basico", "period": "mensual"})
+                    json={"kind": "suscripcion", "plan": "basica", "period": "mensual"})
     assert r.status_code == 400
     assert "gratuito" in r.json()["detail"].lower()
 
@@ -76,7 +76,7 @@ def test_pago_premium_genera_importe_del_catalogo():
     r = client.post("/api/payments/request", headers=h,
                     json={"kind": "suscripcion", "plan": "premium", "period": "anual"})
     assert r.status_code == 200, r.text
-    assert r.json()["amount"] == catalog.PLANS["premium"]["price_annual"] == 50_000
+    assert r.json()["amount"] == catalog.PLANS["premium"]["price_annual"] == 25_000
     assert r.json()["status"] == "pendiente"
 
 
@@ -117,24 +117,24 @@ def test_pago_metodo_y_periodo_invalidos():
 
 # ---------------------------------------------------------------- §10 Inteligencia: nomenclatura única
 def test_nomenclatura_inteligencia_oficial():
-    assert catalog.PLANS["profesional"]["market_intelligence"] == "basica"
-    assert catalog.PLANS["premium"]["market_intelligence"] == "avanzada"
-    assert catalog.PLANS["business"]["market_intelligence"] == "business"
-    assert catalog.INTELLIGENCE_LEVELS == ["basica", "avanzada", "business"]
+    assert catalog.PLANS["premium"]["market_intelligence"] == "basica"
+    assert catalog.PLANS["business"]["market_intelligence"] == "avanzada"
+    assert catalog.PLANS["empresarial"]["market_intelligence"] == "empresarial"
+    assert catalog.INTELLIGENCE_LEVELS == ["basica", "avanzada", "empresarial"]
     valores = {p.get("market_intelligence") for p in catalog.PLANS.values()}
-    assert "profesional" not in valores and "business" in valores
+    assert "profesional" not in valores and "empresarial" in valores
 
 
 def test_intelligence_api_nivel_real_por_plan():
     h_p = _headers("pc2_int_p@x.gq")
-    _upgrade("pc2_int_p@x.gq", "profesional")
+    _upgrade("pc2_int_p@x.gq", "premium")
     r = client.get("/api/intelligence", headers=h_p)
     assert r.status_code == 200
     assert r.json()["nivel_suscrito"] == "basica"
     assert "behavior_segments" not in r.json()
 
     h_b = _headers("pc2_int_b@x.gq")
-    _upgrade("pc2_int_b@x.gq", "premium")
+    _upgrade("pc2_int_b@x.gq", "business")
     r = client.get("/api/intelligence", headers=h_b)
     assert r.status_code == 200
     assert r.json()["nivel_suscrito"] == "avanzada"
@@ -194,7 +194,7 @@ def test_migracion_interrumpida_se_recupera():
     assert plan_tras_fallo == "premium", "los datos no pueden quedar a mitad de migración"
     # Siguiente arranque: se aplica COMPLETA y solo una vez.
     assert db.migrate_old_plans_once() is True
-    assert db.query_one("SELECT plan FROM users WHERE email = ?", (email,))["plan"] == "business"
+    assert db.query_one("SELECT plan FROM users WHERE email = ?", (email,))["plan"] == "premium"
     assert db.migrate_old_plans_once() is False
 
 
@@ -223,7 +223,7 @@ def test_migracion_concurrencia_transforma_una_sola_vez():
         t.join()
     aplicadas = [r for r in resultados if r is True]
     assert len(aplicadas) == 1, resultados
-    assert db.query_one("SELECT plan FROM users WHERE email = ?", (email,))["plan"] == "business"
+    assert db.query_one("SELECT plan FROM users WHERE email = ?", (email,))["plan"] == "premium"
     assert db.migrate_old_plans_once() is False
 
 

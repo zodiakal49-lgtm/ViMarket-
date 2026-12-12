@@ -82,7 +82,7 @@ La promoción de pago sigue costando 1.000 FCFA por publicación durante 7 días
 - **Observabilidad**: `app/engine/observability.py` registra cada operación de motor (sync vectorial, búsquedas pgvector, indexación) distinguiendo éxito, sin resultados, servicio no disponible, error dimensional, de persistencia o de consulta; estado por fila (`embedding_state`) y reindexación selectiva de filas obsoletas (`stale_vector_rows()`).
 - **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Pro 3/semana, Premium 5/semana, Business 15/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
 - **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP; "Sin Tienda" es una modalidad de publicación, no una suscripción (rechazada en `/api/payments/request`); los pagos calculan el importe desde el catálogo central y son idempotentes.
-- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (Pro 3, Premium 5 y Business 15 por semana), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio.
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (cuotas gratuitas semanales: Básica 1, Premium 2, Business 4, **Empresarial 10**), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio. **Saldo de bienvenida**: al crear la primera Tienda con un plan elegido el usuario recibe 50.000 FCFA de saldo promocional que caduca a los 30 días — lo que quede sin usar expira (los cargos consumen primero el tramo de bienvenida; concesión única por cuenta, barrido diario + caducidad perezosa al autenticarse, todo registrado en `transactions`).
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Decisiones de producto y visión comercial
@@ -94,9 +94,9 @@ Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercan
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
-- `static/` — PWA vanilla · `tests/` — 194 tests (pytest; SQLite: 185 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 193 passed + 1 skip)
-- `services/jobs-worker/worker.js` — worker pg-boss (Node), programador exclusivo de los trabajos cuando se usa PostgreSQL
-- `run.py` — arranque de la API; usa APScheduler en SQLite/local y lo desactiva automáticamente cuando el backend elegido es pg-boss
+- `static/` — PWA vanilla · `tests/` — 213 tests (pytest; SQLite: 204 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 209 passed + 4 skip, con VIMARKET_DATABASE_URL_TEST para las pruebas de pgserver)
+- `services/jobs-worker/worker.js` — worker pg-boss (Node) que consume las colas de automatizaciones y dispara los ciclos programados de los motores (ver abajo)
+- `run.py` — arranque local: API + APScheduler con los 12 trabajos periódicos, incluidos los tres ciclos de motores
 
 ## Ciclos automáticos de los motores (PROMPT 2)
 

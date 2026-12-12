@@ -1,8 +1,8 @@
 """Catálogo comercial oficial de ViMarket (PROMPT MAESTRO, sección 3).
 Todos los precios en FCFA. Fuente única de verdad de planes, límites y tarifas.
 
-Modalidad de publicación: Sin Tienda (no es suscripción) y planes de Tienda:
-Gratis, Básico, Pro, Premium y Business.
+Modalidad de publicación: Sin Tienda (no es suscripción) y planes de Tienda
+aprobados: Básica (gratuita), Premium, Business y Empresarial.
 """
 import os
 
@@ -27,54 +27,76 @@ SIN_TIENDA = {
 # 23-11-2026. No se reutilizan topes de catálogos anteriores.
 PLANS = {
     "sin_tienda": dict(SIN_TIENDA),
-    "gratis": {
-        "name": "Gratis",
-        "price_monthly": 0, "price_annual": 0,
-        "photos_per_listing": 1, "active_listings": 3, "new_listings_per_week": 6,
-        "shops": 1, "shop_same_module_only": True,
-        "promotions_free_per_week": 0, "market_intelligence": None,
-        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
-    },
-    "basico": {
-        "name": "Básico",
-        "price_monthly": 1000, "price_annual": 10000,
-        "photos_per_listing": 3, "active_listings": 10, "new_listings_per_week": 10,
-        "shops": 1, "shop_same_module_only": True,
-        "promotions_free_per_week": 0, "market_intelligence": None,
-        "auto_publications_per_week": 0, "auto_substitutions_per_week": 0,
-    },
-    "pro": {
-        "name": "Pro",
-        "price_monthly": 2500, "price_annual": 25000,
-        "photos_per_listing": 8, "active_listings": 25, "new_listings_per_week": 20,
-        "shops": 1, "shop_same_module_only": True,
-        "promotions_free_per_week": 3, "market_intelligence": "basica",
-        "auto_publications_per_week": 3, "auto_substitutions_per_week": 3,
+    "basica": {
+        "name": "Tienda Básica",
+        "price_monthly": 0,
+        "price_annual": 0,
+        "photos_per_listing": 2,
+        "active_listings": 8,
+        "new_listings_per_week": 5,
+        "shops": 1,
+        "shop_same_module_only": True,
+        "promotions_free_per_week": 1,
+        "market_intelligence": None,
+        "auto_publications_per_week": 0,
+        "auto_substitutions_per_week": 0,
     },
     "premium": {
-        "name": "Premium",
-        "price_monthly": 5000, "price_annual": 50000,
-        "photos_per_listing": 10, "active_listings": 35, "new_listings_per_week": 30,
-        "shops": 2, "shop_same_module_only": True, "shops_max_per_module": 2,
-        "promotions_free_per_week": 5, "market_intelligence": "avanzada",
-        "auto_publications_per_week": 5, "auto_substitutions_per_week": 5,
+        "name": "Tienda Premium",
+        "price_monthly": 2500,
+        "price_annual": 25000,
+        "photos_per_listing": 5,
+        "active_listings": 30,
+        "new_listings_per_week": 15,
+        "shops": 1,
+        "shop_same_module_only": True,
+        "promotions_free_per_week": 2,
+        "market_intelligence": "basica",
+        "auto_publications_per_week": 0,
+        "auto_substitutions_per_week": 0,
     },
     "business": {
-        "name": "Business",
-        "price_monthly": 15000, "price_annual": 150000,
-        "photos_per_listing": 15, "active_listings": 50, "new_listings_per_week": 50,
-        "shops": 2, "shop_same_module_only": False, "shops_max_per_module": 2,
-        "promotions_free_per_week": 15, "market_intelligence": "business",
-        "auto_publications_per_week": 15, "auto_substitutions_per_week": 15,
+        "name": "Tienda Business",
+        "price_monthly": 10000,
+        "price_annual": 150000,
+        "photos_per_listing": 8,
+        "active_listings": 50,
+        "new_listings_per_week": 25,
+        "shops": 2,
+        "shop_same_module_only": True,
+        "promotions_free_per_week": 4,
+        "market_intelligence": "avanzada",
+        "auto_publications_per_week": 3,
+        "auto_substitutions_per_week": 3,
+    },
+    "empresarial": {
+        "name": "Tienda Empresarial",
+        "price_monthly": 50000,
+        "price_annual": 400000,
+        "photos_per_listing": 20,
+        "active_listings": None,
+        "new_listings_per_week": None,
+        "shops": 4,
+        "shop_same_module_only": False,
+        "shops_max_per_module": 2,
+        # DECISIÓN COMERCIAL APROBADA: 10 promociones gratuitas por semana.
+        "promotions_free_per_week": 10,
+        "market_intelligence": "empresarial",
+        "auto_publications_per_week": 10,
+        "auto_substitutions_per_week": 10,
     },
 }
 
-PLAN_ORDER = ["sin_tienda", "gratis", "basico", "pro", "premium", "business"]
+PLAN_ORDER = ["sin_tienda", "basica", "premium", "business", "empresarial"]
 
+# Migración de planes del catálogo SUSTITUIDO (Gratis/Básico/Profesional-Pro)
+# al plan APROBADO más cercano por precio: gratis y básico eran gratuitos como
+# Básica; Profesional/Pro costaba 2.500 FCFA/mes, igual que Premium.
 LEGACY_PLAN_ALIASES = {
-    "profesional": "pro",
-    "basica": "gratis",
-    "empresarial": "business",
+    "gratis": "basica",
+    "basico": "basica",
+    "profesional": "premium",
+    "pro": "premium",
 }
 
 def canonical_plan_key(plan_key: str) -> str:
@@ -219,7 +241,7 @@ LEAD_CAMPAIGN_PACKAGES = {
 
 # Niveles de Inteligencia de Mercado: Básica, Avanzada y Business.
 # Asignación: Pro->Básica, Premium->Avanzada, Business->Business.
-INTELLIGENCE_LEVELS = ["basica", "avanzada", "business"]
+INTELLIGENCE_LEVELS = ["basica", "avanzada", "empresarial"]
 
 # Compatibilidad mínima para habilitar llamadas (documento: Objetivo 2)
 CALL_COMPATIBILITY_THRESHOLD = 0.90
@@ -230,11 +252,13 @@ VALID_MATCH_THRESHOLD = 0.55
 # Rotación/equidad: penalización acumulada por distribución reciente de oportunidades
 FAIRNESS_PENALTY = 0.15
 
-# Saldo inicial de bienvenida (saldo interno de plataforma, sin métodos de pago).
-# DESACTIVADO por defecto: en producción ningún usuario recibe saldo sin una
-# operación autorizada (pago confirmado por un administrador). El modo demo
-# activa su propio saldo de bienvenida vía VIMARKET_WELCOME_BALANCE.
-WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "0"))
+# Saldo de bienvenida (DECISIÓN COMERCIAL APROBADA): todo usuario nuevo recibe
+# 50.000 FCFA de saldo interno al registrarse, que CADUCA A LOS 30 DÍAS (un
+# mes): lo que quede sin usar expira automáticamente (consumo primero el saldo
+# de bienvenida, luego el normal). Variables de entorno para ajustes futuros;
+# los valores por defecto son la decisión vigente.
+WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "50000"))
+WELCOME_BALANCE_DAYS = int(os.environ.get("VIMARKET_WELCOME_BALANCE_DAYS", "30"))
 
 # Modo demo: DESACTIVADO por defecto. Solo con VIMARKET_DEMO=1 se crean los
 # datos de ejemplo, se permite el código de verificación telefónica en la

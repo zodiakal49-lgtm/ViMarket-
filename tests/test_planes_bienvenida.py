@@ -1,0 +1,261 @@
+"""Pruebas de los PLANES DE SUSCRIPCIÓN y del SALDO DE BIENVENIDA (decisiones
+comerciales aprobadas).
+
+- Planes exactos en MAIN: Básica gratis, Premium 2.500/25.000, Business
+  10.000/150.000, Empresarial 50.000/400.000 FCFA; límites de la matriz
+  aprobada (activas, nuevas/semana, fotos, Tiendas, promociones gratuitas
+  semanales: Básica 1, Premium 2, Business 4, EMPRESARIAL 10).
+- Saldo de bienvenida: 50.000 FCFA al crear la PRIMERA Tienda con un plan
+  elegido, CADUCA A LOS 30 DÍAS (una sola vez por cuenta; el registro no
+  concede saldo): los cargos consumen PRIMERO el tramo de bienvenida (solo
+  caduca lo sin usar), el barrido diario lo descuenta exactamente y de forma
+  idempotente, y la autenticación también lo caduca de forma perezosa.
+"""
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("VIMARKET_DB", "/tmp/vimarket_test.db")
+os.environ["VIMARKET_INDEX"] = os.environ.get("VIMARKET_INDEX") or tempfile.mkdtemp(prefix="vimarket_whoosh_planes_")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app  # noqa: E402
+from app import db  # noqa: E402
+from app.seed import seed  # noqa: E402
+from app.engine import catalog, monetization, plans  # noqa: E402
+from app import jobs  # noqa: E402
+
+db.init_db()
+seed()
+client = TestClient(app)
+
+PG_URL = os.environ.get("VIMARKET_DATABASE_URL_TEST", "")
+
+
+def _reset_como_registro(uid):
+    """Deja al usuario en el estado EXACTO de un registro fresco.
+
+    PostgreSQL conserva el estado entre ejecuciones (los emails son UNIQUE y la
+    BD de servidor no se borra), asi que si el email ya existe de una corrida
+    anterior se hace login y se restauran plan/saldo/bienvenida/vigencia, se
+    eliminan sus Tiendas y se limpia su historial para que cada prueba arranque
+    determinista.
+    """
+    db.execute(
+        "UPDATE users SET plan = 'sin_tienda', plan_period = NULL, plan_expires = NULL, "
+        "balance = 0, welcome_balance = 0, welcome_expires_at = NULL, "
+        "welcome_granted = 0 WHERE id = ?", (uid,))
+    db.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
+    db.execute("DELETE FROM shops WHERE owner_id = ?", (uid,))
+
+
+def _register(email):
+    r = client.post("/api/auth/register", json={"email": email, "password": "secret1",
+                                                "name": "P", "city": "Bata"})
+    j = r.json()
+    if j.get("token") is None:
+        # Email ya registrado en una ejecucion anterior (PG persistente):
+        # login y reset al estado de registro fresco.
+        j = client.post("/api/auth/login", json={"email": email, "password": "secret1"}).json()
+        _reset_como_registro(j["user"]["id"])
+    return j
+
+
+def _h(email):
+    return {"Authorization": "Bearer " + _register(email)["token"]}
+
+
+# ----------------------------------------------------------------- Planes exactos
+def test_planes_exactos_en_main():
+    p = plans.plan_summary()
+    por_clave = {x["key"]: x for x in p}
+    assert set(por_clave) == {"basica", "premium", "business", "empresarial"}, \
+        "Sin Tienda es modalidad, nunca aparece como suscripción"
+    # Precios aprobados
+    assert por_clave["basica"]["price_monthly"] == 0 and por_clave["basica"]["price_annual"] == 0
+    assert por_clave["premium"]["price_monthly"] == 2500 and por_clave["premium"]["price_annual"] == 25000
+    assert por_clave["business"]["price_monthly"] == 10000 and por_clave["business"]["price_annual"] == 150000
+    assert por_clave["empresarial"]["price_monthly"] == 50000 and por_clave["empresarial"]["price_annual"] == 400000
+    # Matriz de límites aprobada
+    assert (por_clave["basica"]["active_listings"], por_clave["basica"]["new_listings_per_week"],
+            por_clave["basica"]["photos_per_listing"], por_clave["basica"]["shops"]) == (8, 5, 2, 1)
+    assert (por_clave["premium"]["active_listings"], por_clave["premium"]["new_listings_per_week"],
+            por_clave["premium"]["photos_per_listing"], por_clave["premium"]["shops"]) == (30, 15, 5, 1)
+    assert (por_clave["business"]["active_listings"], por_clave["business"]["new_listings_per_week"],
+            por_clave["business"]["photos_per_listing"], por_clave["business"]["shops"]) == (50, 25, 8, 2)
+    assert por_clave["empresarial"]["active_listings"] is None
+    assert por_clave["empresarial"]["new_listings_per_week"] is None
+    assert (por_clave["empresarial"]["photos_per_listing"], por_clave["empresarial"]["shops"],
+            por_clave["empresarial"]["shops_max_per_module"]) == (20, 4, 2)
+    # Promociones gratuitas semanales (DECISIÓN APROBADA: Empresarial = 10)
+    assert por_clave["basica"]["promotions_free_per_week"] == 1
+    assert por_clave["premium"]["promotions_free_per_week"] == 2
+    assert por_clave["business"]["promotions_free_per_week"] == 4
+    assert por_clave["empresarial"]["promotions_free_per_week"] == 10
+    # Inteligencia de mercado por plan
+    assert por_clave["premium"]["market_intelligence"] == "basica"
+    assert por_clave["business"]["market_intelligence"] == "avanzada"
+    assert por_clave["empresarial"]["market_intelligence"] == "empresarial"
+    # El catálogo público expone lo mismo
+    cat = client.get("/api/catalog").json()
+    pub = {x["key"]: x for x in cat["plans"]}
+    assert pub["empresarial"]["promotions_free_per_week"] == 10
+    # Cuotas de IA por módulo (independientes del plan)
+    assert catalog.AI_SEARCH_DAILY_QUOTA == {"compra_venta": 10, "vehiculos": 10,
+                                             "viviendas_terrenos": 20, "servicios": 20}
+
+
+def test_promocion_gratis_empresarial_limite_diez():
+    """Un usuario Empresarial agota sus 10 promociones gratuitas y la 11ª es de pago."""
+    r = _register("emp10_p@x.gq")
+    uid = r["user"]["id"]
+    # Tienda + activar Empresarial directamente en BD (la activación de pago se
+    # prueba en el flujo de pagos; aquí verificamos la CUOTA del plan)
+    db.execute("UPDATE users SET plan = 'empresarial', plan_expires = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) + timedelta(days=30)).isoformat(), uid))
+    db.execute("INSERT INTO shops (owner_id, name, module, description, created_at) "
+               "VALUES (?,?,?,?,?)",
+               (uid, "Tienda E10", "compra_venta", "tienda", db.now_iso()))
+    assert plans.free_promotions_per_week({"plan": "empresarial"}, True) == 10
+    check = plans.check_promotion({"plan": "empresarial"}, 10, True, 10)
+    assert check["allowed"] and not check["free"], "las 10 gratuitas ya están agotadas: la siguiente es de pago"
+    check0 = plans.check_promotion({"plan": "empresarial"}, 10, True, 9)
+    assert check0["free"], "con 9 usadas todavía queda cuota gratuita"
+
+
+def _con_tienda(email, plan="basica"):
+    """Usuario registrado con plan activo y su PRIMERA Tienda creada: es el
+    flujo aprobado que concede el saldo de bienvenida de 50.000 FCFA."""
+    r = _register(email)
+    h = {"Authorization": "Bearer " + r["token"]}
+    uid = r["user"]["id"]
+    db.execute("UPDATE users SET plan = ?, plan_expires = ? WHERE id = ?",
+               (plan, (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(), uid))
+    rc = client.post("/api/shops", headers=h,
+                     json={"name": "Tienda " + email.split("@")[0], "module": "compra_venta",
+                           "description": "tienda de prueba"})
+    assert rc.status_code == 200, rc.text
+    return {"token": r["token"], "uid": uid, "user": r["user"], "headers": h}
+
+
+# ----------------------------------------------------------------- Saldo de bienvenida
+def test_bienvenida_50k_al_crear_primera_tienda():
+    """DECISIÓN APROBADA: los 50.000 FCFA se conceden al crear la primera Tienda
+    con un plan elegido (no al registrarse ni por visualizar los planes)."""
+    r = _register("wb_reg_p@x.gq")
+    u = r["user"]
+    assert u["balance"] == 0 and u["welcome_balance"] == 0, \
+        "el registro NO concede saldo: la concesión está ligada a crear la Tienda"
+    w = _con_tienda("wb_reg_p@x.gq")
+    fila = db.query_one("SELECT balance, welcome_balance, welcome_expires_at, welcome_granted "
+                        "FROM users WHERE id = ?", (w["uid"],))
+    assert fila["balance"] == catalog.WELCOME_BALANCE == 50000
+    assert fila["welcome_balance"] == 50000, "el tramo de bienvenida está íntegro"
+    assert fila["welcome_granted"] == 1
+    assert fila["welcome_expires_at"], "el usuario ve CUÁNDO caduca su saldo de bienvenida"
+    expira = datetime.fromisoformat(fila["welcome_expires_at"].replace("Z", "+00:00"))
+    dias = (expira - datetime.now(timezone.utc)).total_seconds() / 86400
+    assert 28 <= dias <= 31, f"caducidad a UN MES (quedan {dias:.1f} días)"
+    trans = db.query_one("SELECT amount, concept FROM transactions WHERE user_id = ? "
+                         "AND length(replace(lower(concept), 'bienvenida', '')) < length(lower(concept))", (w["uid"],))
+    assert trans and trans["amount"] == 50000, "la concesión queda registrada en el historial"
+
+
+def test_bienvenida_solo_una_vez_por_cuenta():
+    """Borrar la Tienda y crear otra NO vuelve a conceder el saldo (no hay
+    reinicios indebidos), y un usuario Sin Tienda no puede crear Tienda."""
+    w = _con_tienda("wb_once_p@x.gq")
+    # Borrar la Tienda y recrear: welcome_granted impide la doble concesión
+    db.execute("DELETE FROM shops WHERE owner_id = ?", (w["uid"],))
+    rc = client.post("/api/shops", headers=w["headers"],
+                     json={"name": "Tienda recreada", "module": "compra_venta",
+                           "description": "segunda vez"})
+    assert rc.status_code == 200, rc.text
+    fila = db.query_one("SELECT balance, welcome_balance FROM users WHERE id = ?", (w["uid"],))
+    assert fila["balance"] == 50000 and fila["welcome_balance"] == 50000, \
+        "NO se concede el saldo una segunda vez"
+    # Sin plan activo (Sin Tienda) no se puede crear Tienda ni recibir saldo
+    r2 = _register("wb_sinplan_p@x.gq")
+    h2 = {"Authorization": "Bearer " + r2["token"]}
+    rs = client.post("/api/shops", headers=h2,
+                     json={"name": "Sin plan", "module": "compra_venta", "description": "x"})
+    assert rs.status_code == 400, "Sin Tienda no puede crear Tienda"
+    assert db.query_one("SELECT balance FROM users WHERE id = ?",
+                        (r2["user"]["id"],))["balance"] == 0
+
+
+def test_cargos_consumen_primero_el_bienvenida():
+    """El cobro consume primero el tramo de bienvenida: solo caduca lo sin usar."""
+    w = _con_tienda("wb_charge_p@x.gq")
+    h = w["headers"]
+    uid = w["uid"]
+    # Suscripción Premium con saldo: 2.500 FCFA salen del tramo de bienvenida
+    rc = client.post("/api/subscription", headers=h, json={"plan": "premium", "period": "mensual"})
+    assert rc.status_code == 200, rc.text
+    fila = db.query_one("SELECT balance, welcome_balance FROM users WHERE id = ?", (uid,))
+    assert fila["balance"] == 47500 and fila["welcome_balance"] == 47500
+    # Segundo cargo (promoción de pago simulada con charge directo): sigue bajando el bienvenida
+    user_mut = dict(db.query_one("SELECT * FROM users WHERE id = ?", (uid,)))
+    res = monetization.charge(user_mut, 1000, "Promoción test", [])
+    assert res["ok"] and user_mut["welcome_balance"] == 46500 and user_mut["balance"] == 46500
+
+
+def test_caducidad_barrido_diario_idempotente():
+    """A los 30 días expira lo SIN USAR: exactamente el tramo restante, una sola vez."""
+    r = _register("wb_exp_p@x.gq")
+    uid = r["user"]["id"]
+    # Usuario que YA recibió el bienvenida y gastó 1.000: quedan 49.000 por caducar
+    db.execute("UPDATE users SET balance = 49000, welcome_balance = 49000, welcome_granted = 1, "
+               "welcome_expires_at = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), uid))
+    res = jobs.run_job("caducidad", jobs.expiry_cycle)
+    assert res.get("ok", True)
+    fila = db.query_one("SELECT balance, welcome_balance FROM users WHERE id = ?", (uid,))
+    assert fila["balance"] == 0 and fila["welcome_balance"] == 0, "lo sin usar caduca entero"
+    trans = db.query_one("SELECT amount FROM transactions WHERE user_id = ? AND length(replace(lower(concept), 'bienvenida', '')) < length(lower(concept))",
+                         (uid,))
+    assert trans and trans["amount"] == -49000, "la caducidad queda registrada en el historial"
+    # IDEMPOTENTE: re-ejecutar el barrido no descuenta de nuevo
+    n_antes = db.query_one("SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? AND length(replace(lower(concept), 'bienvenida', '')) < length(lower(concept))",
+                           (uid,))["c"]
+    jobs.run_job("caducidad", jobs.expiry_cycle)
+    fila2 = db.query_one("SELECT balance, welcome_balance FROM users WHERE id = ?", (uid,))
+    assert fila2["balance"] == 0 and fila2["welcome_balance"] == 0
+    assert db.query_one("SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? AND length(replace(lower(concept), 'bienvenida', '')) < length(lower(concept))",
+                        (uid,))["c"] == n_antes
+    # saldo NO bienvenida nunca se toca: recarga confirmada previa permanece
+    db.execute("UPDATE users SET balance = 3000 WHERE id = ?", (uid,))
+    jobs.run_job("caducidad", jobs.expiry_cycle)
+    assert db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"] == 3000
+
+
+def test_caducidad_perezosa_al_autenticarse():
+    """Además del barrido diario, al autenticarse el bienvenida vencido caduca."""
+    r = _register("wb_lazy_p@x.gq")
+    email = r["user"]["email"]
+    uid = r["user"]["id"]
+    # Usuario que recibió el bienvenida y dejó vencer el mes sin usar nada
+    db.execute("UPDATE users SET balance = 50000, welcome_balance = 50000, welcome_granted = 1, "
+               "welcome_expires_at = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(), uid))
+    rl = client.post("/api/auth/login", json={"email": email, "password": "secret1"}).json()
+    assert rl["user"]["balance"] == 0 and rl["user"]["welcome_balance"] == 0
+    fila = db.query_one("SELECT balance, welcome_balance FROM users WHERE id = ?", (uid,))
+    assert fila["balance"] == 0 and fila["welcome_balance"] == 0, "persistido en BD"
+
+
+def test_bienvenida_no_reaparece_ni_caduca_dos_veces():
+    """Un saldo posterior (recarga confirmada) NO se ve afectado por la caducidad
+    del bienvenida, y un usuario sin tramo de bienvenida nunca recibe descuentos."""
+    r = _register("wb_nore_p@x.gq")
+    uid = r["user"]["id"]
+    # bienvenida ya concedida y consumida por cargos; saldo normal de 20.000 (recarga)
+    db.execute("UPDATE users SET balance = 20000, welcome_balance = 0, welcome_granted = 1, "
+               "welcome_expires_at = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), uid))
+    jobs.run_job("caducidad", jobs.expiry_cycle)
+    assert db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"] == 20000
+    u = db.query_one("SELECT * FROM users WHERE id = ?", (uid,))
+    assert monetization.apply_welcome_expiry(dict(u)) == 0

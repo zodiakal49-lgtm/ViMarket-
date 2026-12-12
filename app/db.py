@@ -674,6 +674,13 @@ ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS reviewed_by INTEGER;
 ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 ALTER TABLE image_moderations ADD COLUMN IF NOT EXISTS review_result TEXT;
 ALTER TABLE users ALTER COLUMN consent_opportunities SET DEFAULT 0;
+-- Saldo de bienvenida (DECISIÓN APROBADA): 50.000 FCFA al crear la primera
+-- Tienda con un plan elegido; caduca a los 30 días; lo que quede sin usar
+-- expira (los cargos consumen primero el bienvenida). welcome_granted evita
+-- dobles concesiones por borrar/recrear Tiendas.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_balance INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_expires_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_granted INTEGER DEFAULT 0;
 -- Consumo idempotente de eventos (PROMPT 1 §13)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
@@ -697,12 +704,14 @@ def _init_postgres() -> None:
     migrate_approved_plans_once()
     migrate_current_plan_catalog_once()
     migrate_opportunities_consent_once()
+    migrate_approved_catalog_final_once()
 
 
 MIGRATION_PLAN_CATALOG = "v1_catalogo_planes_2025"
 MIGRATION_PLAN_CATALOG_APPROVED = "v2_catalogo_planes_aprobado_2026"
 MIGRATION_CURRENT_PLAN_CATALOG = "v4_catalogo_planes_vigente_2026"
 MIGRATION_OPPORTUNITIES_CONSENT = "v3_consent_oportunidades_optin_2026"
+MIGRATION_APPROVED_CATALOG_FINAL = "v5_catalogo_aprobado_definitivo_2026"
 
 
 def migrate_old_plans_once() -> bool:
@@ -804,15 +813,18 @@ def migrate_current_plan_catalog_once() -> bool:
             # v2 pudo haber convertido cuentas Premium a la clave Profesional.
             # Se conserva Premium cuando la última activación registrada dice
             # Premium; las demás cuentas Profesional pasan a Pro.
+            # SQL portable SQLite/PostgreSQL: substr() para prefijo y el truco
+            # length(replace(...)) para contención (position() solo existe en PG
+            # e instr() solo en SQLite; además LIKE con '%' pelado rompe psycopg2).
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'profesional' THEN CASE WHEN EXISTS (
                     SELECT 1 FROM transactions t
                     WHERE t.user_id = users.id
-                      AND t.concept LIKE 'Suscripción%'
-                      AND lower(t.concept) LIKE '%premium%'
+                      AND substr(t.concept, 1, 11) = 'Suscripción'
+                      AND length(replace(lower(t.concept), 'premium', '')) < length(lower(t.concept))
                       AND t.id = (SELECT MAX(t2.id) FROM transactions t2
                                   WHERE t2.user_id = users.id
-                                    AND t2.concept LIKE 'Suscripción%')
+                                    AND substr(t2.concept, 1, 11) = 'Suscripción')
                 ) THEN 'premium' ELSE 'pro' END
                 WHEN 'basica' THEN 'gratis'
                 WHEN 'empresarial' THEN 'business'
@@ -832,6 +844,72 @@ def migrate_current_plan_catalog_once() -> bool:
                     ELSE plan END
                 WHERE status = 'pendiente'
                   AND plan IN ('basica','profesional','empresarial','business')""")
+        return True
+    except Exception as exc:
+        msg = str(exc).upper()
+        if "UNIQUE" in msg or "DUPLICATE" in msg:
+            return False
+        raise
+
+
+def migrate_approved_catalog_final_once() -> bool:
+    """Migración VERSIONADA final hacia el catálogo COMERCIAL APROBADO
+    (docs/VIMARKET_BUSINESS_RULES.md): Básica, Premium, Business y Empresarial.
+
+    Corrige en una sola pasada las conversiones hacia el catálogo SUSTITUIDO
+    hechas por v2/v4 (basica->gratis, empresarial->business, premium->pro):
+    - gratis/basico -> basica (ambos gratuitos en su catálogo de origen).
+    - profesional/pro -> premium (2.500 FCFA/mes, el mismo precio de
+      Profesional; las cuentas Premium desplazadas a 'pro' recuperan Premium).
+    - business -> empresarial SOLO cuando el historial de suscripciones del
+      usuario acredita una suscripción Empresarial (misma técnica basada en
+      evidencia que usa v4); el resto conserva Business.
+    Las solicitudes de pago pendientes se actualizan a los importes aprobados
+    para que puedan confirmarse; el historial financiero confirmado no se toca.
+    """
+    try:
+        with atomic() as conn:
+            already = conn.execute(
+                "SELECT 1 FROM migrations WHERE name = ?",
+                (MIGRATION_APPROVED_CATALOG_FINAL,)).fetchone()
+            if already:
+                return False
+            conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+                (MIGRATION_APPROVED_CATALOG_FINAL, now_iso()))
+            conn.execute("""UPDATE users SET plan = CASE plan
+                WHEN 'gratis' THEN 'basica'
+                WHEN 'basico' THEN 'basica'
+                WHEN 'profesional' THEN 'premium'
+                WHEN 'pro' THEN 'premium'
+                WHEN 'business' THEN CASE WHEN EXISTS (
+                    SELECT 1 FROM transactions t
+                    WHERE t.user_id = users.id
+                      AND substr(t.concept, 1, 11) = 'Suscripción'
+                      AND length(replace(lower(t.concept), 'empresarial', '')) < length(lower(t.concept))
+                      AND t.id = (SELECT MAX(t2.id) FROM transactions t2
+                                  WHERE t2.user_id = users.id
+                                    AND substr(t2.concept, 1, 11) = 'Suscripción')
+                ) THEN 'empresarial' ELSE 'business' END
+                ELSE plan END
+                WHERE plan IN ('gratis','basico','profesional','pro','business')""")
+            conn.execute("""UPDATE payment_requests SET
+                amount = CASE plan
+                    WHEN 'gratis' THEN 0
+                    WHEN 'basico' THEN 0
+                    WHEN 'profesional' THEN CASE WHEN period IN ('anual','annual') THEN 25000 ELSE 2500 END
+                    WHEN 'pro' THEN CASE WHEN period IN ('anual','annual') THEN 25000 ELSE 2500 END
+                    WHEN 'business' THEN CASE WHEN period IN ('anual','annual') THEN 150000 ELSE 10000 END
+                    ELSE amount END,
+                plan = CASE plan
+                    WHEN 'gratis' THEN 'basica'
+                    WHEN 'basico' THEN 'basica'
+                    WHEN 'profesional' THEN 'premium'
+                    WHEN 'pro' THEN 'premium'
+                    WHEN 'business' THEN 'business'
+                    ELSE plan END
+                WHERE status = 'pendiente'
+                  AND plan IN ('gratis','basico','profesional','pro','business')""")
         return True
     except Exception as exc:
         msg = str(exc).upper()
@@ -911,6 +989,14 @@ def init_db() -> None:
     rcols = {r[1] for r in conn.execute("PRAGMA table_info(risk_events)").fetchall()}
     if "revisiones" not in rcols:
         conn.execute("ALTER TABLE risk_events ADD COLUMN revisiones TEXT DEFAULT '[]'")
+    # Saldo de bienvenida (DECISIÓN APROBADA): 50.000 FCFA, caducidad a 30 días
+    ucols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "welcome_balance" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_balance INTEGER DEFAULT 0")
+    if "welcome_expires_at" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_expires_at TEXT")
+    if "welcome_granted" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_granted INTEGER DEFAULT 0")
     # Consumo idempotente de eventos (PROMPT 1 §13): marca de agua + errores
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     if "processed" not in ecols:
@@ -924,6 +1010,7 @@ def init_db() -> None:
     migrate_approved_plans_once()
     migrate_current_plan_catalog_once()
     migrate_opportunities_consent_once()
+    migrate_approved_catalog_final_once()
 
 
 from contextlib import contextmanager
