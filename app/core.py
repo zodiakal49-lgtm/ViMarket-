@@ -1625,12 +1625,15 @@ def confirm_need(need_id: int, request: Request):
         "expires_at": need.get("expires_at"),
         "consentimientos": {"oportunidades": True},
     }
-    db.execute(
-        "UPDATE needs SET demand_state = 'confirmada', demand_confirmed_at = ?, demand_snapshot = ?, "
-        "demand_updated_at = ?, demand_origin = COALESCE(demand_origin, 'formulario') WHERE id = ?",
-        (db.now_iso(), jd(snapshot), db.now_iso(), need_id))
-    log_event(u["id"], "need_confirmed", "need", need_id, need["module"], need["category"],
-              {"version": need.get("demand_version", 1)})
+    # Outbox atómico (PROMPT 2 §3): la confirmación (operación de negocio) y su
+    # evento need_confirmed se guardan en la MISMA transacción.
+    with db.atomic() as conn:
+        conn.execute(
+            "UPDATE needs SET demand_state = 'confirmada', demand_confirmed_at = ?, demand_snapshot = ?, "
+            "demand_updated_at = ?, demand_origin = COALESCE(demand_origin, 'formulario') WHERE id = ?",
+            (db.now_iso(), jd(snapshot), db.now_iso(), need_id))
+        log_event(u["id"], "need_confirmed", "need", need_id, need["module"], need["category"],
+                  {"version": need.get("demand_version", 1)}, conn=conn)
     # Evaluación A/B/C al confirmar + estado real resultante
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (need_id,))
     resultado = _evaluar_demanda(need)
@@ -1676,8 +1679,11 @@ def resume_need(need_id: int, request: Request):
 def cancel_need(need_id: int, request: Request):
     u = require_user(request)
     need = _get_need_propio(need_id, u)
-    _actualizar_estado_demanda(need_id, "cancelada")
-    log_event(u["id"], "need_cancelled", "need", need_id, need["module"], need["category"])
+    # Outbox atómico (PROMPT 2 §3): estado + evento en la misma transacción.
+    with db.atomic() as conn:
+        conn.execute("UPDATE needs SET demand_state = 'cancelada', demand_updated_at = ? WHERE id = ?",
+                     (db.now_iso(), need_id))
+        log_event(u["id"], "need_cancelled", "need", need_id, need["module"], need["category"], conn=conn)
     return {"ok": True, "id": need_id, "demand_state": "cancelada"}
 
 
@@ -1687,8 +1693,11 @@ def satisfy_need(need_id: int, request: Request):
     aprendizaje para el sistema (§7.5)."""
     u = require_user(request)
     need = _get_need_propio(need_id, u)
-    _actualizar_estado_demanda(need_id, "satisfecha")
-    log_event(u["id"], "need_satisfied", "need", need_id, need["module"], need["category"])
+    # Outbox atómico (PROMPT 2 §3): estado + evento en la misma transacción.
+    with db.atomic() as conn:
+        conn.execute("UPDATE needs SET demand_state = 'satisfecha', demand_updated_at = ? WHERE id = ?",
+                     (db.now_iso(), need_id))
+        log_event(u["id"], "need_satisfied", "need", need_id, need["module"], need["category"], conn=conn)
     return {"ok": True, "id": need_id, "demand_state": "satisfecha"}
 
 
@@ -1793,22 +1802,26 @@ def intent_confirmar(detected_id: int, data: IntentConfirm | None = None, reques
         "consentimientos": {"oportunidades": True},
         "origen": "intencion_detectada",
     }
-    nid = db.execute(
-        """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
-               budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
-               wanted_offers, demand_state, demand_confirmed_at, demand_version, demand_snapshot,
-               demand_updated_at, demand_origin, expires_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (u["id"], module, categoria, int(bool(_valor("any_category", False))), listing_type, titulo,
-         _valor("description", "Necesidad confirmada a partir de tu interés detectado."), budget_max,
-         budget_min, _valor("city"), int(bool(_valor("any_city", False))), _valor("brand"),
-         _valor("model"), _valor("condition"), jd(_valor("tags", []) or []), 0,
-         snapshot["wanted_offers"], "confirmada", now, 1, jd(snapshot), now,
-         "intencion_detectada", snapshot["expires_at"], now))
-    db.execute("UPDATE detected_demands SET feedback = 'confirmada', need_id = ?, level = 'demanda_confirmada', updated_at = ? WHERE id = ?",
-               (nid, now, detected_id))
-    log_event(u["id"], "need_confirmed", "need", nid, module, categoria,
-              {"origen": "intencion_confirmada", "version": 1})
+    # Outbox atómico (PROMPT 2 §3 y §4): la necesidad confirmada, el feedback de
+    # la intención y su evento need_confirmed se guardan en UNA transacción.
+    with db.atomic() as conn:
+        cur = conn.execute(
+            """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
+                   budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
+                   wanted_offers, demand_state, demand_confirmed_at, demand_version, demand_snapshot,
+                   demand_updated_at, demand_origin, expires_at, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (u["id"], module, categoria, int(bool(_valor("any_category", False))), listing_type, titulo,
+             _valor("description", "Necesidad confirmada a partir de tu interés detectado."), budget_max,
+             budget_min, _valor("city"), int(bool(_valor("any_city", False))), _valor("brand"),
+             _valor("model"), _valor("condition"), jd(_valor("tags", []) or []), 0,
+             snapshot["wanted_offers"], "confirmada", now, 1, jd(snapshot), now,
+             "intencion_detectada", snapshot["expires_at"], now))
+        nid = getattr(cur, "lastrowid", 0) or 0
+        conn.execute("UPDATE detected_demands SET feedback = 'confirmada', need_id = ?, level = 'demanda_confirmada', updated_at = ? WHERE id = ?",
+                     (nid, now, detected_id))
+        log_event(u["id"], "need_confirmed", "need", nid, module, categoria,
+                  {"origen": "intencion_confirmada", "version": 1}, conn=conn)
     # 3) Evaluación A/B/C inmediata (idéntica a la del formulario)
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
     resultado = _evaluar_demanda(need)

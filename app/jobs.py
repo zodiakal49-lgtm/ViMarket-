@@ -283,9 +283,13 @@ def demand_cycle() -> dict:
         "UPDATE needs SET demand_state = 'caducada', demand_updated_at = ? "
         "WHERE expires_at IS NOT NULL AND expires_at < ? "
         "AND demand_state NOT IN ('cancelada','satisfecha','caducada')", (now, now))
-    # 2) Reevaluación continua de necesidades vivas
+    # 2) Reevaluación continua de necesidades vivas (incluidas las que estaban
+    # con_coincidencias: si la oferta compatible se vende, se retira o caduca,
+    # el estado BAJA de nuevo — la máquina de estados refleja la situación real
+    # y no conserva estados optimistas obsoletos, PROMPT 2 §5.3).
     vivas = db.query(
-        "SELECT * FROM needs WHERE demand_state IN ('confirmada','en_busqueda','con_alternativas','no_resuelta')")
+        "SELECT * FROM needs WHERE demand_state IN ('confirmada','en_busqueda',"
+        "'con_coincidencias','con_alternativas','no_resuelta')")
     mapa = {"con_coincidencias": "con_coincidencias", "con_alternativas": "con_alternativas",
             "no_resuelta": "no_resuelta"}
     reevaluadas = cubiertas = 0

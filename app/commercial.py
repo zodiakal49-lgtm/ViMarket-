@@ -1088,25 +1088,30 @@ def admin_review_risk(risk_id: int, data: RiskReview, request: Request):
     validas = {"observacion", "verificacion_adicional", "limitacion_temporal", "suspension", "descartado"}
     if data.accion not in validas:
         raise HTTPException(400, f"Acción no válida. Usa una de: {', '.join(sorted(validas))}.")
-    previo = db.query_one("SELECT revisiones FROM risk_events WHERE id = ?", (risk_id,))
-    if not previo:
-        raise HTTPException(404, "Evento de riesgo no encontrado.")
-    historial = previo.get("revisiones") or []
-    if isinstance(historial, str):
-        try:
-            historial = json.loads(historial)
-        except (json.JSONDecodeError, ValueError):
-            historial = []
-    # Auditoría completa (PROMPT 2 §9.4): quién decidió, cuándo, cómo y por qué;
-    # las revisiones anteriores se conservan (nunca se sobrescriben).
-    historial = list(historial) + [{"admin_id": admin["id"], "fecha": db.now_iso(),
-                                    "accion": data.accion, "resultado": data.resultado}]
-    n = db.execute_rowcount(
-        "UPDATE risk_events SET accion = ?, revisado = 1, resultado = ?, revisiones = ? WHERE id = ?",
-        (data.accion, f"{data.resultado} | por admin {admin['id']} el {db.now_iso()}",
-         json.dumps(historial, ensure_ascii=False), risk_id))
-    if n == 0:
-        raise HTTPException(404, "Evento de riesgo no encontrado.")
+    # Lectura-modificación-escritura ATÓMICA (PROMPT 2 §9.4): dentro de una
+    # transacción (BEGIN IMMEDIATE en SQLite, SELECT ... FOR UPDATE en PG) para
+    # que dos administradores simultáneos no pierdan revisiones del historial.
+    with db.atomic() as conn:
+        previo = conn.execute("SELECT * FROM risk_events WHERE id = ?", (risk_id,)).fetchone()
+        if previo is None:
+            raise HTTPException(404, "Evento de riesgo no encontrado.")
+        previo = db.row_to_dict(previo) if not isinstance(previo, dict) else previo
+        historial = previo.get("revisiones") or []
+        if isinstance(historial, str):
+            try:
+                historial = json.loads(historial)
+            except (json.JSONDecodeError, ValueError):
+                historial = []
+        # Auditoría completa (PROMPT 2 §9.4): quién decidió, cuándo, cómo y por qué;
+        # las revisiones anteriores se conservan (nunca se sobrescriben).
+        historial = list(historial) + [{"admin_id": admin["id"], "fecha": db.now_iso(),
+                                        "accion": data.accion, "resultado": data.resultado}]
+        n = conn.execute(
+            "UPDATE risk_events SET accion = ?, revisado = 1, resultado = ?, revisiones = ? WHERE id = ?",
+            (data.accion, f"{data.resultado} | por admin {admin['id']} el {db.now_iso()}",
+             json.dumps(historial, ensure_ascii=False), risk_id)).rowcount
+        if not n:
+            raise HTTPException(404, "Evento de riesgo no encontrado.")
     return {"ok": True, "id": risk_id, "accion": data.accion, "revisiones": len(historial)}
 
 

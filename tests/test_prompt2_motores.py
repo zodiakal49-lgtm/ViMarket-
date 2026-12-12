@@ -261,6 +261,32 @@ def test_14_caducada_no_genera_oportunidades_ni_reevaluacion():
     assert not vivas
 
 
+def test_ciclo_demanda_degrada_con_coincidencias_si_la_oferta_desaparece():
+    """AUDITORÍA PROMPT 2 (§5.3): la máquina de estados refleja la situación REAL.
+    Si la oferta que cubría una necesidad con_coincidencias se vende/retira,
+    el ciclo de demanda BAJA el estado (nunca conserva un optimismo obsoleto)."""
+    import app.jobs as jobs
+    h = _headers("degrada_p2@x.gq")
+    otro = _user("degrada_vend_p2@x.gq")
+    # necesidad con UNA sola oferta capaz de cubrirla (marca/modelo únicos):
+    # así la única vía de quedar con_coincidencias es esa publicación
+    r = _need_propio(h, module="compra_venta", category="Hogar",
+                     title="Bomba de agua solar BW-1", brand="Sol", model="BW-1",
+                     budget_max=60_000, city="Bata")
+    nid = r["id"]
+    lid = _listing(otro, title="Bomba de agua solar BW-1 nueva", module="compra_venta",
+                   category="Hogar", brand="Sol", model="BW-1", price=50_000)
+    client.post(f"/api/needs/{nid}/confirmar", headers=h)
+    estado = db.query_one("SELECT demand_state FROM needs WHERE id = ?", (nid,))["demand_state"]
+    assert estado == "con_coincidencias", "precondición: la oferta la cubre"
+    # la oferta desaparece (se vende): la necesidad ya NO está cubierta
+    db.execute("UPDATE listings SET sold = 1, status = 'vendida' WHERE id = ?", (lid,))
+    jobs.run_job("demanda", jobs.demand_cycle)
+    nuevo = db.query_one("SELECT demand_state FROM needs WHERE id = ?", (nid,))["demand_state"]
+    assert nuevo in ("con_alternativas", "no_resuelta", "en_busqueda"), \
+        f"el estado baja al desaparecer la oferta (era con_coincidencias, quedó {nuevo})"
+
+
 # ================================================================ Intención (15-18)
 def test_15_18_intencion_privacidad():
     h = _headers("intent_p2@x.gq")
@@ -475,6 +501,27 @@ def test_39_42_eventos_idempotentes_reintento_recuperacion_outbox():
     # (precio 100 y Toyota Hilux la volverían coincidencia exacta ajena al seed)
     db.execute("DELETE FROM events WHERE target_type = 'listing' AND target_id = ?", (fila["id"],))
     db.execute("DELETE FROM listings WHERE id = ?", (fila["id"],))
+    # (42b) el MISMO patrón atómico rige la confirmación de una necesidad:
+    # si el evento need_confirmed falla, la confirmación NO queda a medias
+    h = _headers("outbox_conf_p2@x.gq")
+    rn = _need_propio(h)
+    nid_conf = rn["id"]
+    import app.core as core2
+    orig_le2 = core2.log_event
+    try:
+        def _boom_conf(*a, **k):
+            raise RuntimeError("BD caída al insertar el evento de confirmación")
+        core2.log_event = _boom_conf
+        with contextlib.suppress(RuntimeError):
+            client.post(f"/api/needs/{nid_conf}/confirmar", headers=h)
+    finally:
+        core2.log_event = orig_le2
+    estado_conf = db.query_one("SELECT demand_state FROM needs WHERE id = ?", (nid_conf,))["demand_state"]
+    assert estado_conf != "confirmada", "sin evento la confirmación no queda a medias (outbox atómico)"
+    # y con el flujo normal, confirmación + evento need_confirmed existen JUNTOS
+    client.post(f"/api/needs/{nid_conf}/confirmar", headers=h)
+    ev_conf = db.query_one("SELECT id FROM events WHERE event_type = 'need_confirmed' AND target_id = ?", (nid_conf,))
+    assert ev_conf, "confirmación guardada con su evento en la misma transacción"
 
 
 def test_44_45_ciclos_programados_y_token_obligatorio():

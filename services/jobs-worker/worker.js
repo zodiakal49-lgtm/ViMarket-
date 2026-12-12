@@ -13,15 +13,19 @@
 //   VIMARKET_JOBS_POLL_SECONDS Intervalo de sondeo de colas (default 10)
 //
 // Trabajos que ejecuta (llamando a la API, que mantiene la logica de negocio):
-//   recordatorios_caducidad  -> POST /api/internal/jobs/recordatorios
-//   caducar_publicaciones    -> POST /api/internal/jobs/caducidad
-//   motor_relaciones         -> POST /api/internal/jobs/relaciones
-//   distribuir_oportunidades -> POST /api/internal/jobs/oportunidades
-//   limpiar_indices          -> POST /api/internal/jobs/indices
-//   reembed_pendientes       -> POST /api/internal/jobs/embeddings
-//   ciclo_eventos            -> POST /api/internal/jobs/eventos   (PROMPT 2)
-//   ciclo_demanda            -> POST /api/internal/jobs/demanda   (PROMPT 2)
-//   ciclo_riesgos            -> POST /api/internal/jobs/riesgos   (PROMPT 2)
+// Los cron coinciden EXACTAMENTE con los de APScheduler (run.py, PROMPT 2 §3):
+// una misma logica, dos disparadores, horarios identicos.
+//   recordatorios_caducidad  -> POST /api/internal/jobs/recordatorios          (07:00)
+//   caducar_publicaciones    -> POST /api/internal/jobs/caducidad              (05:00)
+//   limpieza_huerfanos       -> POST /api/internal/jobs/limpieza_huerfanos     (04:30)
+//   motor_relaciones         -> POST /api/internal/jobs/relaciones             (cada 10 min)
+//   distribuir_oportunidades -> POST /api/internal/jobs/oportunidades          (hora en punto)
+//   limpiar_indices          -> POST /api/internal/jobs/indices                (cada hora)
+//   reembed_pendientes       -> POST /api/internal/jobs/embeddings             (05:30)
+//   automatizaciones         -> POST /api/internal/jobs/automatizaciones       (cada 5 min)
+//   ciclo_eventos            -> POST /api/internal/jobs/eventos   (cada minuto, PROMPT 2)
+//   ciclo_demanda            -> POST /api/internal/jobs/demanda   (cada 15 min, PROMPT 2)
+//   ciclo_riesgos            -> POST /api/internal/jobs/riesgos   (minuto :20, PROMPT 2)
 //
 // Idempotencia: los endpoints internos registran cada ejecucion en la tabla
 // job_runs y son seguros ante reintentos (pg-boss reintenta ante error HTTP 5xx).
@@ -53,11 +57,12 @@ const QUEUES = [
   { name: 'ciclo_demanda', endpoint: '/api/internal/jobs/demanda', cron: '*/15 * * * *' },
   { name: 'ciclo_riesgos', endpoint: '/api/internal/jobs/riesgos', cron: '20 * * * *' },
   { name: 'recordatorios_caducidad', endpoint: '/api/internal/jobs/recordatorios', cron: '0 7 * * *' },
-  { name: 'caducar_publicaciones', endpoint: '/api/internal/jobs/caducidad', cron: '30 3 * * *' },
+  { name: 'caducar_publicaciones', endpoint: '/api/internal/jobs/caducidad', cron: '0 5 * * *' },
+  { name: 'limpieza_huerfanos', endpoint: '/api/internal/jobs/limpieza_huerfanos', cron: '30 4 * * *' },
   { name: 'motor_relaciones', endpoint: '/api/internal/jobs/relaciones', cron: '*/10 * * * *' },
   { name: 'distribuir_oportunidades', endpoint: '/api/internal/jobs/oportunidades', cron: '0 * * * *' },
-  { name: 'limpiar_indices', endpoint: '/api/internal/jobs/indices', cron: '0 4 * * *' },
-  { name: 'reembed_pendientes', endpoint: '/api/internal/jobs/embeddings', cron: '0 5 * * *' },
+  { name: 'limpiar_indices', endpoint: '/api/internal/jobs/indices', cron: '0 * * * *' },
+  { name: 'reembed_pendientes', endpoint: '/api/internal/jobs/embeddings', cron: '30 5 * * *' },
   { name: 'automatizaciones', endpoint: '/api/internal/jobs/automatizaciones', cron: '*/5 * * * *' },
 ];
 
