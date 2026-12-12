@@ -59,7 +59,35 @@ Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercan
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
-- `static/` — PWA vanilla · `tests/` — 171 tests (pytest; suite PostgreSQL real con pgserver: 179 passed)
+- `static/` — PWA vanilla · `tests/` — 193 tests (pytest; SQLite: 184 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 192 passed + 1 skip)
+- `services/jobs-worker/worker.js` — worker pg-boss (Node) que consume las colas de automatizaciones y dispara los ciclos programados de los motores (ver abajo)
+- `run.py` — arranque local: API + APScheduler con los 12 trabajos periódicos, incluidos los tres ciclos de motores
+
+## Ciclos automáticos de los motores (PROMPT 2)
+
+Los tres ciclos están programados EN PARALELO en las dos infraestructuras existentes (sin segunda cola):
+
+| Ciclo | APScheduler (`run.py`) | pg-boss (`worker.js`) | Endpoint interno | Función |
+|---|---|---|---|---|
+| `ciclo_eventos` | cada 60 s | cron `*/1 * * * *` | `POST /api/internal/jobs/eventos` | outbox: procesa eventos pendientes, reintenta y recupera dead-letter; búsqueda inversa oferta→demanda |
+| `ciclo_demanda` | cada 15 min | cron `*/15 * * * *` | `POST /api/internal/jobs/demanda` | reevalúa necesidades, detecta nuevas coincidencias/alternativas, caduca vencidas |
+| `ciclo_riesgos` | minuto 20 de cada hora | cron `20 * * * *` | `POST /api/internal/jobs/riesgos` | detectores preventivos + consolidación transversal de señales |
+
+Todos con `max_instances=1` y `coalesce=True` (dos instancias nunca ejecutan el mismo trabajo a la vez).
+
+### Variables del worker pg-boss
+
+| Variable | Obligatoria | Descripción |
+|---|---|---|
+| `VIMARKET_DATABASE_URL` | Sí | PostgreSQL de producción (pg-boss crea su esquema aquí) |
+| `VIMARKET_API_URL` | Sí | URL base de la API FastAPI |
+| `VIMARKET_INTERNAL_TOKEN` | Sí | Token compartido para los endpoints internos; si falta, el worker ABORTA con `process.exit(1)` (nunca abre los endpoints) |
+
+Los endpoints `/api/internal/jobs/*` rechazan con 403 cualquier petición sin el token o con un token erróneo.
+
+### OCR de imágenes (moderación)
+
+El OCR usa Tesseract (binario del sistema) + phonenumbers y está limitado a la detección de NÚMEROS DE TELÉFONO. Instalación: `apt install tesseract-ocr` (o equivalente). Sin Tesseract, las subidas se marcan como "sin análisis" (nunca como revisadas) y se derivan a revisión; ningún otro análisis visual está permitido (ver `docs/DECISIONES_DEMANDA_INTENCION_Y_ALTERNATIVAS.md` §7).
 
 ## Visión integrada como funciones reales (PROMPT 1)
 

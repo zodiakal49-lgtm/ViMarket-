@@ -7,6 +7,8 @@
 // Variables:
 //   VIMARKET_DATABASE_URL      Cadena de conexion PostgreSQL (obligatoria)
 //   VIMARKET_INTERNAL_TOKEN    Token Bearer para llamar a endpoints internos de la API
+//                              (OBLIGATORIO: si falta, el worker se detiene; los
+//                              endpoints internos jamas quedan abiertos)
 //   VIMARKET_API_URL           URL base de la API ViMarket (default http://127.0.0.1:8000)
 //   VIMARKET_JOBS_POLL_SECONDS Intervalo de sondeo de colas (default 10)
 //
@@ -17,6 +19,9 @@
 //   distribuir_oportunidades -> POST /api/internal/jobs/oportunidades
 //   limpiar_indices          -> POST /api/internal/jobs/indices
 //   reembed_pendientes       -> POST /api/internal/jobs/embeddings
+//   ciclo_eventos            -> POST /api/internal/jobs/eventos   (PROMPT 2)
+//   ciclo_demanda            -> POST /api/internal/jobs/demanda   (PROMPT 2)
+//   ciclo_riesgos            -> POST /api/internal/jobs/riesgos   (PROMPT 2)
 //
 // Idempotencia: los endpoints internos registran cada ejecucion en la tabla
 // job_runs y son seguros ante reintentos (pg-boss reintenta ante error HTTP 5xx).
@@ -30,10 +35,23 @@ if (!DATABASE_URL) {
 }
 
 const API_URL = (process.env.VIMARKET_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
-const INTERNAL_TOKEN = process.env.VIMARKET_INTERNAL_TOKEN || '';
+const INTERNAL_TOKEN = (process.env.VIMARKET_INTERNAL_TOKEN || '').trim();
 const POLL_SECONDS = Number(process.env.VIMARKET_JOBS_POLL_SECONDS || 10);
 
+// Seguridad (PROMPT 2): sin token el worker NO arranca. Los endpoints internos
+// devuelven 403 sin token; si continuara, todos los trabajos fallarian y, peor,
+// tentaria a desactivar la proteccion. Fallo claro y seguro desde el inicio.
+if (!INTERNAL_TOKEN) {
+  console.error('[jobs-worker] Falta VIMARKET_INTERNAL_TOKEN: los endpoints internos de la API exigen Bearer token. Worker detenido.');
+  process.exit(1);
+}
+
 const QUEUES = [
+  // Motores continuos (PROMPT 2): los tres ciclos estan PROGRAMADOS y son los
+  // mismos que APScheduler ejecuta en run.py (una unica logica, dos disparadores).
+  { name: 'ciclo_eventos', endpoint: '/api/internal/jobs/eventos', cron: '*/1 * * * *' },
+  { name: 'ciclo_demanda', endpoint: '/api/internal/jobs/demanda', cron: '*/15 * * * *' },
+  { name: 'ciclo_riesgos', endpoint: '/api/internal/jobs/riesgos', cron: '20 * * * *' },
   { name: 'recordatorios_caducidad', endpoint: '/api/internal/jobs/recordatorios', cron: '0 7 * * *' },
   { name: 'caducar_publicaciones', endpoint: '/api/internal/jobs/caducidad', cron: '30 3 * * *' },
   { name: 'motor_relaciones', endpoint: '/api/internal/jobs/relaciones', cron: '*/10 * * * *' },

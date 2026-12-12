@@ -33,6 +33,8 @@ PESOS = {
     "cuenta_relacionada": 25,          # teléfono verificado/contacto compartido
     "precio_anomalo": 20,              # mediana de categoría ×8 o ÷8
     "creacion_masiva_cuentas": 30,     # ≥5 registros el mismo día con patrón común
+    "publicaciones_masivas": 25,       # ≥8 altas de publicaciones el mismo día
+    "evasion_limites_tiendas": 25,     # más Tiendas de las que autoriza el plan
 }
 SENALES_SUSPENSION = 3  # mínimo de señales distintas para SUGERIR suspensión
 
@@ -196,6 +198,47 @@ def price_anomalies(listings: list[dict]) -> list[dict]:
 
 
 # ------------------------------------------------------- creación masiva cuentas
+def mass_publications(listings: list[dict], umbral: int = 8) -> list[dict]:
+    """Altas masivas de publicaciones (PROMPT 2 §7): mismo vendedor con ≥
+    `umbral` publicaciones creadas el mismo día. Una señal de automatización
+    posible, nunca prueba de fraude por sí sola."""
+    por_dia: dict[tuple, int] = {}
+    for l in listings:
+        fecha = (l.get("created_at") or "")[:10]
+        owner = l.get("owner_id")
+        if not fecha or not owner:
+            continue
+        por_dia[(owner, fecha)] = por_dia.get((owner, fecha), 0) + 1
+    return [{"owner_id": o, "dia": f, "n": n}
+            for (o, f), n in sorted(por_dia.items()) if n >= umbral]
+
+
+def shop_limit_evasion(shops: list[dict], users_by_id: dict[int, dict],
+                       max_por_cuenta: int = 4) -> list[dict]:
+    """Posible evasión de límites de Tiendas (PROMPT 2 §7): una cuenta con más
+    Tiendas que el máximo del catálogo (4, Empresarial) o que su plan autorice.
+    Solo DETECTA y propone revisión: jamás bloquea por sí sola (estructuras
+    empresariales legítimas no se penalizan sin pruebas)."""
+    from . import catalog
+    por_owner: dict[int, int] = {}
+    for s in shops:
+        o = s.get("owner_id")
+        if o:
+            por_owner[o] = por_owner.get(o, 0) + 1
+    out = []
+    for owner, n in sorted(por_owner.items()):
+        u = users_by_id.get(owner) or {}
+        plan = catalog.PLANS.get(u.get("plan") or "", {}) or {}
+        limite_plan = plan.get("shops", 1) or 0
+        if limite_plan and n > limite_plan:
+            out.append({"owner_id": owner, "tiendas": n, "plan": u.get("plan"),
+                        "limite_plan": limite_plan})
+        elif n > max_por_cuenta:
+            out.append({"owner_id": owner, "tiendas": n, "plan": u.get("plan"),
+                        "limite_plan": limite_plan})
+    return out
+
+
 def account_burst(users: list[dict]) -> list[dict]:
     """≥5 cuentas registradas el MISMO día con patrón común (§9.3):
     misma ciudad y mismo user_type, o nombres muy similares.

@@ -1088,12 +1088,26 @@ def admin_review_risk(risk_id: int, data: RiskReview, request: Request):
     validas = {"observacion", "verificacion_adicional", "limitacion_temporal", "suspension", "descartado"}
     if data.accion not in validas:
         raise HTTPException(400, f"Acción no válida. Usa una de: {', '.join(sorted(validas))}.")
+    previo = db.query_one("SELECT revisiones FROM risk_events WHERE id = ?", (risk_id,))
+    if not previo:
+        raise HTTPException(404, "Evento de riesgo no encontrado.")
+    historial = previo.get("revisiones") or []
+    if isinstance(historial, str):
+        try:
+            historial = json.loads(historial)
+        except (json.JSONDecodeError, ValueError):
+            historial = []
+    # Auditoría completa (PROMPT 2 §9.4): quién decidió, cuándo, cómo y por qué;
+    # las revisiones anteriores se conservan (nunca se sobrescriben).
+    historial = list(historial) + [{"admin_id": admin["id"], "fecha": db.now_iso(),
+                                    "accion": data.accion, "resultado": data.resultado}]
     n = db.execute_rowcount(
-        "UPDATE risk_events SET accion = ?, revisado = 1, resultado = ? WHERE id = ?",
-        (data.accion, f"{data.resultado} | por admin {admin['id']} el {db.now_iso()}", risk_id))
+        "UPDATE risk_events SET accion = ?, revisado = 1, resultado = ?, revisiones = ? WHERE id = ?",
+        (data.accion, f"{data.resultado} | por admin {admin['id']} el {db.now_iso()}",
+         json.dumps(historial, ensure_ascii=False), risk_id))
     if n == 0:
         raise HTTPException(404, "Evento de riesgo no encontrado.")
-    return {"ok": True, "id": risk_id, "accion": data.accion}
+    return {"ok": True, "id": risk_id, "accion": data.accion, "revisiones": len(historial)}
 
 
 # ---------------------------------------------------------------------------
@@ -1157,20 +1171,94 @@ def admin_metrics(request: Request):
     por_modulo = {r["module"]: int(r["c"])
                   for r in db.query("SELECT module, COUNT(*) AS c FROM listings GROUP BY module")}
 
+    # --- PROMPT 2 §13: métricas ampliadas de los motores -------------------
+    # Demandas: ciclo de vida completo (creadas / confirmadas / pendientes /
+    # satisfechas / sin solución), a partir de estados y confirmaciones reales.
+    demandas_creadas = _c("SELECT COUNT(*) AS c FROM needs")
+    demandas_confirmadas = _c("SELECT COUNT(*) AS c FROM needs WHERE demand_confirmed_at IS NOT NULL")
+    demandas_satisfechas = _c("SELECT COUNT(*) AS c FROM needs WHERE demand_state = 'satisfecha'")
+    # Tiempo hasta encontrar coincidencia (confirmación → estado con_coincidencias):
+    # percentiles p50/p95/p99 calculados sobre observaciones reales; None si la
+    # muestra es insuficiente (<5). JAMÁS una estimación.
+    tiempos_min: list[float] = []
+    for n in db.query("SELECT demand_confirmed_at, demand_updated_at FROM needs "
+                      "WHERE demand_state = 'con_coincidencias'"):
+        ini, fin = n.get("demand_confirmed_at"), n.get("demand_updated_at")
+        if ini and fin:
+            try:
+                d1 = datetime.fromisoformat(str(ini).replace("Z", "+00:00"))
+                d2 = datetime.fromisoformat(str(fin).replace("Z", "+00:00"))
+                tiempos_min.append(max(0.0, (d2 - d1).total_seconds() / 60.0))
+            except (ValueError, TypeError):
+                continue
+
+    def _pctiles(valores: list[float]) -> dict:
+        if len(valores) < 5:
+            return {"p50": None, "p95": None, "p99": None, "muestra": len(valores),
+                    "nota": "muestra insuficiente" if len(valores) < 5 else None}
+        vs = sorted(valores)
+        def _p(q):
+            i = min(len(vs) - 1, max(0, round(q * (len(vs) - 1))))
+            return round(vs[i], 2)
+        return {"p50": _p(0.50), "p95": _p(0.95), "p99": _p(0.99), "muestra": len(vs), "nota": None}
+
+    # Intenciones detectadas (PROMPT 2 §13): el rechazo de una sugerencia es la
+    # etiqueta fiable de falso positivo disponible; nunca se inventan.
+    intenciones_detectadas = _c("SELECT COUNT(*) AS c FROM detected_demands")
+    # Vendedores referentes: oportunidades de demanda no cubierta distribuidas.
+    referentes_oportunidades = _c("SELECT COUNT(*) AS c FROM opportunities WHERE type = 'demanda_no_cubierta'")
+    # OCR de imágenes: solo teléfonos; 'sin_analisis' = tesseract no disponible
+    # (la foto NO fue revisada y queda registrado, nunca se afirma lo contrario).
+    ocr_total = _c("SELECT COUNT(*) AS c FROM image_moderations")
+    ocr_bloqueadas = _c("SELECT COUNT(*) AS c FROM image_moderations WHERE decision = 'bloqueada'")
+    ocr_revision = _c("SELECT COUNT(*) AS c FROM image_moderations WHERE decision = 'revisar'")
+    ocr_sin_analisis = _c("SELECT COUNT(*) AS c FROM image_moderations WHERE engine = 'no-ocr'")
+    # Latencias de jobs: p50/p95/p99 de duración de las últimas ejecuciones.
+    duraciones: list[float] = []
+    for jr in db.query("SELECT started_at, finished_at FROM job_runs WHERE finished_at IS NOT NULL "
+                       "ORDER BY id DESC LIMIT 500"):
+        try:
+            d1 = datetime.fromisoformat(str(jr["started_at"]).replace("Z", "+00:00"))
+            d2 = datetime.fromisoformat(str(jr["finished_at"]).replace("Z", "+00:00"))
+            duraciones.append(max(0.0, (d2 - d1).total_seconds()))
+        except (ValueError, TypeError):
+            continue
+    # Sincronización del índice de búsqueda y de vectores (errores reales).
+    try:
+        from .engine import search_index as _si
+        indice_error = _si.last_error()
+    except Exception:
+        indice_error = None
+    try:
+        from .engine.vector_store import vector_stats as _vs
+        vectores = _vs()
+    except Exception:
+        vectores = None
+
     return {
         "busqueda": {"consultas": busquedas, "sin_resultados": sin_resultados,
                      "tasa_sin_resultados": round(sin_resultados / busquedas, 4) if busquedas else None},
         "oportunidades": {"total": opps_total, "aceptadas": opps_claimed,
                           "descartadas": opps_dismissed, "tasa_aceptacion": aceptacion},
-        "intencion": {"confirmadas": dd_confirmadas, "rechazadas": dd_rechazadas,
+        "intencion": {"detectadas": intenciones_detectadas,
+                      "confirmadas": dd_confirmadas, "rechazadas": dd_rechazadas,
+                      "falsos_positivos_sugerencia_rechazada": dd_rechazadas,
                       "pendientes_de_feedback": dd_pendientes,
                       "tasa_confirmacion": round(dd_confirmadas / (dd_confirmadas + dd_rechazadas), 4)
                       if (dd_confirmadas + dd_rechazadas) else None},
-        "demandas": {"por_estado": por_estado},
+        "demandas": {"creadas": demandas_creadas, "confirmadas": demandas_confirmadas,
+                     "satisfechas": demandas_satisfechas, "por_estado": por_estado,
+                     "tiempo_hasta_coincidencia_min": _pctiles(tiempos_min)},
+        "referentes": {"oportunidades_demanda_no_cubierta": referentes_oportunidades},
         "seguridad": {"eventos_detectados": riesgos_total, "pendientes_revision": riesgos_revision,
                       "falsos_positivos_descartados": riesgos_falsos_positivos},
         "infraestructura": {"jobs_ok": jobs_ok, "jobs_fallidos": jobs_fallos,
-                            "eventos_pendientes": eventos_pendientes, "eventos_en_error": eventos_error},
+                            "eventos_pendientes": eventos_pendientes, "eventos_en_error": eventos_error,
+                            "latencia_jobs_segundos": _pctiles(duraciones),
+                            "indice_busqueda_ultimo_error": indice_error,
+                            "vectores": vectores},
+        "ocr_imagenes": {"total": ocr_total, "bloqueadas": ocr_bloqueadas,
+                         "en_revision": ocr_revision, "sin_analisis_tesseract": ocr_sin_analisis},
         "actividad_por_modulo": por_modulo,
         "nota": "Todas las métricas provienen de datos reales persistidos; None significa sin observaciones suficientes.",
     }

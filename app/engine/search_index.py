@@ -11,6 +11,7 @@ Complementa al motor NLP con capacidades de motor de búsqueda real:
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 
@@ -21,6 +22,36 @@ from whoosh.lang import stemmer_for_language
 from . import nlp
 
 _LOCK = threading.RLock()  # reentrante: _heal() reconstruye con el lock tomado
+_log = logging.getLogger("vimarket.search_index")
+_LAST_ERROR: dict | None = None  # último error definitivo (visible en métricas)
+
+
+def last_error() -> dict | None:
+    """Último error definitivo del índice (PROMPT 2 §9): la reparación fallida
+    NUNCA se oculta; PostgreSQL sigue siendo la fuente de verdad."""
+    return _LAST_ERROR
+
+
+def _record_error(op: str, exc: Exception) -> None:
+    global _LAST_ERROR
+    _LAST_ERROR = {"operacion": op, "error": str(exc)[:300], "fecha": db_now()}
+    _log.error("índice Whoosh: %s falló definitivamente: %s", op, exc)
+
+
+def db_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _doc_presente(listing_id) -> bool:
+    """Verifica que el documento esperado está en el índice tras reparar."""
+    try:
+        with _LOCK:
+            ix = _open()
+            with ix.searcher() as s:
+                return s.document_number(listing_id=str(listing_id)) is not None
+    except Exception:
+        return False
 _STEM_LANGS = {"es": "spanish", "fr": "french", "en": "english"}
 _analyzer_cache: dict[str, analysis.Analyzer] = {}
 
@@ -106,6 +137,11 @@ def rebuild(listings: list[dict]) -> int:
         with ix.writer(compound=False) as w:
             for listing in listings:
                 _write_doc(w, listing)
+        with ix.searcher() as s:
+            escritos = s.doc_count()
+        if escritos != len(listings):
+            _log.error("rebuild incompleto: %s docs para %s filas de la BD", escritos, len(listings))
+            _record_error("rebuild", RuntimeError(f"{escritos}/{len(listings)} documentos"))
     return len(listings)
 
 
@@ -127,12 +163,16 @@ def upsert(listing: dict) -> None:
                 _write_doc_after_delete(w, l)
     try:
         _op(listing)
-    except Exception:
+    except Exception as exc:
         try:
             _heal()
             _op(listing)
-        except Exception:
-            pass
+            # Verificación post-reparación (PROMPT 2 §9): el documento debe
+            # estar; si no lo está, es un fallo definitivo y se informa.
+            if not _doc_presente(listing.get("id")):
+                raise RuntimeError(f"documento {listing.get('id')} ausente tras reparar")
+        except Exception as exc2:
+            _record_error("upsert", exc2 or exc)
 
 
 def _write_doc_after_delete(writer, listing: dict) -> None:
@@ -148,12 +188,12 @@ def remove(listing_id: int) -> None:
                 w.delete_by_term("listing_id", str(lid))
     try:
         _op(listing_id)
-    except Exception:
+    except Exception as exc:
         try:
             _heal()
             _op(listing_id)
-        except Exception:
-            pass
+        except Exception as exc2:
+            _record_error("remove", exc2 or exc)
 
 
 def search(query: str, module: str | None = None, limit: int = 30,

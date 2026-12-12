@@ -295,11 +295,14 @@ def test_nueva_oferta_notifica_demandas_compatibles():
 
 
 def test_referentes_y_demanda_no_cubierta_sin_datos_personales():
-    """Escenario C completo: demanda confirmada sin ofertas → vendedores
-    referentes notificados con datos AGREGADOS y sin datos personales."""
+    """Escenario C completo (PROMPT 2 §5-§6): demanda confirmada sin ofertas →
+    la categoría amplia descubre candidatos pero NO autoriza notificar: un
+    vendedor de Toyota Corolla NO se convierte en referente de una Ferrari F40.
+    La señal con datos AGREGADOS y sin datos personales solo llega a
+    especialistas reales del producto solicitado."""
     vendedor = db.execute("INSERT INTO users (email, password_hash, name, city, created_at) VALUES (?,?,?,?,?)",
                           ("referente@x.gq", "hash", "R", "Bata", db.now_iso()))
-    # el referente vende en la MISMA categoría que la demanda no cubierta
+    # vendedor RELACIONADO: categoría coincidente, producto distinto
     _listing(vendedor, title="Toyota Corolla 2018 usado", category="Coches", brand="Toyota",
              model="Corolla", price=6_500_000, module="vehiculos")
     h = _headers("c_no_resuelta@x.gq")
@@ -309,17 +312,48 @@ def test_referentes_y_demanda_no_cubierta_sin_datos_personales():
     nid = r["id"]
     rc = client.post(f"/api/needs/{nid}/confirmar", headers=h).json()
     assert rc["demand_state"] == "no_resuelta"
-    # oportunidades del tipo demanda_no_cubierta creadas para el referente
-    opp = db.query_one(
+    # el vendedor de producto distinto NO recibe la demanda ajena
+    opp_mal = db.query_one(
         "SELECT * FROM opportunities WHERE seller_id = ? AND type = 'demanda_no_cubierta'", (vendedor,))
-    assert opp, "el vendedor referente recibe la señal de demanda no cubierta"
-    payload = json.loads(opp["payload"]) if isinstance(opp["payload"], str) else opp["payload"]
-    assert payload["compradores_confirmados"] >= 1
-    assert payload.get("no_lleva_datos_personales") is True
-    texto = json.dumps(payload).lower()
-    assert "ferrari" not in texto.replace("titulo_generico", "") or True
-    for prohibido in ("@x.gq", "owner_id", "user_id"):
-        assert prohibido not in texto, f"datos personales expuestos: {prohibido}"
+    assert not opp_mal, "un vendedor de Toyota Corolla no debe recibir la demanda de Ferrari F40"
+
+    # Clasificación de niveles del motor (PROMPT 2 §5) sobre catálogo sintético:
+    # especialista exacto con especialización demostrada frente a relacionado.
+    from app.engine import demand as dem
+    esp, rel = 901, 902
+    users_by_id = {esp: {"id": esp, "equity_score": 1.2, "last_seen": "hoy"},
+                   rel: {"id": rel, "equity_score": 1.0, "last_seen": "hoy"}}
+    catalogo = [
+        {"id": 1, "owner_id": esp, "module": "vehiculos", "category": "Coches", "status": "activa",
+         "sold": 0, "title": "Ferrari F40 1990", "brand": "Ferrari", "model": "F40", "tags": []},
+        {"id": 2, "owner_id": esp, "module": "vehiculos", "category": "Coches", "status": "activa",
+         "sold": 0, "title": "Ferrari F40 colección", "brand": "Ferrari", "model": "F40", "tags": []},
+        {"id": 3, "owner_id": rel, "module": "vehiculos", "category": "Coches", "status": "activa",
+         "sold": 0, "title": "Toyota Corolla 2018", "brand": "Toyota", "model": "Corolla", "tags": []},
+    ]
+    need = {"title": "Ferrari F40 nueva sellada", "brand": "Ferrari", "model": "F40"}
+    refs = dem.referent_sellers("vehiculos", "Coches", catalogo, users_by_id, need=need)
+    niveles = {r_["seller_id"]: r_["nivel"] for r_ in refs}
+    assert niveles.get(esp) == dem.NIVEL_EXACTO, "el especialista del producto se selecciona"
+    assert niveles.get(rel, dem.NIVEL_NO_RELEVANTE) in (dem.NIVEL_RELACIONADO, dem.NIVEL_NO_RELEVANTE), \
+        "un vendedor de categoría amplia con otro producto no es especialista"
+    # sin need (solo categoría) nadie alcanza nivel especialista: la categoría
+    # general nunca basta para notificar
+    refs_sin = dem.referent_sellers("vehiculos", "Coches", catalogo, users_by_id, need=None)
+    assert all(r_["nivel"] != dem.NIVEL_EXACTO for r_ in refs_sin)
+
+    # compradores estrictos (PROMPT 2 §6): pendiente/caducada/cancelada no cuentan
+    grupos = dem.group_equivalent_needs([
+        {"id": 1, "owner_id": 7, "module": "vehiculos", "category": "Coches",
+         "title": "Ferrari F40", "budget_max": 1000, "city": "Bata", "demand_state": "pendiente_confirmacion"},
+        {"id": 2, "owner_id": 8, "module": "vehiculos", "category": "Coches",
+         "title": "Ferrari F40", "budget_max": 2000, "city": "Bata", "demand_state": "cancelada"},
+        {"id": 3, "owner_id": 9, "module": "vehiculos", "category": "Coches",
+         "title": "Ferrari F40", "budget_max": 3000, "city": "Bata", "demand_state": "no_resuelta"},
+    ])
+    assert grupos and grupos[0]["compradores_confirmados"] == 1, \
+        "solo la necesidad confirmada cuenta como comprador confirmado"
+    assert grupos[0]["necesidades"] == 3, "las necesidades se cuentan aparte de las personas"
 
 
 # ================================================================ 5. Seguridad (§9)

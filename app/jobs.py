@@ -354,8 +354,43 @@ def risk_cycle() -> dict:
                 uid, "creacion_masiva_cuentas", ["creacion_masiva_cuentas"],
                 f"{b['cuentas']} cuentas creadas el {b['dia']} con patrón común: {', '.join(b['patron'])}")
 
+    # Publicaciones masivas (PROMPT 2 §7): posible automatización, nunca prueba
+    masivas = risk.mass_publications([dict(r) for r in listings])
+    for m in masivas:
+        uid = m.get("owner_id")
+        if uid:
+            senales_por_usuario.setdefault(uid, []).append("publicaciones_masivas")
+            risk.upsert_risk_event(
+                uid, "publicaciones_masivas", ["publicaciones_masivas"],
+                f"{m['n']} publicaciones creadas el {m['dia']}: posible automatización (requiere revisión)")
+
+    # Posible evasión de límites de Tiendas (PROMPT 2 §7 y §12): solo detecta
+    evasores = risk.shop_limit_evasion([dict(s) for s in shops], {u["id"]: dict(u) for u in users})
+    for e in evasores:
+        uid = e.get("owner_id")
+        if uid:
+            senales_por_usuario.setdefault(uid, []).append("evasion_limites_tiendas")
+            risk.upsert_risk_event(
+                uid, "evasion_limites_tiendas", ["evasion_limites_tiendas"],
+                f"{e['tiendas']} Tiendas con plan '{e.get('plan')}' (límite del plan: {e.get('limite_plan')})")
+
+    # Consolidación transversal (PROMPT 2 §7): usuarios con ≥2 señales distintas
+    # reciben UN evento consolidado con la puntuación CONJUNTA. Nunca sanciona:
+    # la acción es propuesta y la decisión siempre es de revisión administrativa.
+    consolidados = 0
+    for uid, senales in senales_por_usuario.items():
+        unicas = sorted(set(senales))
+        if len(unicas) >= 2:
+            risk.upsert_risk_event(
+                uid, "senales_consolidadas", unicas,
+                "Señales múltiples consolidadas (" + ", ".join(unicas) +
+                "): puntuación conjunta, revisión administrativa obligatoria")
+            consolidados += 1
+
     return {"duplicados": len(duplicados), "grupos_relacionados": len(grupos),
-            "precios_anomalos": len(anomalos), "explosiones_cuentas": len(burst)}
+            "precios_anomalos": len(anomalos), "explosiones_cuentas": len(burst),
+            "publicaciones_masivas": len(masivas), "evasores_tiendas": len(evasores),
+            "usuarios_consolidados": consolidados}
 
 
 JOBS = {

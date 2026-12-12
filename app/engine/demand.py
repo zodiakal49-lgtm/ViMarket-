@@ -158,20 +158,74 @@ def evaluate_demand(need: dict, listings: list[dict]) -> dict:
 
 
 # ------------------------------------------------------------------ §5 vendedores referentes
+# Estados que cuentan como demanda CONFIRMADA (PROMPT 2 §6): una necesidad
+# pendiente de confirmacion, una busqueda o una intencion debil JAMAS cuentan
+# como comprador confirmado.
+ESTADOS_DEMANDA_CONFIRMADA = (
+    "confirmada", "en_busqueda", "con_coincidencias", "con_alternativas", "no_resuelta")
+
+# Niveles de relevancia del vendedor (PROMPT 2 §5). SOLO los dos primeros
+# superan el umbral para recibir una notificacion comercial; 'vendedor_relacionado'
+# se usa para analisis interno, nunca para notificar.
+NIVEL_EXACTO = "especialista_exacto"
+NIVEL_COMPATIBLE = "especialista_compatible"
+NIVEL_RELACIONADO = "vendedor_relacionado"
+NIVEL_NO_RELEVANTE = "no_relevante"
+NIVELES_NOTIFICABLES = (NIVEL_EXACTO, NIVEL_COMPATIBLE)
+
+
+def _conceptos_busqueda(need: dict | None) -> set[str]:
+    """Conceptos normalizados del producto solicitado (titulo + marca + modelo)."""
+    if not need:
+        return set()
+    texto = " ".join(str(need.get(k) or "") for k in ("title", "brand", "model"))
+    tokens = nlp.normalize(texto).split()
+    conceptos = set(nlp.concepts_of_tokens(tokens))
+    for campo in ("brand", "model"):
+        v = nlp.normalize(str(need.get(campo) or ""))
+        if v:
+            conceptos.add(v)
+    return {c for c in conceptos if len(c) >= 3}
+
+
+def _listing_coincide_concepts(l: dict, conceptos: set[str]) -> bool:
+    if not conceptos:
+        return False
+    texto = " ".join(str(l.get(k) or "") for k in ("title", "brand", "model", "tags"))
+    tokens = set(nlp.concepts_of_tokens(nlp.normalize(texto).split()))
+    for campo in ("brand", "model"):
+        v = nlp.normalize(str(l.get(campo) or ""))
+        if v:
+            tokens.add(v)
+    return bool(conceptos & tokens)
+
+
 def referent_sellers(module: str, category: str | None, listings: list[dict],
-                     users_by_id: dict[int, dict], top: int = 5) -> list[dict]:
-    """Vendedores referentes por señales VERIFICABLES (nunca autodeclaradas):
-    publicaciones activas en la categoría, ventas cerradas (sold=1),
-    reputación (equity_score del sistema) y actividad reciente."""
+                     users_by_id: dict[int, dict], top: int = 5,
+                     need: dict | None = None) -> list[dict]:
+    """Vendedores referentes con señales VERIFICABLES y nivel de especialización
+    (PROMPT 2 §5). La categoria general SOLO sirve para descubrir candidatos:
+    no basta para enviar una notificacion comercial. Cada vendedor se clasifica:
+      - especialista_exacto: vende el producto solicitado Y tiene actividad
+        demostrada (>=2 activas o >=1 venta cerrada).
+      - especialista_compatible: vende el producto solicitado.
+      - vendedor_relacionado: actividad en la categoria, otro producto.
+      - no_relevante: se excluye.
+    Devuelve solo vendedores relevantes (nivel != no_relevante) con su 'nivel'."""
+    conceptos = _conceptos_busqueda(need)
     por_vendedor: dict[int, dict] = {}
     for l in listings:
         if (l.get("module") or "") != module:
             continue
         if category and (l.get("category") or "") != category:
             continue
-        d = por_vendedor.setdefault(l.get("owner_id"), {"activas": 0, "vendidas": 0})
-        if l.get("status") == "activa" and not l.get("sold"):
+        d = por_vendedor.setdefault(l.get("owner_id"),
+                                    {"activas": 0, "vendidas": 0, "coinciden": 0})
+        activa = l.get("status") == "activa" and not l.get("sold")
+        if activa:
             d["activas"] += 1
+            if _listing_coincide_concepts(l, conceptos):
+                d["coinciden"] += 1
         if l.get("sold"):
             d["vendidas"] += 1
     if not por_vendedor:
@@ -180,37 +234,62 @@ def referent_sellers(module: str, category: str | None, listings: list[dict],
     max_ven = max(d["vendidas"] for d in por_vendedor.values()) or 1
     out = []
     for owner_id, d in por_vendedor.items():
+        # Clasificacion por especializacion demostrada (nunca por una sola
+        # publicacion generica: con 1 activa que coincide es 'compatible', no 'exacto')
+        if d["coinciden"] and (d["activas"] >= 2 or d["vendidas"] >= 1):
+            nivel = NIVEL_EXACTO
+        elif d["coinciden"]:
+            nivel = NIVEL_COMPATIBLE
+        elif d["activas"] or d["vendidas"]:
+            nivel = NIVEL_RELACIONADO
+        else:
+            nivel = NIVEL_NO_RELEVANTE
+        if nivel == NIVEL_NO_RELEVANTE:
+            continue
         u = users_by_id.get(owner_id) or {}
         equity = float(u.get("equity_score", 1.0) or 1.0)
-        score = (0.4 * d["activas"] / max_act
-                 + 0.3 * d["vendidas"] / max_ven
-                 + 0.2 * min(equity, 2.0) / 2.0
-                 + 0.1 * (1.0 if u.get("last_seen") else 0.0))
+        score = (0.30 * d["activas"] / max_act
+                 + 0.20 * d["vendidas"] / max_ven
+                 + 0.25 * min(d["coinciden"], 3) / 3.0
+                 + 0.15 * min(equity, 2.0) / 2.0
+                 + 0.10 * (1.0 if u.get("last_seen") else 0.0))
         razones = []
+        if d["coinciden"]:
+            razones.append(f"oferta activa del producto solicitado ({d['coinciden']})")
         if d["activas"]:
             razones.append(f"{d['activas']} publicación(es) activa(s) en la categoría")
         if d["vendidas"]:
             razones.append(f"{d['vendidas']} venta(s) cerrada(s)")
         if equity > 1.0:
             razones.append(f"buena reputación del sistema ({equity:.2f})")
-        out.append({"seller_id": owner_id, "score": round(score, 4),
+        out.append({"seller_id": owner_id, "score": round(score, 4), "nivel": nivel,
                     "razones": razones or ["vendedor de la categoría"]})
-    out.sort(key=lambda r: -r["score"])
+    # Los especialistas exactos primero; todos los devueltos son relevantes.
+    out.sort(key=lambda r: (0 if r["nivel"] == NIVEL_EXACTO else
+                            1 if r["nivel"] == NIVEL_COMPATIBLE else 2, -r["score"]))
     return out[:top]
 
 
 # ------------------------------------------------------------------ agrupación de demanda equivalente
 def group_equivalent_needs(needs: list[dict]) -> list[dict]:
-    """Agrupa necesidades equivalentes (mismo módulo + categoría + conceptos
-    normalizados del título) SIN perder los requisitos individuales."""
+    """Agrupa necesidades equivalentes (módulo + categoría + conceptos
+    normalizados del título) SIN perder los requisitos individuales.
+    compradores_confirmados SOLO cuenta necesidades CONFIRMADAS y vigentes de
+    PERSONAS DISTINTAS (PROMPT 2 §6): pendientes, pausadas, canceladas,
+    satisfechas o caducadas no son compradores confirmados."""
     grupos: dict[tuple, list[dict]] = {}
     for n in needs:
         conceptos = tuple(sorted(nlp.concepts_of_tokens(nlp.normalize(n.get("title", "")).split())))
         clave = (n.get("module"), n.get("category"), conceptos)
         grupos.setdefault(clave, []).append(n)
-    return [{"module": m, "category": c, "conceptos": list(conceptos),
-             "compradores_confirmados": len(group),
-             "need_ids": [n["id"] for n in group],
-             "presupuestos": [n.get("budget_max") for n in group if n.get("budget_max")],
-             "ciudades": sorted({n.get("city") for n in group if n.get("city")})}
-            for (m, c, conceptos), group in grupos.items()]
+    resultado = []
+    for (m, c, conceptos), group in grupos.items():
+        confirmadores = {n.get("owner_id") for n in group
+                         if n.get("demand_state") in ESTADOS_DEMANDA_CONFIRMADA}
+        resultado.append({"module": m, "category": c, "conceptos": list(conceptos),
+                          "compradores_confirmados": len(confirmadores),
+                          "necesidades": len(group),
+                          "need_ids": [n["id"] for n in group],
+                          "presupuestos": [n.get("budget_max") for n in group if n.get("budget_max")],
+                          "ciudades": sorted({n.get("city") for n in group if n.get("city")})})
+    return resultado

@@ -134,12 +134,20 @@ def _all_events() -> list[dict]:
 
 def log_event(user_id: int | None, event_type: str, target_type: str | None = None,
               target_id: int | None = None, module: str | None = None,
-              category: str | None = None, meta: dict | None = None, session_id: str | None = None):
-    db.execute(
-        """INSERT INTO events (user_id, session_id, event_type, target_type, target_id, module, category, meta, ts)
+              category: str | None = None, meta: dict | None = None, session_id: str | None = None,
+              conn=None):
+    """Inserta un evento en la tabla events (outbox). Si se pasa `conn`
+    (conexion de db.atomic()), el evento se escribe en la MISMA transacción que
+    la operación de negocio: patrón Outbox transaccional (PROMPT 2 §3) — nunca
+    una publicación guardada con su evento perdido (ni el inverso)."""
+    sql = ("""INSERT INTO events (user_id, session_id, event_type, target_type, target_id, module, category, meta, ts)
            VALUES (?,?,?,?,?,?,?,?,?)""",
-        (user_id, session_id, event_type, target_type, target_id, module, category,
-         jd(meta or {}), db.now_iso()))
+           (user_id, session_id, event_type, target_type, target_id, module, category,
+            jd(meta or {}), db.now_iso()))
+    if conn is not None:
+        conn.execute(*sql)
+    else:
+        db.execute(*sql)
     analytics_external.track(event_type, user_id,
                              {"target_type": target_type, "target_id": target_id,
                               "module": module, "category": category, **(meta or {})})
@@ -275,6 +283,28 @@ class NeedCreate(BaseModel):
     complete_vehicle: bool = False
     wanted_offers: int = 3
     vigencia_dias: int | None = 30   # vigencia de la necesidad (§5.1); None = sin caducidad
+
+
+class IntentConfirm(BaseModel):
+    """Datos que el usuario puede revisar y corregir al confirmar una intención
+    detectada (PROMPT 2 §4). Todo opcional: si no se envía, se conserva el dato
+    pre-estructurado desde la señal. Se valida con las MISMAS reglas que el
+    formulario (módulo, categoría, presupuesto)."""
+    title: str | None = None
+    description: str | None = None
+    category: str | None = None
+    any_category: bool | None = None
+    listing_type: str | None = None
+    budget_max: float | None = None
+    budget_min: float | None = None
+    city: str | None = None
+    any_city: bool | None = None
+    brand: str | None = None
+    model: str | None = None
+    condition: str | None = None
+    tags: list[str] | None = None
+    wanted_offers: int | None = None
+    vigencia_dias: int | None = 30
 
 
 class NeedUpdate(BaseModel):
@@ -612,9 +642,11 @@ def required_specs_missing(data) -> list[str]:
     return [catalog.SPEC_LABELS.get(f, f) for f in missing]
 
 
-def create_listing_internal(u: dict, data) -> dict:
+def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     """Crea una publicación aplicando TODAS las validaciones del catálogo.
-    Reutilizable por el endpoint público y por las automatizaciones."""
+    Reutilizable por el endpoint público y por las automatizaciones.
+    Con publish_event=True (endpoint público), el INSERT de la publicación y su
+    evento `publish` se ejecutan en UNA transacción (outbox atómico, PROMPT 2)."""
     from types import SimpleNamespace
     if not isinstance(data, dict):
         data = vars(data)
@@ -650,17 +682,23 @@ def create_listing_internal(u: dict, data) -> dict:
     complete_vehicle = data.module == "vehiculos" and not is_part
     expires_at = (datetime.now(timezone.utc)
                   + timedelta(days=catalog.LISTING_DAYS)).isoformat()
-    lid = db.execute(
-        """INSERT INTO listings (owner_id, shop_id, module, category, listing_type, title, description, price,
+    insert_sql = """INSERT INTO listings (owner_id, shop_id, module, category, listing_type, title, description, price,
                city, photos, tags, attributes, brand, model, condition, is_part, complete_vehicle,
                expires_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (u["id"], getattr(data, "shop_id", None), data.module, data.category, data.listing_type, data.title,
-         data.description, data.price, data.city, jd(getattr(data, "photos", [])),
-         jd(getattr(data, "tags", [])), jd(getattr(data, "attributes", {})),
-         getattr(data, "brand", None), getattr(data, "model", None), getattr(data, "condition", None),
-         int(is_part), int(complete_vehicle), expires_at, db.now_iso()),
-    )
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    insert_params = (u["id"], getattr(data, "shop_id", None), data.module, data.category, data.listing_type, data.title,
+                     data.description, data.price, data.city, jd(getattr(data, "photos", [])),
+                     jd(getattr(data, "tags", [])), jd(getattr(data, "attributes", {})),
+                     getattr(data, "brand", None), getattr(data, "model", None), getattr(data, "condition", None),
+                     int(is_part), int(complete_vehicle), expires_at, db.now_iso())
+    if publish_event:
+        # Outbox atómico: publicación + evento `publish` en la misma transacción
+        with db.atomic() as conn:
+            cur = conn.execute(insert_sql, insert_params)
+            lid = getattr(cur, "lastrowid", 0) or 0
+            log_event(u["id"], "publish", "listing", lid, data.module, data.category, conn=conn)
+    else:
+        lid = db.execute(insert_sql, insert_params)
     return {"id": lid, "plan": limit_check["plan"]}
 
 
@@ -669,9 +707,10 @@ def create_listing(data: ListingCreate, request: Request):
     u = require_user(request)
     # Las fichas obligatorias se validan dentro de create_listing_internal
     # (centralizado): el endpoint y las automatizaciones comparten la regla.
-    result = create_listing_internal(u, data)
+    # publish_event=True: la publicación y su evento `publish` se guardan
+    # atómicamente (outbox transaccional, PROMPT 2 §3).
+    result = create_listing_internal(u, data, publish_event=True)
     lid = result["id"]
-    log_event(u["id"], "publish", "listing", lid, data.module, data.category)
     needs_rows = db.query("SELECT * FROM needs WHERE status = 'activa'")
     new_listing = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (lid,)))
     search_index.upsert(new_listing)
@@ -1355,26 +1394,44 @@ def _evaluar_demanda(need_row: dict) -> dict:
 
 
 def _demanda_no_cubierta_a_referentes(need_row: dict) -> int:
-    """§5.2 escenario C, paso 8: notifica a los vendedores REFERENTES de la
+    """
+§5.2 escenario C, paso 8: notifica a los vendedores REFERENTES de la
     categoría que existe demanda no cubierta, con datos AGREGADOS y SIN datos
     personales del comprador (ni identidad, ni contacto, ni señales privadas).
-    Idempotente por dedupe_key semanal. Devuelve nº de vendedores notificados."""
+    PROMPT 2 §5-§6: solo especialistas (exacto/compatible) reciben la
+    notificación; 'compradores_confirmados' cuenta SOLO necesidades confirmadas,
+    vigentes y de personas distintas. Idempotente por dedupe_key semanal."""
     try:
         rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
         users = db.query("SELECT * FROM users")
         users_by_id = {x["id"]: x for x in users}
+        # PROMPT 2 §5: la necesidad completa permite clasificar por
+        # especialización real (producto/marca/modelo), no por categoría amplia.
         referentes = demand_engine.referent_sellers(need_row["module"], need_row.get("category"),
-                                                    [listing_dict(r) for r in rows], users_by_id)
-        # Agrupación de demandas equivalentes confirmadas (más señal de mercado)
+                                                    [listing_dict(r) for r in rows], users_by_id,
+                                                    need=need_dict(need_row))
+        # Agrupación de demandas equivalentes: SOLO confirmadas y VIGENTES
+        # (PROMPT 2 §6: pendientes/caducadas/canceladas jamás son compradores
+        # confirmados; la misma persona se cuenta una sola vez).
+        ahora = db.now_iso()
         misma_cat = [dict(n) for n in db.query(
-            "SELECT * FROM needs WHERE module = ? AND status IN ('activa','confirmada')",
-            (need_row["module"],))
-            if (n.get("category") or None) == (need_row.get("category") or None)]
+            "SELECT * FROM needs WHERE module = ?", (need_row["module"],))
+            if (n.get("category") or None) == (need_row.get("category") or None)
+            and n.get("demand_state") in demand_engine.ESTADOS_DEMANDA_CONFIRMADA
+            and not (n.get("expires_at") and str(n["expires_at"]) < ahora)]
         equivalentes = demand_engine.group_equivalent_needs(misma_cat)
         grupo = next((g for g in equivalentes if need_row["id"] in g["need_ids"]), None)
         semana = datetime.now(timezone.utc).isocalendar()
+        # La necesidad origen, si está confirmada y vigente, cuenta como 1.
+        confirmada_vigente = (need_row.get("demand_state") in demand_engine.ESTADOS_DEMANDA_CONFIRMADA
+                              and not (need_row.get("expires_at") and str(need_row["expires_at"]) < ahora))
+        compradores = (grupo or {}).get("compradores_confirmados", 0) or (1 if confirmada_vigente else 0)
         notificados = 0
         for ref in referentes:
+            # PROMPT 2 §5: solo especialistas (exacto/compatible) reciben la
+            # notificación comercial; 'vendedor_relacionado' queda para análisis.
+            if ref.get("nivel") not in demand_engine.NIVELES_NOTIFICABLES:
+                continue
             dedupe = f"dnc:{need_row['id']}:{ref['seller_id']}:{semana[0]}-W{semana[1]:02d}"
             payload = {
                 "tipo": "demanda_no_cubierta",
@@ -1386,7 +1443,7 @@ def _demanda_no_cubierta_a_referentes(need_row: dict) -> int:
                     "ciudades": sorted({c for c in ([need_row.get("city")] if need_row.get("city") else []) if c}),
                 },
                 # DATOS AGREGADOS del grupo de demanda equivalente, sin identidad:
-                "compradores_confirmados": (grupo or {}).get("compradores_confirmados", 1),
+                "compradores_confirmados": compradores,
                 "presupuestos_rango": {
                     "min": min((grupo or {}).get("presupuestos", []) or [0]) or None,
                     "max": max((grupo or {}).get("presupuestos", []) or [0]) or None,
@@ -1406,15 +1463,19 @@ def _demanda_no_cubierta_a_referentes(need_row: dict) -> int:
             except Exception:
                 insertada = False
             if insertada:
+                # Privacidad: nunca identidad ni contacto; el número de
+                # compradores confirmados SOLO se cifra cuando hay confirmación.
+                detalle = (f" (datos agregados, compradores confirmados: {compradores})"
+                           if compradores >= 1 else
+                           " (demanda reciente de la categoría; aún sin confirmaciones suficientes para cifrarla)")
                 notify(ref["seller_id"], "demanda_no_cubierta",
-                       "Hay compradores buscando en tu categoría",
+                       "Hay demanda de mercado en tu especialidad",
                        f"Se detectó demanda sin oferta suficiente en «{need_row.get('category') or need_row['module']}» "
-                       f"(datos agregados, compradores: {payload['compradores_confirmados']}).")
+                       + detalle)
                 notificados += 1
         return notificados
     except Exception:
         return 0
-
 
 @app.post("/api/needs")
 def create_need(data: NeedCreate, request: Request):
@@ -1424,18 +1485,22 @@ def create_need(data: NeedCreate, request: Request):
     if data.category and data.category not in catalog.CATEGORIES.get(data.module, []):
         raise HTTPException(400, "Categoría no válida para este módulo.")
     _validate_budget(data.budget_min, data.budget_max)
-    nid = db.execute(
-        """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
+    nid_sql = """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
                budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
-               wanted_offers, demand_state, expires_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (u["id"], data.module, data.category, int(data.any_category), data.listing_type, data.title,
-         data.description, data.budget_max, data.budget_min, data.city, int(data.any_city), data.brand,
-         data.model, data.condition, jd(data.tags), int(data.complete_vehicle),
-         max(1, min(10, data.wanted_offers)), "pendiente_confirmacion",
-         _expires_at_from(data.vigencia_dias), db.now_iso()),
-    )
-    log_event(u["id"], "need_created", "need", nid, data.module, data.category, {"title": data.title})
+               wanted_offers, demand_state, demand_origin, expires_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    nid_params = (u["id"], data.module, data.category, int(data.any_category), data.listing_type, data.title,
+                  data.description, data.budget_max, data.budget_min, data.city, int(data.any_city), data.brand,
+                  data.model, data.condition, jd(data.tags), int(data.complete_vehicle),
+                  max(1, min(10, data.wanted_offers)), "pendiente_confirmacion", "formulario",
+                  _expires_at_from(data.vigencia_dias), db.now_iso())
+    # Outbox atómico (PROMPT 2 §3): necesidad + evento need_created en la MISMA
+    # transacción; una no existe sin la otra.
+    with db.atomic() as conn:
+        cur = conn.execute(nid_sql, nid_params)
+        nid = getattr(cur, "lastrowid", 0) or 0
+        log_event(u["id"], "need_created", "need", nid, data.module, data.category,
+                  {"title": data.title}, conn=conn)
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
     _sync_need_vectors(need_dict(need))
     rows = db.query("SELECT * FROM listings WHERE status = 'activa' AND sold = 0")
@@ -1561,7 +1626,8 @@ def confirm_need(need_id: int, request: Request):
         "consentimientos": {"oportunidades": True},
     }
     db.execute(
-        "UPDATE needs SET demand_state = 'confirmada', demand_confirmed_at = ?, demand_snapshot = ?, demand_updated_at = ? WHERE id = ?",
+        "UPDATE needs SET demand_state = 'confirmada', demand_confirmed_at = ?, demand_snapshot = ?, "
+        "demand_updated_at = ?, demand_origin = COALESCE(demand_origin, 'formulario') WHERE id = ?",
         (db.now_iso(), jd(snapshot), db.now_iso(), need_id))
     log_event(u["id"], "need_confirmed", "need", need_id, need["module"], need["category"],
               {"version": need.get("demand_version", 1)})
@@ -1681,35 +1747,69 @@ def intent_mi_estado(request: Request):
 
 
 @app.post("/api/intent/{detected_id}/confirmar")
-def intent_confirmar(detected_id: int, request: Request):
-    """El usuario CONFIRMA la necesidad detectada (§7.4): se crea una demanda
-    REAL (need) pre-estructurada desde las señales y se marca confirmada.
-    La confirmación es una etiqueta fiable de aprendizaje (§7.5)."""
+def intent_confirmar(detected_id: int, data: IntentConfirm | None = None, request: Request = None):
+    """El usuario CONFIRMA la necesidad detectada (§7.4). UNIFICACIÓN (PROMPT 2
+    §4): exactamente el mismo servicio de dominio y las mismas garantías que el
+    formulario — validación de módulo/categoría/presupuesto, snapshot de
+    confirmación, versión, demand_confirmed_at, vigencia, consentimientos y
+    registro del ORIGEN ('intencion_detectada'). El usuario puede revisar y
+    corregir los datos antes de confirmar (cuerpo opcional). NUNCA se crea una
+    confirmación automática por detectar una intención."""
     u = require_user(request)
     dd = db.query_one("SELECT * FROM detected_demands WHERE id = ?", (detected_id,))
     if not dd or dd["user_id"] != u["id"]:
         raise HTTPException(404, "Señal de intención no encontrada.")
     if dd.get("feedback") == "rechazada":
         raise HTTPException(400, "Esta señal fue rechazada por ti; ya no se ofrece.")
-    # Crear la necesidad estructurada desde la señal (sin inventar requisitos)
-    signals = dd.get("signals") or []
-    if isinstance(signals, str):
-        try:
-            signals = json.loads(signals)
-        except (json.JSONDecodeError, ValueError):
-            signals = []
-    categoria = dd.get("category")
-    titulo = (f"Interés en {categoria or dd['module']}")
+    corr = data or IntentConfirm()
+
+    # 1) Datos originales de la intención (pre-estructurados, sin inventar) + correcciones del usuario
+    def _valor(campo, por_defecto=None):
+        v = getattr(corr, campo, None)
+        return v if v is not None else por_defecto
+
+    module = _valor("module", dd["module"]) if hasattr(corr, "module") else dd["module"]
+    categoria = _valor("category", dd.get("category"))
+    titulo = _valor("title") or (f"{categoria or 'Producto'} que busco ({module})")
+    if module not in catalog.MODULES:
+        raise HTTPException(400, "Módulo no válido.")
+    if categoria and categoria not in catalog.CATEGORIES.get(module, []):
+        raise HTTPException(400, "Categoría no válida para este módulo.")
+    budget_min, budget_max = _valor("budget_min"), _valor("budget_max")
+    _validate_budget(budget_min, budget_max)
+    listing_type = _valor("listing_type", "venta")
+    if listing_type not in catalog.LISTING_TYPES.get(module, []):
+        raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
+
+    # 2) Creación por el MISMO esquema que el formulario + confirmación formal
+    now = db.now_iso()
+    snapshot = {
+        "titulo": titulo, "module": module, "category": categoria,
+        "listing_type": listing_type, "budget_min": budget_min, "budget_max": budget_max,
+        "city": _valor("city"), "any_city": bool(_valor("any_city", False)),
+        "brand": _valor("brand"), "model": _valor("model"), "condition": _valor("condition"),
+        "tags": _valor("tags", []), "wanted_offers": max(1, min(10, _valor("wanted_offers", 3) or 3)),
+        "expires_at": _expires_at_from(_valor("vigencia_dias", 30)),
+        "consentimientos": {"oportunidades": True},
+        "origen": "intencion_detectada",
+    }
     nid = db.execute(
-        """INSERT INTO needs (owner_id, module, category, listing_type, title, description,
-               wanted_offers, demand_state, created_at)
-           VALUES (?,?,?,?,?,?,?, 'confirmada', ?)""",
-        (u["id"], dd["module"], categoria, "venta", titulo,
-         "Necesidad creada a partir de tu confirmación de interés.", 3, db.now_iso()))
+        """INSERT INTO needs (owner_id, module, category, any_category, listing_type, title, description,
+               budget_max, budget_min, city, any_city, brand, model, condition, tags, complete_vehicle,
+               wanted_offers, demand_state, demand_confirmed_at, demand_version, demand_snapshot,
+               demand_updated_at, demand_origin, expires_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (u["id"], module, categoria, int(bool(_valor("any_category", False))), listing_type, titulo,
+         _valor("description", "Necesidad confirmada a partir de tu interés detectado."), budget_max,
+         budget_min, _valor("city"), int(bool(_valor("any_city", False))), _valor("brand"),
+         _valor("model"), _valor("condition"), jd(_valor("tags", []) or []), 0,
+         snapshot["wanted_offers"], "confirmada", now, 1, jd(snapshot), now,
+         "intencion_detectada", snapshot["expires_at"], now))
     db.execute("UPDATE detected_demands SET feedback = 'confirmada', need_id = ?, level = 'demanda_confirmada', updated_at = ? WHERE id = ?",
-               (nid, db.now_iso(), detected_id))
-    log_event(u["id"], "need_confirmed", "need", nid, dd["module"], categoria, {"origen": "intencion_confirmada"})
-    # Evaluación A/B/C inmediata de la nueva demanda confirmada
+               (nid, now, detected_id))
+    log_event(u["id"], "need_confirmed", "need", nid, module, categoria,
+              {"origen": "intencion_confirmada", "version": 1})
+    # 3) Evaluación A/B/C inmediata (idéntica a la del formulario)
     need = db.query_one("SELECT * FROM needs WHERE id = ?", (nid,))
     resultado = _evaluar_demanda(need)
     if resultado["estado"] == "no_resuelta":
@@ -1717,7 +1817,8 @@ def intent_confirmar(detected_id: int, request: Request):
         _demanda_no_cubierta_a_referentes(need)
     else:
         _actualizar_estado_demanda(nid, "con_coincidencias" if resultado["estado"] == "con_coincidencias" else "con_alternativas")
-    return {"ok": True, "need_id": nid, "resultado": resultado}
+    return {"ok": True, "need_id": nid, "origen": "intencion_detectada",
+            "demand_version": 1, "resultado": resultado}
 
 
 @app.post("/api/intent/{detected_id}/rechazar")

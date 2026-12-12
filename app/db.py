@@ -662,6 +662,10 @@ ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_version INTEGER DEFAULT 1;
 ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_snapshot JSONB;
 ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_updated_at TIMESTAMPTZ;
 ALTER TABLE needs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+-- Origen de la necesidad (PROMPT 2 §4): 'formulario' o 'intencion_detectada'
+ALTER TABLE needs ADD COLUMN IF NOT EXISTS demand_origin TEXT;
+-- Historial de revisiones administrativas del motor de riesgo (PROMPT 2 §9.4)
+ALTER TABLE risk_events ADD COLUMN IF NOT EXISTS revisiones JSONB DEFAULT '[]';
 -- Consumo idempotente de eventos (PROMPT 1 §13)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
@@ -766,9 +770,14 @@ def init_db() -> None:
                      ("demand_version", "INTEGER DEFAULT 1"),
                      ("demand_snapshot", "TEXT"),
                      ("demand_updated_at", "TEXT"),
-                     ("expires_at", "TEXT")):
+                     ("expires_at", "TEXT"),
+                     ("demand_origin", "TEXT")):
         if col not in ncols:
             conn.execute(f"ALTER TABLE needs ADD COLUMN {col} {ddl}")
+    # Historial de revisiones administrativas del motor de riesgo (PROMPT 2 §9.4)
+    rcols = {r[1] for r in conn.execute("PRAGMA table_info(risk_events)").fetchall()}
+    if "revisiones" not in rcols:
+        conn.execute("ALTER TABLE risk_events ADD COLUMN revisiones TEXT DEFAULT '[]'")
     # Consumo idempotente de eventos (PROMPT 1 §13): marca de agua + errores
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     if "processed" not in ecols:

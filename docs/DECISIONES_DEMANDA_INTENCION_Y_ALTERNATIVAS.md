@@ -171,26 +171,33 @@ La continuidad no significa consultar repetidamente toda la base de datos sin ne
 
 ViMarket debe poder detectar y bloquear contenido de contacto externo dentro de las fotografías de publicaciones, de acuerdo con sus reglas de comunicación interna.
 
-Contenido que se quiere detectar:
+**Decisión vigente (PROMPT 2): la moderación OCR de imágenes se limita EXCLUSIVAMENTE a números de teléfono y números de contacto externos prohibidos.** Está expresamente EXCLUIDO del alcance del OCR:
 
-- Números telefónicos.
-- Números o referencias destinados a contactar por WhatsApp.
-- Direcciones de correo electrónico.
-- Enlaces y direcciones web.
-- Usuarios o identificadores de redes sociales.
-- Palabras o mensajes que intenten desviar la comunicación fuera de ViMarket.
-- Otros contenidos expresamente prohibidos por las normas de la plataforma.
+- Detección de direcciones de correo electrónico.
+- Detección de enlaces o direcciones web.
+- Detección de usuarios o identificadores de redes sociales.
+- Descripciones automáticas de imágenes.
+- Extracción general de características visuales.
+- Embeddings visuales, CLIP, pHash/ImageHash, búsqueda visual o comparación perceptual de fotografías.
+- Cualquier otro análisis visual mediante IA.
 
-El reconocimiento de texto en imágenes debe distinguirse de la detección de duplicados: leer texto requiere OCR; comparar imágenes requiere huellas exactas o perceptuales y/o análisis visual. No se debe asumir que una sola técnica resuelve ambas tareas.
+Alcance del OCR autorizado:
+
+- Números telefónicos (formato local de Guinea Ecuatorial, prefijo +240 y formatos internacionales).
+- Números o referencias destinados a contactar por WhatsApp (son, en esencia, números de teléfono).
+- Números con espacios, guiones, separadores y caracteres disimulados.
+
+El reconocimiento de texto en imágenes debe distinguirse de la detección de duplicados: leer texto requiere OCR; comparar imágenes requiere huellas exactas o perceptuales y/o análisis visual. No se debe asumir que una sola técnica resuelve ambas tareas. Nótese que la decisión vigente LIMITA el OCR a teléfonos: NO se implementan huellas perceptuales ni análisis visual en ninguna ruta.
 
 Reglas de moderación:
 
-- Analizar cada imagen al cargarla y cuando se sustituya.
+- Analizar cada imagen al cargarla y cuando se sustituya o modifique (TODAS las rutas pasan por el mismo control).
 - Detectar formatos de números con espacios, guiones, prefijos y caracteres disimulados.
 - Aplicar reglas apropiadas para Guinea Ecuatorial y formatos internacionales.
-- Bloquear la imagen cuando la detección sea suficientemente fiable y explicar el motivo.
+- Usar umbrales de confianza: bloquear solo cuando la detección sea suficientemente fiable y explicar el motivo.
 - En casos dudosos, solicitar una nueva imagen o revisión en lugar de sancionar automáticamente al usuario.
 - No bloquear fotografías válidas de productos por una detección incierta.
+- Si Tesseract no está disponible, registrar claramente que el análisis NO se pudo realizar (nunca afirmar que una fotografía fue revisada si no lo fue).
 - Conservar evidencia técnica y trazabilidad de las decisiones, respetando la privacidad.
 
 ## 8. Reglas que nunca deben confundirse
