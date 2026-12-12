@@ -59,7 +59,7 @@ Las reglas aprobadas sobre coincidencias exactas, cinco alternativas más cercan
 - `app/core.py` — API: auth, publicaciones, búsqueda coordinada, IA con cuotas, necesidades, llamadas, subida de fotos, verificación telefónica
 - `app/commercial.py` — chat, Tiendas, oportunidades, monetización, pagos manuales, inteligencia de mercado, KPIs
 - `app/engine/` — nlp, search_index (Whoosh), semantic (512d + RRF), matching (Haversine), opportunities, analytics, intelligence, ml, monetization, plans, catalog, thesaurus, embedding_provider (espacios vectoriales), vector_store (pgvector), observability
-- `static/` — PWA vanilla · `tests/` — 193 tests (pytest; SQLite: 185 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 193 passed + 1 skip)
+- `static/` — PWA vanilla · `tests/` — 194 tests (pytest; SQLite: 185 passed + 9 skip sin Tesseract; suite PostgreSQL real con pgvector: 193 passed + 1 skip)
 - `services/jobs-worker/worker.js` — worker pg-boss (Node) que consume las colas de automatizaciones y dispara los ciclos programados de los motores (ver abajo)
 - `run.py` — arranque local: API + APScheduler con los 12 trabajos periódicos, incluidos los tres ciclos de motores
 
