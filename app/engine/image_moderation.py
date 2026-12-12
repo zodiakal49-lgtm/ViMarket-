@@ -96,6 +96,15 @@ def find_phones(text: str | None) -> list[dict]:
         if len(limpio) == 9 and limpio.startswith(_PREFIJOS_GQ):
             _add(crudo.strip(), f"+240{limpio}", "media")
             continue
+        # Fallback regex: país 240 pegado al número local (el OCR pierde el '+')
+        if len(limpio) == 12 and limpio.startswith("240"):
+            try:
+                num = phonenumbers.parse("+" + limpio, "GQ")
+                if phonenumbers.is_valid_number(num):
+                    _add(crudo.strip(), phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164), "alta")
+                    continue
+            except Exception:
+                pass
         if confianza == "media":
             _add(crudo.strip(), None, "media")
     return resultados

@@ -1113,9 +1113,10 @@ def admin_metrics(request: Request):
 
     # --- Búsqueda: consultas sin resultados (meta results = 0)
     busquedas = _c("SELECT COUNT(*) AS c FROM events WHERE event_type = 'search'")
+    esc = "%%" if db.backend() == "postgres" else "%"
     sin_resultados = _c(
         "SELECT COUNT(*) AS c FROM events WHERE event_type = 'search' "
-        "AND (meta LIKE '%\"results\": 0%' OR meta LIKE '%\"results\":0%')")
+        f"AND (meta LIKE '{esc}\"results\": 0%' OR meta LIKE '{esc}\"results\":0%')")
 
     # --- Oportunidades: aceptación (claimed frente a descartadas)
     opps_claimed = _c("SELECT COUNT(*) AS c FROM opportunities WHERE claimed = 1")

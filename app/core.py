@@ -1692,10 +1692,12 @@ def intent_confirmar(detected_id: int, request: Request):
     if dd.get("feedback") == "rechazada":
         raise HTTPException(400, "Esta señal fue rechazada por ti; ya no se ofrece.")
     # Crear la necesidad estructurada desde la señal (sin inventar requisitos)
-    try:
-        signals = json.loads(dd.get("signals") or "[]")
-    except (json.JSONDecodeError, ValueError):
-        signals = []
+    signals = dd.get("signals") or []
+    if isinstance(signals, str):
+        try:
+            signals = json.loads(signals)
+        except (json.JSONDecodeError, ValueError):
+            signals = []
     categoria = dd.get("category")
     titulo = (f"Interés en {categoria or dd['module']}")
     nid = db.execute(
@@ -1771,10 +1773,12 @@ def update_need(need_id: int, data: NeedUpdate, request: Request):
     # nueva versión y nueva confirmación antes de volver a distribuirse.
     sustancial = False
     if need.get("demand_confirmed_at"):
-        try:
-            snap = json.loads(need.get("demand_snapshot") or "{}")
-        except (json.JSONDecodeError, ValueError):
-            snap = {}
+        snap = need.get("demand_snapshot") or {}
+        if isinstance(snap, str):
+            try:
+                snap = json.loads(snap)
+            except (json.JSONDecodeError, ValueError):
+                snap = {}
         cambios = []
         if data.title is not None and data.title != snap.get("titulo"):
             cambios.append("titulo")
