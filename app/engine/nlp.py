@@ -221,11 +221,9 @@ def expand_synonyms(tokens: list[str], lang: str | None = None) -> set[str]:
             if t == normalize(canon) or t in normalized_forms:
                 concepts.add(canon)
                 hit = True
-                break
-            if any(_strict_fuzzy(t, f) for f in normalized_forms):
+            elif any(_strict_fuzzy(t, f) for f in normalized_forms):
                 concepts.add(canon)
                 hit = True
-                break
         if not hit:
             unresolved.append(t)
 
