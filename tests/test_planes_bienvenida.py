@@ -201,7 +201,7 @@ def test_cargos_consumen_primero_el_bienvenida():
     assert fila["balance"] == 47500 and fila["welcome_balance"] == 47500
     # Segundo cargo (promoción de pago simulada con charge directo): sigue bajando el bienvenida
     user_mut = dict(db.query_one("SELECT * FROM users WHERE id = ?", (uid,)))
-    res = monetization.charge(user_mut, 1000, "Promoción test", [])
+    res = monetization.charge(user_mut, 1000, "Promoción test", [], promo_eligible=True)
     assert res["ok"] and user_mut["welcome_balance"] == 46500 and user_mut["balance"] == 46500
 
 
@@ -296,3 +296,23 @@ def test_bonificacion_empresarial_solo_tras_gastar_50k_y_una_vez():
                    (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
                    enterprise_bonus_granted=0)
     assert monetization.maybe_grant_enterprise_bonus(expired, []) == 0
+
+
+
+def test_caducidad_de_un_tramo_no_elimina_el_otro():
+    r = _register("wb_independent_expiry@x.gq")
+    uid = r["user"]["id"]
+    now = datetime.now(timezone.utc)
+    db.execute(
+        "UPDATE users SET balance = 17000, welcome_balance = 2000, "
+        "welcome_expires_at = ?, enterprise_bonus_balance = 15000, "
+        "enterprise_bonus_expires_at = ? WHERE id = ?",
+        ((now - timedelta(days=1)).isoformat(),
+         (now + timedelta(days=10)).isoformat(), uid))
+    jobs.run_job("caducidad", jobs.expiry_cycle)
+    row = db.query_one(
+        "SELECT balance, welcome_balance, enterprise_bonus_balance FROM users WHERE id = ?",
+        (uid,))
+    assert row["balance"] == 15000
+    assert row["welcome_balance"] == 0
+    assert row["enterprise_bonus_balance"] == 15000
