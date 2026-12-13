@@ -396,6 +396,14 @@ class AiSearchIn(BaseModel):
 
 ALLOWED_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 MAGIC_BYTES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png", b"RIFF": "image/webp"}
+
+ 
+def valid_image_magic(data: bytes, content_type: str) -> bool:
+    """Comprueba la firma del formato; WebP requiere RIFF y WEBP en su cabecera."""
+    for magic, ctype in MAGIC_BYTES.items():
+        if ctype == content_type and data.startswith(magic):
+            return content_type != "image/webp" or data[8:12] == b"WEBP"
+    return False
 UPLOADS_DIR = os.path.join(STATIC_DIR, "uploads")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
@@ -414,10 +422,10 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
     u = require_user(request)
     if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)  # limita la memoria al máximo permitido + 1 byte
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
-    if not any(data.startswith(m) and MAGIC_BYTES[m] == file.content_type for m in MAGIC_BYTES):
+    if not valid_image_magic(data, file.content_type or ""):
         raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
     # OCR de teléfonos ANTES de guardar: lo bloqueado no se persiste.
     from .engine import image_moderation as ocr_mod
