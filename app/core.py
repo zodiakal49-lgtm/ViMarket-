@@ -1409,7 +1409,6 @@ def _with_highlights(results: list[dict], q: str) -> list[dict]:
     return out
 
 
-@app.get("/api/autocomplete")
 def _guard_autocomplete_correction(q: str, corrected: str, suggestions: list[str]) -> str:
     """No sustituye una palabra por una errata si ya existe una sugerencia que
     continúa literalmente el prefijo escrito."""
@@ -1421,6 +1420,7 @@ def _guard_autocomplete_correction(q: str, corrected: str, suggestions: list[str
     return corrected
 
 
+@app.get("/api/autocomplete")
 def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
     _ensure_index()
     sql = "SELECT title, description, category, brand, model, tags FROM listings WHERE status = 'activa'"
