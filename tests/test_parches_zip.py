@@ -12,6 +12,7 @@ def test_tesauro_no_inyecta_acepciones_ruidosas_ni_falsos_positivos():
     assert "telefono" in celular
     assert "citologico" not in celular
     assert "casa" not in nlp.expand_synonyms(["caja"])
+    assert {"camion", "transporte"} <= nlp.expand_synonyms(["camion"])
 
 
 def test_autocompletado_prioriza_prefijo_frecuente_y_tolera_erratas():
@@ -90,7 +91,8 @@ def test_notificacion_de_coincidencia_duplicada_se_omite():
             "email": "zip-notify-regression@vimarket.test", "password": "secret123"
         })
         user_id = login.json()["user"]["id"]
-    title, body = "Nueva coincidencia ZIP " + str(user_id), "Oferta compatible"
+    from uuid import uuid4
+    title, body = "Nueva coincidencia ZIP " + uuid4().hex, "Oferta compatible"
     before = db.query_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND body = ?",
                           (user_id, "nueva_coincidencia", title, body))["n"]
     notify(user_id, "nueva_coincidencia", title, body)
