@@ -238,8 +238,8 @@ def notify(user_id: int, ntype: str, title: str, body: str = ""):
             return
         sent = db.query_one(
             "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND created_at >= ? "
-            "AND (type LIKE '%coincidencia%' OR type LIKE '%oportunidad%')",
-            (user_id, since))
+            "AND (type LIKE ? OR type LIKE ?)",
+            (user_id, since, "%coincidencia%", "%oportunidad%"))
         if sent and sent["n"] >= 30:
             return
     db.execute(

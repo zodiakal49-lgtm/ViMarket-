@@ -538,9 +538,9 @@ def test_eventos_idempotencia_marca_de_agua_y_dead_letter():
         jobs._procesar_evento = original
     r3 = jobs.events_cycle()
     recuperado = db.query_one(
-        "SELECT processed FROM events WHERE id = ?", (ev["id"],))
-    assert recuperado["processed"] == 1
-    assert r3.get("recuperados", 0) >= 0  # el ciclo completo corre sin colgar
+        "SELECT processed FROM events WHERE id = ?", (ev2["id"],))
+    assert recuperado["processed"] == 1, "el evento dead-letter debe recuperarse"
+    assert r3.get("recuperados", 0) >= 1, "el ciclo debe contar al menos una recuperación"
 
 
 # ================================================================ 8. Métricas reales (§18)
