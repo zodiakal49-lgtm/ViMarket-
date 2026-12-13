@@ -410,7 +410,7 @@ def test_webp_requiere_firma_real_y_rechaza_wav_riff():
     from app.core import valid_image_magic
     assert valid_image_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp")
     assert not valid_image_magic(b"RIFF\x24\x00\x00\x00WAVEfmt ", "image/webp")
-    assert valid_image_magic(b"\x89PNG\\r\\n\x1a\\n....", "image/png")
+    assert valid_image_magic(bytes.fromhex("89504e470d0a1a0a") + b"...", "image/png")
     assert not valid_image_magic(b"\xff\xd8\xff\xe0", "image/png")
 
 
