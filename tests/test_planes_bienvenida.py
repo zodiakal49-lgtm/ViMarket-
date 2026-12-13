@@ -441,3 +441,19 @@ def test_bono_empresarial_queda_en_historial_al_agotarse_bienvenida_en_banner():
     tx = db.query_one("SELECT amount, kind FROM transactions WHERE user_id = ? AND kind = 'bonificacion_empresarial'",
                       (uid,))
     assert tx and tx["amount"] == 15000
+
+
+def test_operacion_no_autorizada_pagada_con_saldo_normal_no_activa_bono_empresarial():
+    now = datetime.now(timezone.utc)
+    user = {"id": 88003, "plan": "empresarial",
+            "plan_expires": (now + timedelta(days=20)).isoformat(),
+            "balance": 1000, "normal_balance": 1000,
+            "welcome_balance": 0,
+            "welcome_expires_at": (now + timedelta(days=10)).isoformat(),
+            "welcome_granted": 1, "enterprise_bonus_balance": 0,
+            "enterprise_bonus_granted": 0}
+    ledger = []
+    result = monetization.charge(user, 1000, "Operación sin tipo", ledger, promo_eligible=True)
+    assert result["ok"] is True and user["normal_balance"] == 0
+    assert user["enterprise_bonus_balance"] == 0
+    assert not any(int(entry.get("amount", 0)) > 0 for entry in ledger)

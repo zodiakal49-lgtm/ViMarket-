@@ -209,7 +209,7 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
              "enterprise_after": int(user.get("enterprise_bonus_balance", 0) or 0),
              "breakdown": breakdown, "ts": now.isoformat(), "confirmed": True}
     ledger.append(entry)
-    bonus = maybe_grant_enterprise_bonus(user, ledger) if promo_eligible else 0
+    bonus = maybe_grant_enterprise_bonus(user, ledger) if use_promo else 0
     return {"ok": True, "balance": user["balance"], "entry": entry,
             "welcome_balance": int(user.get("welcome_balance", 0) or 0),
             "enterprise_bonus_balance": int(user.get("enterprise_bonus_balance", 0) or 0),
