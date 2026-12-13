@@ -90,7 +90,7 @@ def test_notificacion_de_coincidencia_duplicada_se_omite():
             "email": "zip-notify-regression@vimarket.test", "password": "secret123"
         })
         user_id = login.json()["user"]["id"]
-    title, body = "Nueva coincidencia ZIP", "Oferta compatible"
+    title, body = "Nueva coincidencia ZIP " + str(user_id), "Oferta compatible"
     before = db.query_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND body = ?",
                           (user_id, "nueva_coincidencia", title, body))["n"]
     notify(user_id, "nueva_coincidencia", title, body)
