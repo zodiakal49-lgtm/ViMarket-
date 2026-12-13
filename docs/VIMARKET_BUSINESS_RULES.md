@@ -358,8 +358,9 @@ También se fortaleció la prueba de recuperación de eventos en `tests/test_vis
 ### Validación CI
 
 - Ejecución anterior: `49180639248` (run #142), resultado **failure** en PostgreSQL: 4 pruebas fallidas, 231 pasadas y 3 omitidas. SQLite terminó correctamente.
-- Nueva ejecución después de la corrección: `49181602659` (run #143), lanzada sobre el commit `7670245571206716f4f712fb6248e87b1b5fa6ca`.
-- Estado al registrar esta nota: **in_progress**. No declarar validación completa hasta que PostgreSQL, SQLite y sintaxis Node terminen con `success`.
+- Nueva ejecución después de la corrección: `49181602659` (run #143), lanzada sobre el commit `7670245571206716f4f712fb6248e87b1b5fa6ca`; fue cancelada al entrar el commit documental posterior.
+- Validación sobre el HEAD documental actual: `49181677642` (run #144), commit `67f3eb8db33057b6e9ed6b3770eb3689c626b516`.
+- Estado comprobado al cierre de esta actualización: sintaxis Node **success**; suites SQLite y PostgreSQL **in_progress**. No declarar validación completa hasta que ambas suites terminen con `success`.
 
 ### Reglas de continuidad
 
