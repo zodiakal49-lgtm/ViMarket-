@@ -201,13 +201,11 @@ Este apartado complementa el registro de decisiones comerciales. **No cambia por
 
 - Repositorio: `zodiakal49-lgtm/ViMarket-`.
 - Rama: `main`.
-- HEAD comprobado en esta revisión: `a877dfb91beb86f6993c623a87cca60bab82abea`.
-- Mensaje del commit: `Fix promotional balance and shop limit flows`.
-- Fecha del commit: 2026-12-13 18:15:45 UTC.
-- Commit padre: `d78c79d2b3fc07e14a3745bcea6818f5d1fa04f6`.
-- La rama MAIN no tenía un commit posterior visible en el momento de esta consulta.
-- GitHub Actions, ejecución #130 (ID `49145839366`): estado `action_required`; consulta de jobs devolvió cero trabajos. Esto **no demuestra ni éxito ni fallo de las pruebas**.
-- No se ha ejecutado una nueva batería de pruebas desde esta auditoría. No afirmar que el HEAD actual está completamente validado.
+- HEAD comprobado: `f73755577eea07ff9bd30f6b8d9ccab591fe5c52`.
+- Mensaje: `docs: record ViMarket MAIN progress and audit baseline`.
+- El commit funcional inmediatamente anterior es `a877dfb91beb86f6993c623a87cca60bab82abea` (`Fix promotional balance and shop limit flows`).
+- GitHub Actions, ejecución de push ID `49166783765`: **success**. Los tres jobs finalizaron correctamente: PostgreSQL real, SQLite y sintaxis de servicios Node.
+- Esta ejecución valida el estado de MAIN en ese SHA; no sustituye las pruebas específicas de los cambios nuevos que aún no se han integrado.
 
 ### Mejoras que ya aparecen en el commit de referencia
 
@@ -296,3 +294,11 @@ Cada auditoría debe comparar el HEAD de MAIN con el commit de referencia anteri
 8. Resultados de CI: éxito, fallo, cancelado, pendiente o acción requerida; indicar jobs y pruebas ejecutadas.
 
 No declarar una función **verificada** sin evidencia concreta de pruebas relevantes. Registrar para cada nueva auditoría la fecha, SHA de MAIN, commits comparados, archivos afectados, pruebas ejecutadas y resultados. Este registro es una fotografía histórica del estado comprobado, no una afirmación de que los defectos ya se hayan corregido.
+
+
+## Verificación del parche de correcciones (pendiente de CI)
+
+- Base revisada: MAIN `f73755577eea07ff9bd30f6b8d9ccab591fe5c52`.
+- Cambios previstos: mensajes de rechazo de saldo promocional, firma real WebP, lectura limitada a 5 MB y pruebas de regresión.
+- La idempotencia automática de banners sigue agrupando operaciones idénticas por hora cuando el cliente no envía `Idempotency-Key`. Para compras legítimas distintas, el cliente debe generar una clave nueva por operación y reutilizarla únicamente en reintentos de esa misma operación. Esta decisión técnica queda pendiente de una revisión integral de todos los servicios.
+- La validación PostgreSQL/SQLite/Node del HEAD base está registrada arriba. Los tests añadidos por este parche aún deben superar ambos jobs de base de datos antes de marcarse como verificados.
