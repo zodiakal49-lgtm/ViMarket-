@@ -408,10 +408,10 @@ def test_cargo_promocional_exige_tipo_de_operacion_explicito():
 
 def test_webp_requiere_firma_real_y_rechaza_wav_riff():
     from app.core import valid_image_magic
-    assert valid_image_magic(b"RIFF\\x24\\x00\\x00\\x00WEBPVP8 ", "image/webp")
-    assert not valid_image_magic(b"RIFF\\x24\\x00\\x00\\x00WAVEfmt ", "image/webp")
-    assert valid_image_magic(b"\\x89PNG\\r\\n\\x1a\\n....", "image/png")
-    assert not valid_image_magic(b"\\xff\\xd8\\xff\\xe0", "image/png")
+    assert valid_image_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp")
+    assert not valid_image_magic(b"RIFF\x24\x00\x00\x00WAVEfmt ", "image/webp")
+    assert valid_image_magic(b"\x89PNG\\r\\n\x1a\\n....", "image/png")
+    assert not valid_image_magic(b"\xff\xd8\xff\xe0", "image/png")
 
 
 def test_subida_mayor_de_5mb_se_rechaza_antes_de_moderacion():
