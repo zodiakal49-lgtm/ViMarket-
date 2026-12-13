@@ -162,6 +162,17 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
         total_normal = max(0, balance_of(user) - promo_now)
     available = total_normal + (welcome + enterprise if use_promo else 0)
     if available < amount:
+        promo_held = welcome_remaining(user) + enterprise_bonus_remaining(user)
+        if promo_held and balance_of(user) >= amount:
+            # El saldo existe, pero sus restricciones impiden financiar esta operación.
+            if not use_promo:
+                reason = ("El saldo promocional solo permite contratar la modalidad mensual y servicios de hasta "
+                          "un mes (los planes anuales y las contrataciones de varios meses no admiten bonos). "
+                          "Esta operación debe pagarse con saldo normal; no se ha cobrado nada.")
+            else:
+                reason = ("El bono adicional Empresarial solo puede usarse en herramientas de ViMarket, no para "
+                          "contratar planes. No se ha cobrado nada.")
+            return {"ok": False, "reason": reason, "balance": balance_of(user)}
         return {"ok": False,
                 "reason": f"Saldo insuficiente ({available} FCFA utilizables, {amount} FCFA requeridos).",
                 "balance": balance_of(user)}
