@@ -118,7 +118,11 @@ def _public_user(u: dict) -> dict:
 
 
 def current_user(request: Request) -> dict | None:
-    token = request.headers.get("Authorization", "").replace("Bearer ", "") or request.query_params.get("token", "")
+    authorization = request.headers.get("Authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    token = token.strip()
     if not token:
         return None
     sess = db.query_one("SELECT * FROM sessions WHERE token = ?", (token,))

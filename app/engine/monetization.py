@@ -125,6 +125,8 @@ def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
     """Cambia/renueva el plan. Precio mensual o anual del catálogo aprobado.
     'Sin Tienda' NO es contratable: es una modalidad de publicación, no una
     suscripción."""
+    if period not in ("mensual", "anual"):
+        return {"ok": False, "reason": "Periodo no válido (mensual o anual)."}
     plan_key = (plan_key or "").lower()
     if plan_key not in price_map:
         return {"ok": False, "reason": "Plan no existe en el catálogo aprobado."}
