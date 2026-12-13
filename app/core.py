@@ -26,6 +26,17 @@ app.add_middleware(obs.RequestIDMiddleware)
 
 
 @app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    """Cabeceras básicas de seguridad; no se impone CSP porque la interfaz actual
+    utiliza manejadores inline y requiere una política específica antes de activarla."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
+@app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     """Limitador de peticiones local por IP (equivalente gratuito de
     @upstash/ratelimit): 240 peticiones por minuto y ventana."""
@@ -807,7 +818,7 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
         raise HTTPException(400, ph["reason"])
     active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
                           (u["id"],))["c"]
-    week_start = plans.week_window_start().isoformat()
+    week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
     week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
                             (u["id"], week_start))["c"]
     limit_check = plans.check_listing_creation(u, active, week_new, en_tienda)
@@ -883,7 +894,7 @@ def create_listing(data: ListingCreate, request: Request):
         buyer = db.query_one("SELECT * FROM users WHERE id = ?", (cand["user_id"],))
         if buyer and buyer.get("consent_opportunities") and cand["user_id"] != u["id"]:
             notify(buyer["id"], "nueva_coincidencia", "Nueva oferta que encaja contigo",
-                   f"{data.title} en {data.city} — {int(data.price)} FCFA")
+                   f"{data.title} en {data.city} — " + (f"{int(data.price)} FCFA" if data.price is not None else "precio a consultar"))
     notify(u["id"], "publicacion", "Publicación creada",
            f"{len(matches)} necesidad(es) y {len(interested)} comprador(es) potencial(es) detectados al instante.")
     return {"ok": True, "id": lid, "instant_matches": matches,
@@ -998,6 +1009,14 @@ def _query_wants_complete_vehicle(q: str) -> bool:
         return False
     concepts = nlp.expand_synonyms(nlp.tokenize(ql))
     return bool(concepts & {"coche", "moto", "camion"})
+
+
+def _enforce_vehicle_part_separation(results: list[dict], q: str) -> list[dict]:
+    """Tras fusionar rankings, los vehículos completos preceden siempre a piezas
+    cuando la consulta pide un vehículo completo. Mantiene el orden interno."""
+    if not _query_wants_complete_vehicle(q):
+        return results
+    return [r for r in results if not r.get("is_part")] + [r for r in results if r.get("is_part")]
 
 
 def smart_filter(results: list[dict], q: str) -> list[dict]:
@@ -1180,7 +1199,7 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         vector_store.delete_listing_vectors(listing_id)
         return {"ok": True, "status": "eliminada"}
     if action == "promocionar":
-        week_start = plans.week_window_start().isoformat()
+        week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
         week_promos = db.query_one(
             "SELECT COUNT(*) AS c FROM promotions WHERE user_id = ? AND starts >= ?", (u["id"], week_start))["c"]
         week_free = db.query_one(
@@ -1345,6 +1364,7 @@ def search(request: Request, q: str = Query(..., min_length=1), module: str | No
             extra.append(vec_order)
     results, engine_info = semantic.fused_search(results, whoosh_order, q_corrected or q,
                                                  extra_rankings=extra or None)
+    results = _enforce_vehicle_part_separation(results, q_corrected or q)
     if u:
         log_event(u["id"], "search", "search", None, module, None,
                   {"query": q, "results": len(results[:limit])})
@@ -1390,6 +1410,17 @@ def _with_highlights(results: list[dict], q: str) -> list[dict]:
 
 
 @app.get("/api/autocomplete")
+def _guard_autocomplete_correction(q: str, corrected: str, suggestions: list[str]) -> str:
+    """No sustituye una palabra por una errata si ya existe una sugerencia que
+    continúa literalmente el prefijo escrito."""
+    is_valid_prefix = any(nlp.normalize(s).startswith(nlp.normalize(q)) for s in suggestions)
+    if corrected and corrected != nlp.normalize(q) and not is_valid_prefix and corrected not in suggestions:
+        suggestions.insert(0, corrected)
+    elif is_valid_prefix:
+        corrected = q
+    return corrected
+
+
 def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
     _ensure_index()
     sql = "SELECT title, description, category, brand, model, tags FROM listings WHERE status = 'activa'"
@@ -1412,9 +1443,7 @@ def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
     for s in search_index.autocomplete_suggestions(q):
         if s not in suggestions:
             suggestions.append(s)
-    corrected = nlp.correct_query(q)
-    if corrected and corrected != q and corrected not in suggestions:
-        suggestions.insert(0, corrected)
+    corrected = _guard_autocomplete_correction(q, nlp.correct_query(q), suggestions)
     products: list[dict] = []
     try:
         sql = "SELECT * FROM listings WHERE status = 'activa' AND sold = 0"
@@ -1425,6 +1454,7 @@ def autocomplete(q: str = Query(..., min_length=1), module: str | None = None):
         whoosh_order = [hit["listing_id"]
                         for hit in search_index.search(corrected or q, module=module)]
         results, _ = semantic.fused_search(results, whoosh_order, corrected or q)
+        results = _enforce_vehicle_part_separation(results, corrected or q)
         products = results[:6]
     except Exception:
         products = []

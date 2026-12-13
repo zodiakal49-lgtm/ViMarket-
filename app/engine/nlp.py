@@ -186,28 +186,61 @@ def fuzzy_match(a: str, b: str) -> float:
     return r
 
 
+_THESAURUS_NOISE = {
+    "citologico", "family", "firm", "business firm", "domiciliate",
+    "casa de comercio", "linaje", "dinastia", "clan",
+}
+
+
+def _strict_fuzzy(a: str, b: str) -> bool:
+    """Fuzzy conservador para conceptos: evita unir palabras cortas distintas
+    como 'caja' y 'casa' por una similitud ortográfica accidental."""
+    if len(a) < 5 or len(b) < 5 or a[0] != b[0] or abs(len(a) - len(b)) > 2:
+        return False
+    return fuzzy_match(a, b) >= 0.86
+
+
+@lru_cache(maxsize=1)
+def _brand_tokens() -> frozenset:
+    out = {normalize(x) for x in BRANDS}
+    for forms in BRANDS.values():
+        out.update(normalize(f) for f in forms)
+    return frozenset(out)
+
+
 def expand_synonyms(tokens: list[str], lang: str | None = None) -> set[str]:
-    """Conjunto de conceptos y sinónimos alcanzables por cada token.
-    Combina el diccionario propio de ViMarket (sinónimos multiidioma curados)
-    con el tesauro trilingüe fusionado (WordNet+OMW-1.4, OMW vía wn, OMW-2.0)."""
-    concepts = set()
-    for t in tokens:
+    """Conceptos de ViMarket con prioridad al diccionario curado. El tesauro
+    solo se consulta para términos no resueltos y sus acepciones ruidosas se filtran."""
+    concepts: set[str] = set()
+    unresolved: list[str] = []
+    for token in tokens:
+        t = normalize(token)
+        hit = False
         for canon, forms in SYNONYMS.items():
-            if t in forms:
+            normalized_forms = {normalize(f) for f in forms}
+            if t == normalize(canon) or t in normalized_forms:
                 concepts.add(canon)
-            else:
-                for f in forms:
-                    if len(t) >= FUZZY_MIN_LEN and len(f) >= FUZZY_MIN_LEN:
-                        if fuzzy_match(t, f) >= FUZZY_CUTOFF:
-                            concepts.add(canon)
-                            break
+                hit = True
+                break
+            if any(_strict_fuzzy(t, f) for f in normalized_forms):
+                concepts.add(canon)
+                hit = True
+                break
+        if not hit:
+            unresolved.append(t)
+
     lang = lang or detect_language(" ".join(tokens))
     if len(tokens) <= 12:
         try:
             from . import thesaurus
-            for t in tokens:
-                if len(t) >= FUZZY_MIN_LEN:
-                    concepts.update(thesaurus.primary_translations(t, lang))
+            brand_tokens = _brand_tokens()
+            for t in unresolved:
+                if len(t) < FUZZY_MIN_LEN or t in brand_tokens:
+                    continue
+                for word in thesaurus.primary_translations(t, lang):
+                    translated = normalize(word)
+                    if translated and translated not in _THESAURUS_NOISE and translated not in brand_tokens:
+                        concepts.add(translated)
         except Exception:
             pass
     return concepts
@@ -381,14 +414,42 @@ def parse_intent(query: str) -> str | None:
 
 
 def autocomplete(prefix: str, documents: list[str], limit: int = 8) -> list[str]:
-    """Sugerencias de autocompletado a partir del vocabulario real de la plataforma."""
+    """Autocompletado predictivo: prioriza prefijos frecuentes y después frases
+    reales; la tolerancia a erratas solo se usa si faltan candidatos."""
     p = normalize(prefix)
-    if len(p) < 1:
+    if not p:
         return []
-    vocab = build_vocabulary(documents)
-    starts = [v for v in vocab if v.startswith(p)]
-    close = [v for v in vocab if fuzzy_match(p, v) >= FUZZY_CUTOFF and v not in starts]
-    return (sorted(starts, key=len) + sorted(close, key=lambda v: -fuzzy_match(p, v)))[:limit]
+    freq: dict[str, int] = {}
+    phrases: dict[str, int] = {}
+    for doc in documents:
+        nd = normalize(doc)
+        if not nd:
+            continue
+        if nd.startswith(p) and len(nd.split()) <= 5:
+            phrases[nd] = phrases.get(nd, 0) + 1
+        for word in nd.split():
+            if len(word) >= 3:
+                freq[word] = freq.get(word, 0) + 1
+    last = p.split()[-1]
+    head = p[:len(p) - len(last)]
+    starts = sorted((w for w in freq if w.startswith(last)),
+                    key=lambda w: (-freq[w], len(w), w))
+    out = [head + w for w in starts]
+    for phrase, _count in sorted(phrases.items(), key=lambda kv: (-kv[1], len(kv[0]))):
+        if phrase not in out:
+            out.append(phrase)
+    if len(out) < limit and len(last) >= 3:
+        close = [w for w in freq if not w.startswith(last) and w[0] == last[0]
+                 and fuzzy_match(last, w) >= 0.8]
+        out.extend(head + w for w in sorted(
+            close, key=lambda w: (-fuzzy_match(last, w), -freq[w], w)))
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in out:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +482,8 @@ def _symspell_base() -> SymSpell:
     for words in PARTS_WORDS.values():
         domain.extend(words)
     domain.extend(BRANDS)
+    for brand_forms in BRANDS.values():
+        domain.extend(brand_forms)
     domain.extend(LOCATIONS)
     for w in domain:
         wn = normalize(w).replace(" ", "")

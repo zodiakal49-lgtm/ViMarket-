@@ -184,6 +184,19 @@ def compatibility_score(need: dict, listing: dict) -> tuple[float, list[str]]:
         if same:
             explanation.append(f"Marca compatible: {listing.get('brand')}")
 
+    inferred_brand = None
+    if not need.get("brand") and listing.get("brand") and text_a:
+        found_brands = nlp.extract_brands(text_a)
+        inferred_brand = found_brands[0] if found_brands else None
+    if inferred_brand:
+        same = nlp.normalize(inferred_brand) == nlp.normalize(listing["brand"])
+        structured_evaluated += 1
+        structured_matched += 1 if same else 0
+        score += 0.10 if same else 0.0
+        weights_total += 0.10
+        if same:
+            explanation.append(f"Marca compatible: {listing.get('brand')}")
+
     model_a = [nlp.normalize(x) for x in ([need.get("model")] if need.get("model") else [])]
     model_b = [nlp.normalize(x) for x in ([listing.get("model")] if listing.get("model") else [])]
     if model_a and model_b:

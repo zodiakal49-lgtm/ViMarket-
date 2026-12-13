@@ -28,7 +28,7 @@ def _require_automation_feature(owner_id: int, kind: str) -> dict:
     if not u:
         raise HTTPException(404, "Usuario no encontrado.")
     has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (owner_id,)))
-    week_start = plans.week_window_start().isoformat()
+    week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
     used = db.query_one(
         "SELECT COUNT(*) AS c FROM automation_log WHERE owner_id = ? AND kind = ? "
         "AND status = 'ejecutada' AND created_at >= ?",
@@ -77,7 +77,7 @@ def schedule_publication(data: dict, request: Request):
         if not shop or shop["owner_id"] != u["id"]:
             raise HTTPException(403, "La Tienda seleccionada no es tuya.")
     has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
-    week_start = plans.week_window_start().isoformat()
+    week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
     used_pub = db.query_one(
         "SELECT COUNT(*) AS c FROM automation_log WHERE owner_id = ? AND kind = 'publicaciones' "
         "AND status = 'ejecutada' AND created_at >= ?", (u["id"], week_start))["c"]
@@ -120,7 +120,7 @@ def automations_overview(request: Request):
         "SELECT kind, ref_id, status, detail, created_at FROM automation_log "
         "WHERE owner_id = ? ORDER BY id DESC LIMIT 20", (u["id"],))
     has_shop = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
-    week = plans.week_window_start().isoformat()
+    week = plans.week_window_start().astimezone(timezone.utc).isoformat()
 
     def quota(kind: str) -> dict:
         used = db.query_one(
@@ -226,7 +226,7 @@ def _execute_scheduled(pub_id: int) -> dict:
         en_tienda = bool(payload.get("shop_id"))
         active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
                               (owner["id"],))["c"]
-        week_start = plans.week_window_start().isoformat()
+        week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
         week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
                                 (owner["id"], week_start))["c"]
         limit_check = plans.check_listing_creation(owner, active, week_new, en_tienda)
@@ -283,7 +283,7 @@ def create_substitution(data: dict, request: Request):
         condition = f"rotacion:{max(1, int(days))}"
     _validate_payload(payload)
     has_shop_sub = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
-    week_start_sub = plans.week_window_start().isoformat()
+    week_start_sub = plans.week_window_start().astimezone(timezone.utc).isoformat()
     used_sub = db.query_one(
         "SELECT COUNT(*) AS c FROM automation_log WHERE owner_id = ? AND kind = 'sustituciones' "
         "AND status = 'ejecutada' AND created_at >= ?", (u["id"], week_start_sub))["c"]
