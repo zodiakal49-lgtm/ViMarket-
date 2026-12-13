@@ -296,3 +296,76 @@ Cada auditoría debe comparar el HEAD de MAIN con el commit de referencia anteri
 8. Resultados de CI: éxito, fallo, cancelado, pendiente o acción requerida; indicar jobs y pruebas ejecutadas.
 
 No declarar una función **verificada** sin evidencia concreta de pruebas relevantes. Registrar para cada nueva auditoría la fecha, SHA de MAIN, commits comparados, archivos afectados, pruebas ejecutadas y resultados. Este registro es una fotografía histórica del estado comprobado, no una afirmación de que los defectos ya se hayan corregido.
+
+
+---
+
+## Auditoría de los tres parches ZIP — 14-12-2026
+
+**Repositorio:** `zodiakal49-lgtm/ViMarket-`  
+**Rama:** `main`  
+**HEAD de referencia antes de esta integración:** `b1c7221811ec7b094e6893a2d872d1e19dd71c8c`  
+**Commit de corrección integrado en MAIN:** `7670245571206716f4f712fb6248e87b1b5fa6ca`
+
+### Inventario recibido
+
+El ZIP `Parches .zip` contenía exactamente tres archivos:
+
+1. `ViMarket_correcciones_buscador.patch`
+2. `ViMarket_main_produccion.patch`
+3. `ViMarket_vision_integral.patch`
+
+Los parches se generaron contra una base anterior de `app/core.py`, `app/engine/matching.py` y `app/engine/nlp.py`. No eran aplicables en bloque sobre el MAIN actual sin riesgo de sobrescribir cambios posteriores.
+
+### Clasificación de los cambios
+
+| Área del parche | Estado en MAIN actual | Decisión |
+|---|---|---|
+| Sinónimos trilingües y filtrado de acepciones ruidosas | Ya implementado en `nlp.py` y `thesaurus.py` | No duplicar |
+| Fuzzy matching conservador | Ya implementado | No duplicar |
+| Corrección de erratas y autocompletado por prefijos | Ya implementados y ampliados | No sustituir |
+| Marcas inferidas desde el texto de la necesidad | Ya implementado en `matching.py` | No duplicar |
+| Separación vehículo completo / piezas tras fusionar resultados | Ya implementada en `core.py` | No duplicar |
+| Cabeceras de seguridad | Ya implementadas en middleware | No duplicar |
+| Precio en texto de búsqueda sin incorporarlo a embeddings | Ya contemplado por el motor actual | No reintroducir lógica antigua |
+| Escenarios A/B/C y alternativas útiles | Ya implementados en el motor de demanda actual | No añadir segundo motor |
+| Máquina de estados y confirmación de necesidades | Ya implementadas en `core.py`, `demand.py` y esquema actual | No duplicar |
+| Detección de intención y confirmación humana | Ya implementadas en `intent.py` y rutas actuales | No duplicar |
+| Riesgos, duplicados, cuentas relacionadas y revisión administrativa | Ya implementados en `risk.py`, `jobs.py` y `commercial.py` | No duplicar |
+| OCR limitado a detección de teléfonos | Ya implementado en `image_moderation.py`; es la moderación aprobada | No incorporar un segundo OCR |
+| Outbox, idempotencia y recuperación | MAIN usa `events` como outbox transaccional y `jobs.py` como consumidor | No crear una segunda cola |
+| Métricas administrativas | Ya existe `/api/admin/metrics` en `commercial.py` | No crear endpoint duplicado |
+| Rutas de demanda, intención y riesgos | Distribuidas entre `core.py` y `commercial.py` | No añadir `vision_routes.py` duplicado |
+| Esquema y migraciones de visión | Ya integrados en `db.py` y migraciones actuales | No añadir `vision_schema.py` paralelo |
+| Previsión estadística independiente `market_forecast.py` | No existe como módulo independiente en MAIN | No incorporada: no es necesaria para corregir el flujo actual y duplicaría/ampliaría la inteligencia existente sin una decisión comercial aprobada para este parche |
+| Dependencias adicionales propuestas por la visión antigua | No necesarias para los módulos ya integrados | No añadir dependencias por arrastre |
+
+### Corrección real aplicada
+
+La auditoría de CI del commit `b1c7221` encontró un error reproducible en PostgreSQL:
+
+- `notify()` construía un SQL con patrones `LIKE '%...%'` escritos directamente en una consulta parametrizada. El adaptador PostgreSQL interpreta el carácter `%` como marcador de formato y podía lanzar `IndexError: tuple index out of range`.
+- Este error también interrumpía el procesamiento de eventos de publicación, por lo que dos pruebas de notificación de nuevas ofertas compatibles fallaban en PostgreSQL aunque SQLite pasara.
+
+Corrección integrada en `app/core.py`:
+
+- Los patrones de búsqueda se pasan ahora como parámetros (`LIKE ?`) en lugar de incrustar los signos `%` en el SQL.
+- Se conserva el límite diario de notificaciones y la deduplicación existente.
+- No se cambió la política comercial ni se añadió otro sistema de notificaciones.
+
+También se fortaleció la prueba de recuperación de eventos en `tests/test_vision_integracion.py`: ahora verifica el mismo evento que fue enviado a dead-letter (`ev2`) y exige que el ciclo reporte al menos una recuperación. Antes comprobaba el evento anterior, por lo que no verificaba realmente la recuperación del evento fallido.
+
+### Validación CI
+
+- Ejecución anterior: `49180639248` (run #142), resultado **failure** en PostgreSQL: 4 pruebas fallidas, 231 pasadas y 3 omitidas. SQLite terminó correctamente.
+- Nueva ejecución después de la corrección: `49181602659` (run #143), lanzada sobre el commit `7670245571206716f4f712fb6248e87b1b5fa6ca`.
+- Estado al registrar esta nota: **in_progress**. No declarar validación completa hasta que PostgreSQL, SQLite y sintaxis Node terminen con `success`.
+
+### Reglas de continuidad
+
+1. No aplicar estos tres parches completos sobre MAIN.
+2. No crear motores paralelos para demanda, intención, matching, riesgo, OCR, métricas, eventos ni búsqueda.
+3. Antes de añadir previsión estadística o nuevas funciones de inteligencia, comprobar que exista una decisión comercial aprobada y que no duplique `app/engine/intelligence.py`.
+4. Mantener los filtros obligatorios antes de la puntuación y la distinción entre coincidencia exacta, alternativa útil y demanda no resuelta.
+5. Mantener la moderación de imágenes limitada a OCR de teléfonos; no introducir visión artificial adicional.
+6. Toda corrección SQL debe validarse tanto en SQLite como en PostgreSQL real.
