@@ -316,3 +316,53 @@ def test_caducidad_de_un_tramo_no_elimina_el_otro():
     assert row["balance"] == 15000
     assert row["welcome_balance"] == 0
     assert row["enterprise_bonus_balance"] == 15000
+
+
+def test_limites_sin_tienda_responden_estructurados():
+    r = _register("limit_structured@x.gq")
+    h = {"Authorization": "Bearer " + r["token"]}
+    resp = client.post("/api/listings", headers=h, json={
+        "module": "compra_venta", "category": "Hogar",
+        "listing_type": "venta", "title": "Exceso de fotos",
+        "description": "prueba", "price": 1000, "city": "Bata",
+        "brand": "Genérica", "condition": "Nuevo",
+        "photos": ["a.jpg", "b.jpg", "c.jpg"],
+    })
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert detail["code"] == "NO_SHOP_LIMIT"
+    assert detail["limit_type"] == "photos_per_listing"
+    assert detail["promotion"]["amount"] == 50000
+
+
+def test_aceptacion_bono_es_idempotente_y_separa_saldos():
+    r = _register("limit_accept_concurrency@x.gq")
+    h = {"Authorization": "Bearer " + r["token"]}
+    first = client.post("/api/wallet/welcome/accept", headers=h, json={})
+    second = client.post("/api/wallet/welcome/accept", headers=h, json={})
+    assert first.status_code == 200 and second.status_code == 200
+    row = db.query_one(
+        "SELECT balance, normal_balance, welcome_balance, welcome_granted, welcome_accepted "
+        "FROM users WHERE id = ?", (r["user"]["id"],))
+    assert row["welcome_granted"] == 1 and row["welcome_accepted"] == 1
+    assert row["balance"] == 50000
+    assert row["normal_balance"] == 0
+    assert row["welcome_balance"] == 50000
+    count = db.query_one(
+        "SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? "
+        "AND kind = 'bonificacion_inicial'", (r["user"]["id"],))["c"]
+    assert count == 1
+
+
+def test_saldo_promocional_rechaza_uso_anual_y_servicio_largo():
+    user = {"id": 9999, "balance": 50000, "normal_balance": 0,
+            "welcome_balance": 50000,
+            "welcome_expires_at": (datetime.now(timezone.utc) + timedelta(days=20)).isoformat(),
+            "enterprise_bonus_balance": 0}
+    annual = monetization.charge(
+        user, 25000, "Suscripción Premium anual", [], promo_eligible=False)
+    assert annual["ok"] is False
+    assert "Saldo insuficiente" in annual["reason"]
+    banner = monetization.contract_banner(
+        user, "inicio", None, "https://x.gq", 5, [])
+    assert banner["ok"] is False or "mes" in banner.get("reason", "").lower()

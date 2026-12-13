@@ -51,32 +51,47 @@ def expiry_cycle() -> dict:
     # Caducidad del saldo de bienvenida: baja el saldo EXACTAMENTE lo que
     # queda de bienvenida vencido (sin bajar de 0) y pone el tramo a 0.
     vencidos = db.query(
-        "SELECT id, balance, welcome_balance, welcome_expires_at, "
+        "SELECT id, balance, normal_balance, welcome_balance, welcome_expires_at, "
         "enterprise_bonus_balance, enterprise_bonus_expires_at FROM users "
         "WHERE (welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at < ?) "
         "OR (enterprise_bonus_balance > 0 AND enterprise_bonus_expires_at IS NOT NULL AND enterprise_bonus_expires_at < ?)",
         (now, now))
     welcome_caducado = 0
+    afectados = 0
     for v in vencidos:
-        welcome_restante = (int(v["welcome_balance"] or 0)
-                            if v["welcome_expires_at"] and v["welcome_expires_at"] < now else 0)
-        enterprise_restante = (int(v["enterprise_bonus_balance"] or 0)
-                               if v["enterprise_bonus_expires_at"] and v["enterprise_bonus_expires_at"] < now else 0)
-        restante = welcome_restante + enterprise_restante
-        if restante <= 0:
-            continue
-        nuevo = max(0, int(v["balance"] or 0) - restante)
-        db.execute(
-            "UPDATE users SET balance = ?, "
-            "welcome_balance = CASE WHEN welcome_expires_at IS NOT NULL AND welcome_expires_at < ? THEN 0 ELSE welcome_balance END, "
-            "enterprise_bonus_balance = CASE WHEN enterprise_bonus_expires_at IS NOT NULL AND enterprise_bonus_expires_at < ? THEN 0 ELSE enterprise_bonus_balance END "
-            "WHERE id = ?",
-            (nuevo, now, now, v["id"]))
-        db.execute(
-            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
-            (v["id"], -restante, "Caducidad de saldo promocional (tramo vencido)", nuevo, now))
-        welcome_caducado += restante
-    return {"expiradas": cur["c"], "usuarios_bienvenida_caducado": len(vencidos),
+        with db.atomic() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (v["id"],)).fetchone()
+            if not row:
+                continue
+            fresh = dict(row)
+            welcome_restante = (int(fresh.get("welcome_balance", 0) or 0)
+                                if fresh.get("welcome_expires_at") and fresh["welcome_expires_at"] < now else 0)
+            enterprise_restante = (int(fresh.get("enterprise_bonus_balance", 0) or 0)
+                                   if fresh.get("enterprise_bonus_expires_at") and fresh["enterprise_bonus_expires_at"] < now else 0)
+            restante = welcome_restante + enterprise_restante
+            if restante <= 0:
+                continue
+            normal = int(fresh.get("normal_balance", 0) or 0)
+            if normal == 0:
+                normal = max(0, int(fresh.get("balance", 0) or 0) - int(fresh.get("welcome_balance", 0) or 0)
+                             - int(fresh.get("enterprise_bonus_balance", 0) or 0))
+            welcome_after = int(fresh.get("welcome_balance", 0) or 0) - welcome_restante
+            enterprise_after = int(fresh.get("enterprise_bonus_balance", 0) or 0) - enterprise_restante
+            nuevo = normal + welcome_after + enterprise_after
+            conn.execute(
+                "UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
+                "enterprise_bonus_balance = ? WHERE id = ?",
+                (nuevo, normal, welcome_after, enterprise_after, v["id"]))
+            op = f"expiry:{v['id']}:{'welcome' if welcome_restante else 'enterprise'}:{now[:10]}"
+            conn.execute(
+                "INSERT INTO transactions (user_id, amount, concept, balance_after, "
+                "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (v["id"], -restante,                 "Caducidad del saldo de bienvenida vencido",
+                 nuevo, normal, welcome_after, enterprise_after, op, "caducidad", now))
+            welcome_caducado += restante
+            afectados += 1
+    return {"expiradas": cur["c"], "usuarios_bienvenida_caducado": afectados,
             "fcfa_bienvenida_caducado": welcome_caducado}
 
 

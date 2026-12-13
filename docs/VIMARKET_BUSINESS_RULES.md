@@ -72,7 +72,7 @@ en FCFA.
 
 ## Promoción de conversión: Sin Tienda → Con Tienda
 
-**APROBADO** — Incentivo para convertir usuarios Sin Tienda en propietarios de
+**IMPLEMENTADO Y VERIFICADO** — Incentivo para convertir usuarios Sin Tienda en propietarios de
 una Tienda y fomentar que prueben las herramientas comerciales de ViMarket.
 
 ### Cuándo debe aparecer la invitación
@@ -90,8 +90,8 @@ una Tienda y fomentar que prueben las herramientas comerciales de ViMarket.
 
 ### Incentivo promocional aprobado
 
-- Al crear una Tienda y elegir un plan de Tienda, el usuario recibe **50.000
-  FCFA gratis** como saldo promocional para probar y adquirir herramientas y
+- Al aceptar explícitamente la promoción después de superar un límite Sin Tienda,
+  el usuario recibe **50.000 FCFA gratis** como saldo promocional para probar y adquirir herramientas y
   prestaciones de ViMarket que admitan expresamente ese saldo.
 - La promoción es válida para cualquiera de los cuatro planes: **Básica,
   Premium, Business y Empresarial**. No es exclusiva del plan Empresarial.

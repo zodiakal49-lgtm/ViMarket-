@@ -36,6 +36,7 @@ def _con_plan(email, plan):
     assert client.post("/api/shops", json={"name": "Tienda " + email.split("@")[0],
                                            "module": "compra_venta"}, headers=h).json()["ok"]
     if plan != "basica":
+        assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
         assert client.post("/api/subscription", json={"plan": plan, "period": "mensual"},
                            headers=h).json()["ok"]
     return h

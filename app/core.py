@@ -108,8 +108,14 @@ def _public_user(u: dict) -> dict:
         "phone_verified": bool(u["phone_verified"]), "user_type": u["user_type"],
         "city": u["city"], "plan": u["plan"], "plan_period": u["plan_period"],
         "plan_expires": u["plan_expires"], "balance": u["balance"],
+        "normal_balance": int(u.get("normal_balance", 0) or 0),
         "welcome_balance": monetization.welcome_remaining(u),
         "welcome_expires_at": u.get("welcome_expires_at"),
+        "welcome_granted": bool(u.get("welcome_granted")),
+        "welcome_accepted": bool(u.get("welcome_accepted")),
+        "enterprise_bonus_balance": monetization.enterprise_bonus_remaining(u),
+        "enterprise_bonus_expires_at": u.get("enterprise_bonus_expires_at"),
+        "enterprise_bonus_granted": bool(u.get("enterprise_bonus_granted")),
         "consent_opportunities": bool(u["consent_opportunities"]),
         "consent_campaigns": bool(u["consent_campaigns"]),
         "is_admin": bool(u["is_admin"]),
@@ -149,11 +155,30 @@ def _caducar_bienvenida_si_vencido(u: dict | None) -> dict | None:
         return u
     expirado = monetization.apply_welcome_expiry(u)
     if expirado:
-        db.execute("UPDATE users SET balance = ?, welcome_balance = 0 WHERE id = ?",
-                   (u["balance"], u["id"]))
-        db.execute(
-            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
-            (u["id"], -expirado, "Caducidad del saldo de bienvenida (30 días)", u["balance"], db.now_iso()))
+        with db.atomic() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
+            if not row:
+                return u
+            fresh = dict(row)
+            expired_amount = monetization.apply_welcome_expiry(fresh)
+            if expired_amount:
+                conn.execute(
+                    "UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
+                    "enterprise_bonus_balance = ? WHERE id = ?",
+                    (fresh["balance"], fresh.get("normal_balance", 0),
+                     fresh.get("welcome_balance", 0), fresh.get("enterprise_bonus_balance", 0),
+                     u["id"]))
+                conn.execute(
+                    "INSERT INTO transactions (user_id, amount, concept, balance_after, "
+                    "normal_after, welcome_after, enterprise_after, kind, ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (u["id"], -expired_amount,
+                     "Caducidad del saldo de bienvenida vencido (30 días)",
+                     fresh["balance"], fresh.get("normal_balance", 0),
+                     fresh.get("welcome_balance", 0),
+                     fresh.get("enterprise_bonus_balance", 0),
+                     "caducidad", db.now_iso()))
+            u = fresh
     return u
 
 
@@ -759,6 +784,14 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     en_tienda = _resolve_listing_modality(u, data)
     ph = plans.check_photos(u, len(getattr(data, "photos", [])), en_tienda)
     if not ph["allowed"]:
+        if not en_tienda:
+            raise HTTPException(400, detail={
+                "code": "NO_SHOP_LIMIT",
+                "limit_type": ph["limit_type"],
+                "message": ph["reason"],
+                "promotion": {"amount": catalog.WELCOME_BALANCE,
+                              "expires_days": catalog.WELCOME_BALANCE_DAYS},
+            })
         raise HTTPException(400, ph["reason"])
     active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
                           (u["id"],))["c"]
@@ -767,6 +800,14 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
                             (u["id"], week_start))["c"]
     limit_check = plans.check_listing_creation(u, active, week_new, en_tienda)
     if not limit_check["allowed"]:
+        if not en_tienda:
+            raise HTTPException(400, detail={
+                "code": "NO_SHOP_LIMIT",
+                "limit_type": limit_check["limit_type"],
+                "message": " ".join(limit_check["reasons"]),
+                "promotion": {"amount": catalog.WELCOME_BALANCE,
+                              "expires_days": catalog.WELCOME_BALANCE_DAYS},
+            })
         raise HTTPException(400, " ".join(limit_check["reasons"]))
     if data.module == "vehiculos":
         is_part = nlp.contains_parts_word(data.title + " " + data.description + " " + " ".join(data.tags))
@@ -1151,23 +1192,40 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         user_mut = dict(u)
         listing_mut = dict(l)
         from .engine import monetization
-        res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
-        if not res.get("ok"):
-            raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
-        db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
-                   "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
-                   (user_mut["balance"], user_mut.get("welcome_balance", 0),
-                    user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
-                    user_mut.get("enterprise_bonus_granted", 0), u["id"]))
-        db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
-                   (res["promoted_until"], listing_id))
-        db.execute(
-            "INSERT INTO promotions (user_id, listing_id, price, starts, ends, kind) VALUES (?,?,?,?,?,'pagada')",
-            (u["id"], listing_id, res["price"], db.now_iso(), res["promoted_until"]))
-        db.execute(
-            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
-            (u["id"], -res["price"], f"Promoción publicación #{listing_id} ({res['days']} días)",
-             user_mut["balance"], db.now_iso()))
+        op = f"promotion:{u['id']}:{listing_id}:{db.now_iso()[:13]}"
+        with db.atomic() as conn:
+            existing = conn.execute("SELECT * FROM transactions WHERE operation_id = ?", (op,)).fetchone()
+            if existing:
+                return {"ok": True, "already_applied": True, "balance": existing["balance_after"]}
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
+            listing_row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+            user_mut = dict(row)
+            listing_mut = dict(listing_row)
+            res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
+            if not res.get("ok"):
+                raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
+            conn.execute("UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
+                         "enterprise_bonus_balance = ?, enterprise_bonus_expires_at = ?, "
+                         "enterprise_bonus_granted = ? WHERE id = ?",
+                         (user_mut["balance"], user_mut.get("normal_balance", 0),
+                          user_mut.get("welcome_balance", 0),
+                          user_mut.get("enterprise_bonus_balance", 0),
+                          user_mut.get("enterprise_bonus_expires_at"),
+                          user_mut.get("enterprise_bonus_granted", 0), u["id"]))
+            conn.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
+                         (res["promoted_until"], listing_id))
+            conn.execute(
+                "INSERT INTO promotions (user_id, listing_id, price, starts, ends, kind) VALUES (?,?,?,?,?,'pagada')",
+                (u["id"], listing_id, res["price"], db.now_iso(), res["promoted_until"]))
+            conn.execute(
+                "INSERT INTO transactions (user_id, amount, concept, balance_after, "
+                "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (u["id"], -res["price"], f"Promoción publicación #{listing_id} ({res['days']} días)",
+                 user_mut["balance"], user_mut.get("normal_balance", 0),
+                 user_mut.get("welcome_balance", 0),
+                 user_mut.get("enterprise_bonus_balance", 0),
+                 op, "publication_promotion", db.now_iso()))
         log_event(u["id"], "click", "promotion", listing_id, l["module"], l["category"], {"price": res["price"]})
         return res
     if action == "editar":

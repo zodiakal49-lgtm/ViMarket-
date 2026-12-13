@@ -246,6 +246,7 @@ def test_api_flujo_completo_comprador():
     # primera Tienda el usuario recibe el saldo de bienvenida aprobado.
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda API", "module": "compra_venta"}, headers=h).json()["ok"]
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert db.query_one("SELECT welcome_balance FROM users WHERE email = 'comprador_api@x.gq'")["welcome_balance"] == 50000
 
 
@@ -264,6 +265,7 @@ def test_api_monetizacion_y_home():
     # -> Premium con ese saldo. Premium incluye 2 promociones gratuitas semanales.
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Monet", "module": "compra_venta"}, headers=h).json()["ok"]
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h).json()["ok"]
     r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
                     "price": 5000, "city": "Bata", "brand": "Genérica", "condition": "Nuevo",
@@ -285,6 +287,7 @@ def test_api_monetizacion_y_home():
     # Flujo aprobado: Básica -> Tienda (saldo de bienvenida) -> Premium (nivel Básica)
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h2).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Intel", "module": "compra_venta"}, headers=h2).json()["ok"]
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h2).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h2).json()["ok"]
     r_int = client.get("/api/intelligence", headers=h2).json()
     assert r_int["available"] is True and r_int["nivel"] == "basica"
@@ -294,6 +297,7 @@ def test_api_monetizacion_y_home():
     h3 = _headers("empresarial@x.gq")
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h3).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Emp", "module": "compra_venta"}, headers=h3).json()["ok"]
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h3).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "empresarial", "period": "mensual"}, headers=h3).json()["ok"]
     r_opp = client.post("/api/intelligence/opportunities", headers=h3, json={"title": "Demanda de Hilux en Bata"})
     assert r_opp.status_code == 201

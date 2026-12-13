@@ -258,6 +258,19 @@ FAIRNESS_PENALTY = 0.15
 # los valores por defecto son la decisión vigente.
 WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "50000"))
 WELCOME_BALANCE_DAYS = int(os.environ.get("VIMARKET_WELCOME_BALANCE_DAYS", "30"))
+ENTERPRISE_BONUS_BALANCE = 15000
+ENTERPRISE_BONUS_DAYS = 30
+
+# Lista central y explícita de operaciones que pueden consumir saldo promocional.
+# Cualquier operación nueva queda rechazada por defecto (promo_eligible=False).
+PROMO_ELIGIBLE_OPERATIONS = {
+    "subscription_monthly",
+    "publication_promotion",
+    "banner",
+    "sponsored",
+    "lead_campaign",
+    "market_intelligence",
+}
 
 # Modo demo: DESACTIVADO por defecto. Solo con VIMARKET_DEMO=1 se crean los
 # datos de ejemplo, se permite el código de verificación telefónica en la

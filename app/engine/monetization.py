@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from . import analytics
+from . import analytics, catalog
 from .catalog import (
     BANNER_PRICES, LEAD_CAMPAIGN_PACKAGES, PROMOTION_DAYS, PROMOTION_PRICE,
     SPONSORED_POSITIONS,
@@ -84,8 +84,13 @@ def apply_welcome_expiry(user: dict) -> int:
         except (ValueError, TypeError):
             continue
         if datetime.now(timezone.utc) >= exp_dt:
-            user["balance"] = max(0, int(user.get("balance", 0) or 0) - remaining)
+            normal = int(user.get("normal_balance", 0) or 0)
+            if normal <= 0:
+                normal = max(0, int(user.get("balance", 0) or 0) - remaining)
             user[balance_key] = 0
+            if balance_key == "welcome_balance":
+                user["normal_balance"] = normal
+            user["balance"] = normal + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
             expired += remaining
     return expired
 
@@ -132,33 +137,62 @@ def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -
 
 
 def charge(user: dict, amount: int, concept: str, ledger: list[dict],
-           promo_eligible: bool = False) -> dict:
-    """Debita saldo normal y/o promocional. El saldo promocional solo puede
-    pagar herramientas autorizadas y servicios de hasta un mes. Si no es
-    elegible, exige saldo normal suficiente y nunca consume bonificaciones."""
+           promo_eligible: bool = False, operation_type: str = "") -> dict:
+    """Debita saldo normal y/o promocional con origen verificable.
+
+    `operation_type` debe existir explícitamente en
+    catalog.PROMO_ELIGIBLE_OPERATIONS. El saldo inicial puede financiar
+    suscripciones mensuales y herramientas; el tramo Empresarial solo
+    herramientas. Los servicios anuales, externos y superiores a un mes
+    rechazan el uso promocional.
+    """
     amount = int(amount)
     if amount <= 0:
         return {"ok": False, "reason": "Importe no válido."}
-    current = balance_of(user)
-    welcome = int(user.get("welcome_balance", 0) or 0)
-    enterprise = enterprise_bonus_remaining(user)
-    promo_total = welcome + enterprise
-    available = current if promo_eligible else max(0, current - promo_total)
+    operation_allowed = (not operation_type or operation_type in catalog.PROMO_ELIGIBLE_OPERATIONS)
+    use_promo = bool(promo_eligible and operation_allowed)
+    welcome = welcome_remaining(user) if use_promo else 0
+    enterprise = (enterprise_bonus_remaining(user)
+                  if use_promo and operation_type != "subscription_monthly" else 0)
+    total_normal = int(user.get("normal_balance", 0) or 0)
+    if total_normal < 0:
+        total_normal = 0
+    if "normal_balance" not in user:
+        promo_now = welcome_remaining(user) + enterprise_bonus_remaining(user)
+        total_normal = max(0, balance_of(user) - promo_now)
+    available = total_normal + (welcome + enterprise if use_promo else 0)
     if available < amount:
-        return {"ok": False, "reason": f"Saldo insuficiente para este servicio ({available} FCFA utilizables, {amount} FCFA requeridos).", "balance": current}
+        return {"ok": False,
+                "reason": f"Saldo insuficiente ({available} FCFA utilizables, {amount} FCFA requeridos).",
+                "balance": balance_of(user)}
     remaining = amount
-    if promo_eligible and welcome:
-        used = min(welcome, remaining)
-        user["welcome_balance"] = welcome - used
-        remaining -= used
-    if promo_eligible and remaining and enterprise:
-        used = min(enterprise, remaining)
-        user["enterprise_bonus_balance"] = enterprise - used
-        remaining -= used
-    user["balance"] = current - amount
+    welcome_used = 0
+    enterprise_used = 0
+    if use_promo and welcome:
+        welcome_used = min(welcome, remaining)
+        user["welcome_balance"] = welcome - welcome_used
+        remaining -= welcome_used
+    if use_promo and remaining and enterprise:
+        enterprise_used = min(enterprise, remaining)
+        user["enterprise_bonus_balance"] = enterprise - enterprise_used
+        remaining -= enterprise_used
+    normal_used = remaining
+    normal_after = total_normal - normal_used
+    if normal_after < 0:
+        return {"ok": False, "reason": "Saldo insufisible para completar la operación."}
+    user["normal_balance"] = normal_after
+    user["balance"] = normal_after + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
     now = datetime.now(timezone.utc)
+    breakdown = {
+        "normal": normal_used,
+        "welcome": welcome_used,
+        "enterprise": enterprise_used,
+    }
     entry = {"user_id": user.get("id"), "amount": -amount, "concept": concept,
-             "balance_after": user["balance"], "ts": now.isoformat(), "confirmed": True}
+             "balance_after": user["balance"], "normal_after": normal_after,
+             "welcome_after": int(user.get("welcome_balance", 0) or 0),
+             "enterprise_after": int(user.get("enterprise_bonus_balance", 0) or 0),
+             "breakdown": breakdown, "ts": now.isoformat(), "confirmed": True}
     ledger.append(entry)
     bonus = maybe_grant_enterprise_bonus(user, ledger) if promo_eligible else 0
     return {"ok": True, "balance": user["balance"], "entry": entry,
@@ -168,7 +202,13 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
 
 
 def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
-    user["balance"] = balance_of(user) + int(amount)
+    amount = int(amount)
+    normal = int(user.get("normal_balance", 0) or 0)
+    if "normal_balance" not in user:
+        promo = welcome_remaining(user) + enterprise_bonus_remaining(user)
+        normal = max(0, balance_of(user) - promo)
+    user["normal_balance"] = normal + amount
+    user["balance"] = user["normal_balance"] + welcome_remaining(user) + enterprise_bonus_remaining(user)
     entry = {
         "user_id": user.get("id"),
         "amount": int(amount),
@@ -205,7 +245,8 @@ def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
         return {"ok": False, "reason": "Ya tienes este plan activo. Usa Renovar."}
     if price > 0:
         res = charge(user, price, f"Suscripción {plan['name']} ({period})", ledger,
-                      promo_eligible=(period == "mensual"))
+                      promo_eligible=(period == "mensual"),
+                      operation_type="subscription_monthly" if period == "mensual" else "")
         if not res["ok"]:
             return res
     days = 30 if period == "mensual" else 365
@@ -271,7 +312,7 @@ def contract_promotion(user: dict, listing: dict, ledger: list[dict],
         "identified_as": "promocionada",
     }
     res = charge(user, PROMOTION_PRICE, f"Promoción publicación #{listing.get('id')} ({PROMOTION_DAYS} días)", ledger,
-                  promo_eligible=True)
+                  promo_eligible=True, operation_type="publication_promotion")
     if not res["ok"]:
         result.update({"ok": False, "reason": res["reason"]})
         return result
@@ -300,7 +341,8 @@ def contract_banner(user: dict, space: str, module: str | None, content_url: str
         return {"ok": False, "reason": "Debes asociar el contenido del banner."}
     price = BANNER_PRICES[space] * max(1, int(weeks))
     res = charge(user, price, f"Banner {space}" + (f" {module}" if module else "") + f" ({weeks} semana(s))",
-                  ledger, promo_eligible=(1 <= int(weeks) <= 4))
+                  ledger, promo_eligible=(1 <= int(weeks) <= 4),
+                  operation_type="banner")
     if not res["ok"]:
         return res
     return {
@@ -327,7 +369,8 @@ def contract_sponsored(user: dict, position: str, listing: dict, weeks: int,
         return {"ok": False, "reason": f"La posición {position} ya está ocupada."}
     price = SPONSORED_POSITIONS[position] * max(1, int(weeks))
     res = charge(user, price, f"Patrocinado {position} ({weeks} semana(s))", ledger,
-                  promo_eligible=(1 <= int(weeks) <= 4))
+                  promo_eligible=(1 <= int(weeks) <= 4),
+                  operation_type="sponsored")
     if not res["ok"]:
         return res
     return {
@@ -422,7 +465,7 @@ def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
 
     # Cobro confirmado (paso 8c) por la cantidad REALMENTE entregada
     res = charge(user, price_due, f"Campaña clientes potenciales ({delivered} contactos entregados de {preview['package_size']})", ledger,
-                  promo_eligible=True)
+                  promo_eligible=True, operation_type="lead_campaign")
     if not res["ok"]:
         return res
 

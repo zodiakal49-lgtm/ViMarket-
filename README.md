@@ -58,13 +58,12 @@ La fuente única de verdad es `app/engine/catalog.py`. `Sin Tienda` es una modal
 
 | Plan | Mensual (FCFA) | Anual (FCFA) | Fotos/publicación | Nuevas/semana | Activas | Tiendas |
 |---|---:|---:|---:|---:|---:|---|
-| Gratis | 0 | 0 | 1 | 6 | 3 | 1 |
-| Básico | 1.000 | 10.000 | 3 | 10 | 10 | 1 |
-| Pro | 2.500 | 25.000 | 8 | 20 | 25 | 1 |
-| Premium | 5.000 | 50.000 | 10 | 30 | 35 | 2, mismo módulo |
-| Business | 15.000 | 150.000 | 15 | 50 | 50 | 2, mismo o distinto módulo |
+| Básica | Gratis | Gratis | 2 | 5 | 8 | 1 |
+| Premium | 2.500 | 25.000 | 5 | 15 | 30 | 1 |
+| Business | 10.000 | 150.000 | 8 | 25 | 50 | 2 |
+| Empresarial | 50.000 | 400.000 | 20 | Ilimitadas | Ilimitadas | 4 |
 
-Promociones gratuitas por semana: Gratis 0, Básico 0, Pro 3, Premium 5 y Business 15. Publicaciones programadas y sustituciones automáticas por semana: Gratis 0, Básico 0, Pro 3, Premium 5 y Business 15. Inteligencia de Mercado: Pro (Básica), Premium (Avanzada) y Business (Business). Premium permite dos Tiendas del mismo módulo; Business permite dos Tiendas del mismo o de distintos módulos, a elección del titular.
+Promociones gratuitas por semana: Básica 1, Premium 2, Business 4 y Empresarial 10. Publicaciones y sustituciones automáticas: solo Business 3/semana y Empresarial 10/semana. Inteligencia de Mercado: Premium (Básica), Business (Avanzada) y Empresarial (Empresarial).
 
 La promoción de pago sigue costando 1.000 FCFA por publicación durante 7 días.
 
@@ -82,7 +81,7 @@ La promoción de pago sigue costando 1.000 FCFA por publicación durante 7 días
 - **Observabilidad**: `app/engine/observability.py` registra cada operación de motor (sync vectorial, búsquedas pgvector, indexación) distinguiendo éxito, sin resultados, servicio no disponible, error dimensional, de persistencia o de consulta; estado por fila (`embedding_state`) y reindexación selectiva de filas obsoletas (`stale_vector_rows()`).
 - **Automatizaciones**: publicaciones programadas y sustituciones automáticas con selector de modalidad en la PWA (Sin Tienda / En Tienda), claims atómicos idempotentes (dos workers nunca ejecutan el mismo trabajo), cuotas independientes por plan (Pro 3/semana, Premium 5/semana, Business 15/semana) y sustitución transaccional que no desactiva la publicación anterior si la nueva falla.
 - **Seguridad**: scrypt (stdlib) con migración automática desde SHA-256, sesiones con caducidad, códigos de teléfono temporales (10 min, un solo uso, máx. 5 intentos), permisos de administrador, limitador de peticiones por IP; "Sin Tienda" es una modalidad de publicación, no una suscripción (rechazada en `/api/payments/request`); los pagos calculan el importe desde el catálogo central y son idempotentes.
-- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (cuotas gratuitas semanales: Básica 1, Premium 2, Business 4, **Empresarial 10**), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio. **Saldo de bienvenida**: al crear la primera Tienda con un plan elegido el usuario recibe 50.000 FCFA de saldo promocional que caduca a los 30 días — lo que quede sin usar expira (los cargos consumen primero el tramo de bienvenida; concesión única por cuenta, barrido diario + caducidad perezosa al autenticarse, todo registrado en `transactions`).
+- **Monetización**: catálogo único (`app/engine/catalog.py`) con los planes aprobados; promocionadas 1.000 FCFA/7 días (cuotas gratuitas semanales: Básica 1, Premium 2, Business 4, **Empresarial 10**), banners, patrocinados (4 espacios), campañas de leads (CTA "Lanzar Oferta") con consentimiento obligatorio. **Saldo de bienvenida**: al superar un límite Sin Tienda el usuario recibe una invitación contextual; solo la aceptación explícita concede 50.000 FCFA promocionales, antes de crear la Tienda o elegir plan. Caducan a los 30 días y solo se usan en suscripciones mensuales y herramientas autorizadas; lo que quede sin usar expira. La bonificación Empresarial independiente de 15.000 FCFA solo se concede una vez al agotar el tramo inicial con el plan Empresarial activo.
 - **PWA** instalable en `static/` con insignia 🔥 solo por precio competitivo verificado por el sistema.
 
 ## Decisiones de producto y visión comercial

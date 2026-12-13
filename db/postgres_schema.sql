@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS users (
     plan_period   TEXT,
     plan_expires  TEXT,
     balance       INTEGER DEFAULT 0,
+    normal_balance INTEGER DEFAULT 0,
+    welcome_balance INTEGER DEFAULT 0,
+    welcome_expires_at TEXT,
+    welcome_granted INTEGER DEFAULT 0,
+    welcome_accepted INTEGER DEFAULT 0,
+    enterprise_bonus_balance INTEGER DEFAULT 0,
+    enterprise_bonus_expires_at TEXT,
+    enterprise_bonus_granted INTEGER DEFAULT 0,
     consent_opportunities INTEGER DEFAULT 0,
     consent_campaigns     INTEGER DEFAULT 0,
     equity_score  REAL DEFAULT 1.0,
@@ -250,10 +258,16 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount        INTEGER NOT NULL,
     concept       TEXT NOT NULL,
     balance_after INTEGER,
+    normal_after INTEGER,
+    welcome_after INTEGER,
+    enterprise_after INTEGER,
+    operation_id TEXT,
+    kind TEXT DEFAULT 'movimiento',
     confirmed     INTEGER DEFAULT 1,
     ts            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, ts DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_operation_id ON transactions(operation_id) WHERE operation_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS promotions (
     id         BIGSERIAL PRIMARY KEY,

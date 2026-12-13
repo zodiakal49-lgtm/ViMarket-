@@ -443,6 +443,35 @@ async function publishCats() {
   $('#f_type').innerHTML = state.catalog.listing_types[m].map(t => `<option value="${t}">${t === 'venta' ? 'Venta' : t === 'alquiler' ? 'Alquiler' : 'Oferta de servicio'}</option>`).join('');
 }
 
+function limitLabel(type) {
+  return {
+    photos_per_listing: 'has alcanzado el límite de fotografías por publicación',
+    active_listings: 'has alcanzado el límite de publicaciones activas',
+    weekly_new_listings: 'has alcanzado el límite de nuevas publicaciones semanales'
+  }[type] || 'has alcanzado un límite de tu cuenta Sin Tienda';
+}
+
+async function showWelcomeLimitPromotion(detail) {
+  openModal(`<h2>Convierte tu cuenta en una Tienda</h2>
+    <p>${esc(detail.message || ('Has alcanzado un límite de la cuenta Sin Tienda.'))}</p>
+    <p>Al crear tu Tienda y elegir un plan podrás recibir <b>50.000 FCFA gratuitos</b>, pero el bono solo se concede si aceptas esta promoción de forma explícita.</p>
+    <p class="muted">Vigencia: 30 días. Puede utilizarse en suscripciones mensuales y herramientas autorizadas. No puede retirarse, transferirse ni usarse en planes anuales ni servicios incompatibles.</p>
+    <div class="row">
+      <button class="btn2" onclick="acceptWelcomeFromLimit()">Aceptar promoción</button>
+      <button class="btn2 sec" onclick="closeModal()">Continuar sin aceptar</button>
+    </div>`);
+}
+
+async function acceptWelcomeFromLimit() {
+  try {
+    await api('/api/wallet/welcome/accept', { method: 'POST', body: '{}' });
+    state.user = await api('/api/auth/me');
+    renderUserbox();
+    closeModal();
+    go('account');
+  } catch (e) { err(e); }
+}
+
 async function submitListing() {
   try {
     const body = {
@@ -457,7 +486,14 @@ async function submitListing() {
     const data = await api('/api/listings', { method: 'POST', body: JSON.stringify(body) });
     alert(`Publicación creada. El sistema detectó ${data.instant_matches.length} necesidad(es) compatible(s) al instante.`);
     go('module', body.module);
-  } catch (e) { err(e); }
+  } catch (e) {
+    const detail = e.body && e.body.detail;
+    if (detail && detail.code === 'NO_SHOP_LIMIT') {
+      showWelcomeLimitPromotion(detail);
+    } else {
+      err(e);
+    }
+  }
 }
 
 /* ---------- Detalle de publicación ---------- */
@@ -707,7 +743,6 @@ async function viewAccount() {
      <p>Saldo total: <b>${fmt(u.balance)}</b></p>
      <p>Saldo promocional inicial: <b>${fmt(u.welcome_balance || 0)}</b>${u.welcome_expires_at ? ' · caduca ' + new Date(u.welcome_expires_at).toLocaleDateString() : ''}</p>
      <p>Bonificación Empresarial: <b>${fmt(u.enterprise_bonus_balance || 0)}</b>${u.enterprise_bonus_expires_at ? ' · caduca ' + new Date(u.enterprise_bonus_expires_at).toLocaleDateString() : ''}</p>
-     ${!u.welcome_accepted ? '<div class="panel"><b>Recibe 50.000 FCFA promocionales</b><p>Una sola vez, al aceptar. Caducan en 30 días y solo sirven para suscripciones mensuales y herramientas autorizadas de ViMarket. No son retirables ni transferibles.</p><button class="btn2" onclick="acceptWelcome()">Aceptar y recibir 50.000 FCFA</button></div>' : ''}
      <div class="row"><input id="payAmount" type="number" placeholder="Importe (FCFA)" style="max-width:150px">
        <select id="payMethod"><option value="muni_dinero">Muni Dinero</option><option value="banco">Transferencia bancaria</option></select>
        <button class="btn2" onclick="requestPayment('saldo')">Pagar y acreditar</button></div>

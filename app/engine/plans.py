@@ -25,6 +25,16 @@ def effective_limits(user: dict, has_shop: bool) -> dict:
     """Límites aplicables: Sin Tienda (sin Tienda) o el plan contratado."""
     if not has_shop:
         return dict(SIN_TIENDA)
+    exp = user.get("plan_expires")
+    if exp:
+        try:
+            end = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= end:
+                return dict(SIN_TIENDA)
+        except (ValueError, TypeError):
+            return dict(SIN_TIENDA)
     return get_plan(user.get("plan", "sin_tienda"))
 
 
@@ -32,11 +42,15 @@ def check_listing_creation(user: dict, active_listings_count: int, week_new_coun
                            has_shop: bool) -> dict:
     limits = effective_limits(user, has_shop)
     reasons = []
+    limit_type = None
     if limits["active_listings"] is not None and active_listings_count >= limits["active_listings"]:
         reasons.append(f"{limits['name']} permite hasta {limits['active_listings']} publicaciones activas.")
+        limit_type = "active_listings"
     if limits["new_listings_per_week"] is not None and week_new_count >= limits["new_listings_per_week"]:
         reasons.append(f"{limits['name']} permite hasta {limits['new_listings_per_week']} publicaciones nuevas por semana.")
-    return {"allowed": len(reasons) == 0, "reasons": reasons, "plan": limits["name"]}
+        limit_type = limit_type or "weekly_new_listings"
+    return {"allowed": len(reasons) == 0, "reasons": reasons, "plan": limits["name"],
+            "limit_type": limit_type, "without_shop": not has_shop}
 
 
 def check_photos(user: dict, photo_count: int, has_shop: bool = True) -> dict:
@@ -46,6 +60,8 @@ def check_photos(user: dict, photo_count: int, has_shop: bool = True) -> dict:
         "allowed": photo_count <= maxp,
         "max": maxp,
         "reason": None if photo_count <= maxp else f"{limits['name']} permite hasta {maxp} fotografías por publicación.",
+        "limit_type": None if photo_count <= maxp else "photos_per_listing",
+        "without_shop": not has_shop,
     }
 
 

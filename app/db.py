@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS users (
     plan_period TEXT,
     plan_expires TEXT,
     balance INTEGER DEFAULT 0,
+    normal_balance INTEGER DEFAULT 0,
+    welcome_balance INTEGER DEFAULT 0,
+    welcome_expires_at TEXT,
+    welcome_granted INTEGER DEFAULT 0,
+    welcome_accepted INTEGER DEFAULT 0,
+    enterprise_bonus_balance INTEGER DEFAULT 0,
+    enterprise_bonus_expires_at TEXT,
+    enterprise_bonus_granted INTEGER DEFAULT 0,
     consent_opportunities INTEGER DEFAULT 0,
     consent_campaigns INTEGER DEFAULT 0,
     equity_score REAL DEFAULT 1.0,
@@ -185,6 +193,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount INTEGER NOT NULL,
     concept TEXT NOT NULL,
     balance_after INTEGER,
+    normal_after INTEGER,
+    welcome_after INTEGER,
+    enterprise_after INTEGER,
+    operation_id TEXT UNIQUE,
+    kind TEXT DEFAULT 'movimiento',
     confirmed INTEGER DEFAULT 1,
     ts TEXT
 );
@@ -681,11 +694,14 @@ ALTER TABLE users ALTER COLUMN consent_opportunities SET DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_balance INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_expires_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_granted INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS normal_balance INTEGER DEFAULT 0;
 -- Aceptación explícita de la promoción y segunda bonificación Empresarial.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_accepted INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_balance INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_expires_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_granted INTEGER DEFAULT 0;
+UPDATE users SET normal_balance = GREATEST(0,
+    COALESCE(balance, 0) - COALESCE(welcome_balance, 0) - COALESCE(enterprise_bonus_balance, 0));
 -- Consumo idempotente de eventos (PROMPT 1 §13)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
@@ -1010,12 +1026,31 @@ def init_db() -> None:
         conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_expires_at TEXT")
     if "enterprise_bonus_granted" not in ucols:
         conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_granted INTEGER DEFAULT 0")
+    if "normal_balance" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN normal_balance INTEGER DEFAULT 0")
+        conn.execute("UPDATE users SET normal_balance = CASE "
+                     "WHEN balance IS NULL THEN 0 "
+                     "ELSE balance - COALESCE(welcome_balance,0) "
+                     "- COALESCE(enterprise_bonus_balance,0) END")
     # Consumo idempotente de eventos (PROMPT 1 §13): marca de agua + errores
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     if "processed" not in ecols:
         conn.execute("ALTER TABLE events ADD COLUMN processed INTEGER DEFAULT 0")
     if "process_error" not in ecols:
         conn.execute("ALTER TABLE events ADD COLUMN process_error TEXT")
+    tcols = {r[1] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+    for col, ddl in (
+        ("normal_after", "INTEGER"),
+        ("welcome_after", "INTEGER"),
+        ("enterprise_after", "INTEGER"),
+        ("operation_id", "TEXT"),
+        ("kind", "TEXT DEFAULT 'movimiento'"),
+    ):
+        if col not in tcols:
+            conn.execute(f"ALTER TABLE transactions ADD COLUMN {col} {ddl}")
+    if "operation_id" in tcols or "operation_id" not in tcols:
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_operation_id "
+                     "ON transactions(operation_id) WHERE operation_id IS NOT NULL")
     conn.commit()
     conn.close()
     # Migración de planes antiguos -> catálogo oficial (VERSIONADA: una sola vez)
