@@ -396,6 +396,14 @@ class AiSearchIn(BaseModel):
 
 ALLOWED_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 MAGIC_BYTES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png", b"RIFF": "image/webp"}
+
+ 
+def valid_image_magic(data: bytes, content_type: str) -> bool:
+    """Valida la firma real del formato; RIFF por sí solo no identifica WebP."""
+    for magic, expected_type in MAGIC_BYTES.items():
+        if expected_type == content_type and data.startswith(magic):
+            return content_type != "image/webp" or data[8:12] == b"WEBP"
+    return False
 UPLOADS_DIR = os.path.join(STATIC_DIR, "uploads")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
@@ -414,10 +422,10 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
     u = require_user(request)
     if (file.content_type or "") not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Formato no permitido. Usa JPEG, PNG o WebP.")
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)  # limita memoria al máximo permitido + 1 byte
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
-    if not any(data.startswith(m) and MAGIC_BYTES[m] == file.content_type for m in MAGIC_BYTES):
+    if not valid_image_magic(data, file.content_type or ""):
         raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
     # OCR de teléfonos ANTES de guardar: lo bloqueado no se persiste.
     from .engine import image_moderation as ocr_mod
@@ -785,6 +793,10 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     ph = plans.check_photos(u, len(getattr(data, "photos", [])), en_tienda)
     if not ph["allowed"]:
         if not en_tienda:
+            if not db.query_one("SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
+                                (u["id"],)):
+                log_event(u["id"], "welcome_eligibility", "wallet", u["id"],
+                          meta={"limit_type": ph["limit_type"], "source": "listing_photos"})
             raise HTTPException(400, detail={
                 "code": "NO_SHOP_LIMIT",
                 "limit_type": ph["limit_type"],
@@ -801,6 +813,10 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     limit_check = plans.check_listing_creation(u, active, week_new, en_tienda)
     if not limit_check["allowed"]:
         if not en_tienda:
+            if not db.query_one("SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
+                                (u["id"],)):
+                log_event(u["id"], "welcome_eligibility", "wallet", u["id"],
+                          meta={"limit_type": limit_check["limit_type"], "source": "listing_quota"})
             raise HTTPException(400, detail={
                 "code": "NO_SHOP_LIMIT",
                 "limit_type": limit_check["limit_type"],
@@ -1201,7 +1217,8 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
             listing_row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
             user_mut = dict(row)
             listing_mut = dict(listing_row)
-            res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
+            ledger = []
+            res = monetization.contract_promotion(user_mut, listing_mut, ledger, week_promos)
             if not res.get("ok"):
                 raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
             conn.execute("UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
@@ -1226,6 +1243,7 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
                  user_mut.get("welcome_balance", 0),
                  user_mut.get("enterprise_bonus_balance", 0),
                  op, "publication_promotion", db.now_iso()))
+            monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
         log_event(u["id"], "click", "promotion", listing_id, l["module"], l["category"], {"price": res["price"]})
         return res
     if action == "editar":

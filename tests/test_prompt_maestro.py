@@ -26,19 +26,29 @@ def _headers(email="pm@x.gq"):
     return {"Authorization": "Bearer " + r.json()["token"]}
 
 
+def _make_welcome_eligible(headers):
+    response = client.post("/api/listings", headers=headers, json={
+        "module": "compra_venta", "category": "Hogar", "listing_type": "venta",
+        "title": "Exceso de fotos", "description": "prueba", "price": 1000, "city": "Bata",
+        "brand": "Genérica", "condition": "Nuevo",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "x"},
+        "photos": ["a.jpg", "b.jpg", "c.jpg"],
+    })
+    assert response.status_code == 400 and response.json()["detail"]["code"] == "NO_SHOP_LIMIT"
+
+
 def _con_plan(email, plan):
-    """Flujo comercial APROBADO: Básica (gratuita) -> crear la Tienda (concede
-    el saldo de bienvenida de 50.000 FCFA) -> contratar el plan pedido con ese
-    saldo. Un registro nuevo empieza con saldo 0."""
+    """Límite Sin Tienda -> aceptación explícita -> elección de plan -> primera Tienda."""
     h = _headers(email)
+    _make_welcome_eligible(h)
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"},
                        headers=h).json()["ok"]
-    assert client.post("/api/shops", json={"name": "Tienda " + email.split("@")[0],
-                                           "module": "compra_venta"}, headers=h).json()["ok"]
     if plan != "basica":
-        assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
         assert client.post("/api/subscription", json={"plan": plan, "period": "mensual"},
                            headers=h).json()["ok"]
+    assert client.post("/api/shops", json={"name": "Tienda " + email.split("@")[0],
+                                           "module": "compra_venta"}, headers=h).json()["ok"]
     return h
 
 

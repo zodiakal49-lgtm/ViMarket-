@@ -457,7 +457,7 @@ def read_notifications(request: Request):
 
 @app.post("/api/wallet/welcome/accept")
 def accept_welcome_balance(request: Request):
-    """Aceptación explícita de la promoción antes de elegir plan o crear Tienda."""
+    """Aceptación única después de que el servidor registre un límite Sin Tienda."""
     u = require_user(request)
     with db.atomic() as conn:
         suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
@@ -468,6 +468,15 @@ def accept_welcome_balance(request: Request):
             return {"ok": True, "already_granted": True,
                     "welcome_balance": monetization.welcome_remaining(user),
                     "expires_at": user.get("welcome_expires_at")}
+        eligible = conn.execute(
+            "SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
+            (u["id"],)).fetchone()
+        has_shop = conn.execute("SELECT id FROM shops WHERE owner_id = ? LIMIT 1", (u["id"],)).fetchone()
+        if not eligible or has_shop or user.get("plan") != "sin_tienda":
+            raise HTTPException(
+                403,
+                "La promoción de 50.000 FCFA solo se puede aceptar después de alcanzar un límite Sin Tienda, "
+                "antes de crear tu primera Tienda. No se ha concedido ningún saldo.")
         now = datetime.now(timezone.utc)
         expires = (now + timedelta(days=catalog.WELCOME_BALANCE_DAYS)).isoformat()
         existing_welcome = monetization.welcome_remaining(user)
@@ -542,6 +551,7 @@ def subscription(data: SubscribeIn, request: Request):
              user_mut.get("welcome_balance", 0),
              user_mut.get("enterprise_bonus_balance", 0),
              operation_id, "suscripcion", db.now_iso()))
+        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, operation_id)
         if res["price"] == 0:
             conn.execute(
                 "INSERT INTO transactions (user_id, amount, concept, balance_after, "
@@ -808,6 +818,7 @@ def create_banner(data: BannerIn, request: Request):
              user_mut["balance"], user_mut.get("normal_balance", 0),
              user_mut.get("welcome_balance", 0),
              user_mut.get("enterprise_bonus_balance", 0), op, "banner", db.now_iso()))
+        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
         res["id"] = bid
     return res
 
@@ -849,7 +860,8 @@ def create_sponsored(data: SponsoredIn, request: Request):
             occupied[pos] = prow["id"] if prow else None
         user_mut = dict(row)
         listing_mut = dict(listing)
-        res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, [])
+        ledger = []
+        res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, ledger)
         if not res.get("ok"):
             raise HTTPException(400, res.get("reason", "No se pudo contratar la posición patrocinada."))
         conn.execute("UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
@@ -874,6 +886,7 @@ def create_sponsored(data: SponsoredIn, request: Request):
              user_mut["balance"], user_mut.get("normal_balance", 0),
              user_mut.get("welcome_balance", 0),
              user_mut.get("enterprise_bonus_balance", 0), op, "sponsored", db.now_iso()))
+        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
         res["id"] = sid
     return res
 
@@ -959,8 +972,9 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
         users = [dict(r) for r in users]
         events = _all_events()
         campaigns_rows = [dict(r) for r in conn.execute("SELECT * FROM campaigns").fetchall()]
+        ledger = []
         res = monetization.execute_lead_campaign(user_mut, products, data.package_size,
-                                                  events, users, [], campaigns_rows)
+                                                  events, users, ledger, campaigns_rows)
         if not res.get("ok"):
             raise HTTPException(400, res.get("reason", "No se pudo ejecutar la campaña."))
         conn.execute("UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
@@ -986,6 +1000,7 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
              user_mut["balance"], user_mut.get("normal_balance", 0),
              user_mut.get("welcome_balance", 0),
              user_mut.get("enterprise_bonus_balance", 0), op, "lead_campaign", db.now_iso()))
+        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
     log_event(u["id"], "click", "lead_campaign", cid,
               meta={"price": campaign["price"], "package": campaign["package_size"]})
     return {**res, "campaign_id": cid}

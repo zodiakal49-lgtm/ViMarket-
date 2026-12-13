@@ -253,8 +253,8 @@ VALID_MATCH_THRESHOLD = 0.55
 FAIRNESS_PENALTY = 0.15
 
 # Saldo promocional inicial (DECISIÓN COMERCIAL APROBADA): 50.000 FCFA tras
-# aceptación expresa en Mi cuenta, antes de elegir plan o crear Tienda.
-# Caduca a los 30 días; no se retira ni transfiere. Variables de entorno para ajustes futuros;
+# alcanzar un límite Sin Tienda y aceptar expresamente la invitación contextual.
+# El backend valida el evento de elegibilidad. Caduca a los 30 días;
 # los valores por defecto son la decisión vigente.
 WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "50000"))
 WELCOME_BALANCE_DAYS = int(os.environ.get("VIMARKET_WELCOME_BALANCE_DAYS", "30"))

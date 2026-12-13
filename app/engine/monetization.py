@@ -34,8 +34,7 @@ def balance_of(user: dict) -> int:
 
 
 def welcome_remaining(user: dict) -> int:
-    """Saldo de bienvenida SIN consumir y AÚN vigente (DECISIÓN APROBADA:
-    50.000 FCFA al registrarse, caduca a los 30 días)."""
+    """Saldo promocional inicial sin consumir y vigente (límite Sin Tienda + aceptación)."""
     if int(user.get("welcome_balance", 0) or 0) <= 0:
         return 0
     exp = user.get("welcome_expires_at")
@@ -67,7 +66,14 @@ def enterprise_bonus_remaining(user: dict) -> int:
 
 
 def apply_welcome_expiry(user: dict) -> int:
-    """Caduca de forma idempotente ambos tramos promocionales vencidos."""
+    """Caduca ambos tramos de forma independiente sin reclasificar bonos como saldo normal."""
+    now = datetime.now(timezone.utc)
+    welcome_before = int(user.get("welcome_balance", 0) or 0)
+    enterprise_before = int(user.get("enterprise_bonus_balance", 0) or 0)
+    if "normal_balance" in user:
+        normal = max(0, int(user.get("normal_balance", 0) or 0))
+    else:
+        normal = max(0, balance_of(user) - welcome_before - enterprise_before)
     expired = 0
     for balance_key, expiry_key in (
         ("welcome_balance", "welcome_expires_at"),
@@ -83,15 +89,12 @@ def apply_welcome_expiry(user: dict) -> int:
                 exp_dt = exp_dt.replace(tzinfo=timezone.utc)
         except (ValueError, TypeError):
             continue
-        if datetime.now(timezone.utc) >= exp_dt:
-            normal = int(user.get("normal_balance", 0) or 0)
-            if normal <= 0:
-                normal = max(0, int(user.get("balance", 0) or 0) - remaining)
+        if now >= exp_dt:
             user[balance_key] = 0
-            if balance_key == "welcome_balance":
-                user["normal_balance"] = normal
-            user["balance"] = normal + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
             expired += remaining
+    if expired:
+        user["normal_balance"] = normal
+        user["balance"] = normal + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
     return expired
 
 
@@ -149,7 +152,7 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
     amount = int(amount)
     if amount <= 0:
         return {"ok": False, "reason": "Importe no válido."}
-    operation_allowed = (not operation_type or operation_type in catalog.PROMO_ELIGIBLE_OPERATIONS)
+    operation_allowed = operation_type in catalog.PROMO_ELIGIBLE_OPERATIONS
     use_promo = bool(promo_eligible and operation_allowed)
     welcome = welcome_remaining(user) if use_promo else 0
     enterprise = (enterprise_bonus_remaining(user)
@@ -162,6 +165,18 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
         total_normal = max(0, balance_of(user) - promo_now)
     available = total_normal + (welcome + enterprise if use_promo else 0)
     if available < amount:
+        promo_held = welcome_remaining(user) + enterprise_bonus_remaining(user)
+        if promo_held and balance_of(user) >= amount:
+            if operation_type == "subscription_monthly" and welcome <= 0 and enterprise > 0:
+                reason = ("El bono adicional Empresarial solo puede utilizarse en herramientas de ViMarket, "
+                          "no para contratar planes. No se ha cobrado nada.")
+            elif not use_promo:
+                reason = ("El saldo promocional no cubre esta contratación: solo admite planes mensuales "
+                          "y servicios de hasta un mes. Esta operación requiere saldo normal; no se ha cobrado nada.")
+            else:
+                reason = ("El saldo promocional disponible no es válido para esta operación. "
+                          "No se ha cobrado nada.")
+            return {"ok": False, "reason": reason, "balance": balance_of(user)}
         return {"ok": False,
                 "reason": f"Saldo insuficiente ({available} FCFA utilizables, {amount} FCFA requeridos).",
                 "balance": balance_of(user)}
@@ -199,6 +214,29 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
             "welcome_balance": int(user.get("welcome_balance", 0) or 0),
             "enterprise_bonus_balance": int(user.get("enterprise_bonus_balance", 0) or 0),
             "enterprise_bonus_granted": bonus}
+
+
+def persist_enterprise_bonus_ledger(conn, user: dict, ledger: list[dict], operation_id: str) -> int:
+    """Persiste en la misma transacción el bono Empresarial añadido al ledger."""
+    saved = 0
+    for entry in ledger:
+        if int(entry.get("amount", 0) or 0) <= 0 or "Bonificación adicional Empresarial" not in str(entry.get("concept", "")):
+            continue
+        bonus_operation = f"{operation_id}:bono_empresarial"
+        if conn.execute("SELECT id FROM transactions WHERE operation_id = ?", (bonus_operation,)).fetchone():
+            continue
+        conn.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, normal_after, "
+            "welcome_after, enterprise_after, operation_id, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (user.get("id"), int(entry["amount"]), entry["concept"],
+             int(entry.get("balance_after", user.get("balance", 0)) or 0),
+             int(user.get("normal_balance", 0) or 0),
+             int(user.get("welcome_balance", 0) or 0),
+             int(user.get("enterprise_bonus_balance", 0) or 0),
+             bonus_operation, "bonificacion_empresarial",
+             entry.get("ts") or datetime.now(timezone.utc).isoformat()))
+        saved += 1
+    return saved
 
 
 def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:

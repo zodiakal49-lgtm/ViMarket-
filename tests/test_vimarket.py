@@ -19,6 +19,17 @@ seed()
 client = TestClient(app)
 
 
+def _make_welcome_eligible(headers):
+    response = client.post("/api/listings", headers=headers, json={
+        "module": "compra_venta", "category": "Hogar", "listing_type": "venta",
+        "title": "Exceso de fotos", "description": "prueba", "price": 1000, "city": "Bata",
+        "brand": "Genérica", "condition": "Nuevo",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "x"},
+        "photos": ["a.jpg", "b.jpg", "c.jpg"],
+    })
+    assert response.status_code == 400 and response.json()["detail"]["code"] == "NO_SHOP_LIMIT"
+
+
 # ---------------------------------------------------------------- NLP / Objetivo 1
 def test_sinonimos_celular():
     assert "telefono" in nlp.expand_synonyms(nlp.tokenize("quiero un celular barato"))
@@ -242,11 +253,11 @@ def test_api_flujo_completo_comprador():
                 json={"body": "¿Sigue disponible?"}, headers=h)
     msgs = client.get(f"/api/chat/conversations/{conv['conversation_id']}/messages", headers=h).json()
     assert msgs["results"][0]["body"] == "¿Sigue disponible?"
-    # Las Tiendas requieren un plan: Tienda Básica (gratuita). Al crear la
-    # primera Tienda el usuario recibe el saldo de bienvenida aprobado.
+    # Límite Sin Tienda -> aceptación -> plan -> primera Tienda.
+    _make_welcome_eligible(h)
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda API", "module": "compra_venta"}, headers=h).json()["ok"]
-    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert db.query_one("SELECT welcome_balance FROM users WHERE email = 'comprador_api@x.gq'")["welcome_balance"] == 50000
 
 
@@ -261,11 +272,11 @@ def test_api_privacidad_y_llamadas():
 
 def test_api_monetizacion_y_home():
     h = _headers("monet@x.gq")
-    # Flujo aprobado: Básica (gratis) -> Tienda (concede 50.000 de bienvenida)
-    # -> Premium con ese saldo. Premium incluye 2 promociones gratuitas semanales.
+    # Flujo aprobado: límite Sin Tienda -> aceptación -> Básica -> Tienda -> Premium.
+    _make_welcome_eligible(h)
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Monet", "module": "compra_venta"}, headers=h).json()["ok"]
-    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h).json()["ok"]
     r = client.post("/api/listings", json={"module": "compra_venta", "category": "Hogar", "title": "Lámpara LED",
                     "price": 5000, "city": "Bata", "brand": "Genérica", "condition": "Nuevo",
@@ -284,10 +295,11 @@ def test_api_monetizacion_y_home():
     # Inteligencia: Tienda Básica no incluye panel; Premium habilita el nivel Básica
     assert client.get("/api/intelligence", headers=h).json()["available"] is True
     h2 = _headers("intel@x.gq")
-    # Flujo aprobado: Básica -> Tienda (saldo de bienvenida) -> Premium (nivel Básica)
+    # Flujo aprobado: límite Sin Tienda -> aceptación -> Básica -> Tienda -> Premium.
+    _make_welcome_eligible(h2)
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h2).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h2).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Intel", "module": "compra_venta"}, headers=h2).json()["ok"]
-    assert client.post("/api/wallet/welcome/accept", json={}, headers=h2).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "premium", "period": "mensual"}, headers=h2).json()["ok"]
     r_int = client.get("/api/intelligence", headers=h2).json()
     assert r_int["available"] is True and r_int["nivel"] == "basica"
@@ -295,9 +307,10 @@ def test_api_monetizacion_y_home():
     assert client.post("/api/intelligence/opportunities", headers=h2,
                        json={"title": "opp"}).status_code == 403
     h3 = _headers("empresarial@x.gq")
+    _make_welcome_eligible(h3)
+    assert client.post("/api/wallet/welcome/accept", json={}, headers=h3).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"}, headers=h3).json()["ok"]
     assert client.post("/api/shops", json={"name": "Tienda Emp", "module": "compra_venta"}, headers=h3).json()["ok"]
-    assert client.post("/api/wallet/welcome/accept", json={}, headers=h3).json()["ok"]
     assert client.post("/api/subscription", json={"plan": "empresarial", "period": "mensual"}, headers=h3).json()["ok"]
     r_opp = client.post("/api/intelligence/opportunities", headers=h3, json={"title": "Demanda de Hilux en Bata"})
     assert r_opp.status_code == 201

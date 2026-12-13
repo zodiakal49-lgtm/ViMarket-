@@ -45,10 +45,11 @@ def _reset_como_registro(uid):
     """
     db.execute(
         "UPDATE users SET plan = 'sin_tienda', plan_period = NULL, plan_expires = NULL, "
-        "balance = 0, welcome_balance = 0, welcome_expires_at = NULL, "
+        "balance = 0, normal_balance = 0, welcome_balance = 0, welcome_expires_at = NULL, "
         "welcome_granted = 0, welcome_accepted = 0, enterprise_bonus_balance = 0, "
         "enterprise_bonus_expires_at = NULL, enterprise_bonus_granted = 0 WHERE id = ?", (uid,))
     db.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
+    db.execute("DELETE FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility'", (uid,))
     db.execute("DELETE FROM shops WHERE owner_id = ?", (uid,))
 
 
@@ -126,12 +127,25 @@ def test_promocion_gratis_empresarial_limite_diez():
     assert check0["free"], "con 9 usadas todavía queda cuota gratuita"
 
 
+def _make_welcome_eligible(headers):
+    """Registra elegibilidad al intentar publicar y superar el límite Sin Tienda."""
+    response = client.post("/api/listings", headers=headers, json={
+        "module": "compra_venta", "category": "Hogar", "listing_type": "venta",
+        "title": "Exceso de fotos", "description": "prueba", "price": 1000, "city": "Bata",
+        "brand": "Genérica", "condition": "Nuevo",
+        "attributes": {"almacenamiento": "128 GB", "ram": "8 GB", "procesador": "x"},
+        "photos": ["a.jpg", "b.jpg", "c.jpg"],
+    })
+    assert response.status_code == 400 and response.json()["detail"]["code"] == "NO_SHOP_LIMIT"
+
+
 def _con_tienda(email, plan="basica"):
     """Usuario registrado con plan activo y su PRIMERA Tienda creada: es el
     flujo aprobado que concede el saldo de bienvenida de 50.000 FCFA."""
     r = _register(email)
     h = {"Authorization": "Bearer " + r["token"]}
     uid = r["user"]["id"]
+    _make_welcome_eligible(h)
     accepted = client.post("/api/wallet/welcome/accept", headers=h, json={})
     assert accepted.status_code == 200, accepted.text
     db.execute("UPDATE users SET plan = ?, plan_expires = ? WHERE id = ?",
@@ -201,7 +215,8 @@ def test_cargos_consumen_primero_el_bienvenida():
     assert fila["balance"] == 47500 and fila["welcome_balance"] == 47500
     # Segundo cargo (promoción de pago simulada con charge directo): sigue bajando el bienvenida
     user_mut = dict(db.query_one("SELECT * FROM users WHERE id = ?", (uid,)))
-    res = monetization.charge(user_mut, 1000, "Promoción test", [], promo_eligible=True)
+    res = monetization.charge(user_mut, 1000, "Promoción test", [], promo_eligible=True,
+                              operation_type="publication_promotion")
     assert res["ok"] and user_mut["welcome_balance"] == 46500 and user_mut["balance"] == 46500
 
 
@@ -338,6 +353,9 @@ def test_limites_sin_tienda_responden_estructurados():
 def test_aceptacion_bono_es_idempotente_y_separa_saldos():
     r = _register("limit_accept_concurrency@x.gq")
     h = {"Authorization": "Bearer " + r["token"]}
+    denied = client.post("/api/wallet/welcome/accept", headers=h, json={})
+    assert denied.status_code == 403 and "alcanzar un límite" in denied.text
+    _make_welcome_eligible(h)
     first = client.post("/api/wallet/welcome/accept", headers=h, json={})
     second = client.post("/api/wallet/welcome/accept", headers=h, json={})
     assert first.status_code == 200 and second.status_code == 200
@@ -362,7 +380,64 @@ def test_saldo_promocional_rechaza_uso_anual_y_servicio_largo():
     annual = monetization.charge(
         user, 25000, "Suscripción Premium anual", [], promo_eligible=False)
     assert annual["ok"] is False
-    assert "Saldo insuficiente" in annual["reason"]
+    assert "saldo promocional" in annual["reason"].lower()
+    assert "no se ha cobrado nada" in annual["reason"].lower()
     banner = monetization.contract_banner(
         user, "inicio", None, "https://x.gq", 5, [])
     assert banner["ok"] is False or "mes" in banner.get("reason", "").lower()
+
+
+def test_caducidad_perezosa_preserva_el_bono_empresarial_vigente():
+    now = datetime.now(timezone.utc)
+    user = {"id": 88001, "balance": 17000, "normal_balance": 0,
+            "welcome_balance": 2000, "welcome_expires_at": (now - timedelta(days=1)).isoformat(),
+            "enterprise_bonus_balance": 15000,
+            "enterprise_bonus_expires_at": (now + timedelta(days=10)).isoformat()}
+    assert monetization.apply_welcome_expiry(user) == 2000
+    assert user["normal_balance"] == 0 and user["welcome_balance"] == 0
+    assert user["enterprise_bonus_balance"] == 15000 and user["balance"] == 15000
+
+
+def test_cargo_promocional_exige_tipo_de_operacion_explicito():
+    now = datetime.now(timezone.utc)
+    user = {"id": 88002, "balance": 50000, "normal_balance": 0,
+            "welcome_balance": 50000, "welcome_expires_at": (now + timedelta(days=10)).isoformat()}
+    result = monetization.charge(user, 1000, "Operación sin tipo", [], promo_eligible=True)
+    assert result["ok"] is False and user["balance"] == 50000 and user["welcome_balance"] == 50000
+
+
+def test_webp_requiere_firma_real_y_rechaza_wav_riff():
+    from app.core import valid_image_magic
+    assert valid_image_magic(b"RIFF\\x24\\x00\\x00\\x00WEBPVP8 ", "image/webp")
+    assert not valid_image_magic(b"RIFF\\x24\\x00\\x00\\x00WAVEfmt ", "image/webp")
+    assert valid_image_magic(b"\\x89PNG\\r\\n\\x1a\\n....", "image/png")
+    assert not valid_image_magic(b"\\xff\\xd8\\xff\\xe0", "image/png")
+
+
+def test_subida_mayor_de_5mb_se_rechaza_antes_de_moderacion():
+    r = _register("upload_limit_5mb@x.gq")
+    h = {"Authorization": "Bearer " + r["token"]}
+    oversized = b"x" * (5 * 1024 * 1024 + 1)
+    response = client.post("/api/uploads", headers=h,
+                           files={"file": ("oversized.webp", oversized, "image/webp")})
+    assert response.status_code == 413
+
+
+def test_bono_empresarial_queda_en_historial_al_agotarse_bienvenida_en_banner():
+    r = _register("enterprise_bonus_history@x.gq")
+    uid = r["user"]["id"]
+    now = datetime.now(timezone.utc)
+    db.execute(
+        "UPDATE users SET plan = 'empresarial', plan_expires = ?, balance = 1000, normal_balance = 0, "
+        "welcome_balance = 1000, welcome_expires_at = ?, welcome_granted = 1, welcome_accepted = 1, "
+        "enterprise_bonus_balance = 0, enterprise_bonus_granted = 0 WHERE id = ?",
+        ((now + timedelta(days=20)).isoformat(), (now + timedelta(days=20)).isoformat(), uid))
+    response = client.post("/api/banners", headers={"Authorization": "Bearer " + r["token"]},
+                           json={"space": "modulo", "module": "compra_venta",
+                                 "content_url": "https://x.gq/banner.png", "title": "test", "weeks": 1})
+    assert response.status_code == 200, response.text
+    row = db.query_one("SELECT balance, enterprise_bonus_balance FROM users WHERE id = ?", (uid,))
+    assert row["balance"] == 15000 and row["enterprise_bonus_balance"] == 15000
+    tx = db.query_one("SELECT amount, kind FROM transactions WHERE user_id = ? AND kind = 'bonificacion_empresarial'",
+                      (uid,))
+    assert tx and tx["amount"] == 15000
