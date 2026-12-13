@@ -58,3 +58,43 @@ def test_cabeceras_de_seguridad_basicas():
     assert headers.get("x-content-type-options") == "nosniff"
     assert headers.get("x-frame-options") == "SAMEORIGIN"
     assert headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+
+
+
+def test_cuota_ia_expone_proximo_reinicio_en_hora_de_guinea():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.core import guinea_next_reset
+
+    reset = datetime.fromisoformat(guinea_next_reset())
+    assert reset.tzinfo is not None
+    assert reset.hour == 0 and reset.minute == 0
+    assert reset.utcoffset().total_seconds() == 3600
+
+
+
+def test_notificacion_de_coincidencia_duplicada_se_omite():
+    from fastapi.testclient import TestClient
+    from app import db
+    from app.core import notify
+
+    client = TestClient(app)
+    reg = client.post("/api/auth/register", json={
+        "email": "zip-notify-regression@vimarket.test",
+        "password": "secret123", "name": "ZIP test", "city": "Bata"
+    })
+    if reg.status_code == 200:
+        user_id = reg.json()["user"]["id"]
+    else:
+        login = client.post("/api/auth/login", json={
+            "email": "zip-notify-regression@vimarket.test", "password": "secret123"
+        })
+        user_id = login.json()["user"]["id"]
+    title, body = "Nueva coincidencia ZIP", "Oferta compatible"
+    before = db.query_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND body = ?",
+                          (user_id, "nueva_coincidencia", title, body))["n"]
+    notify(user_id, "nueva_coincidencia", title, body)
+    notify(user_id, "nueva_coincidencia", title, body)
+    after = db.query_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND body = ?",
+                         (user_id, "nueva_coincidencia", title, body))["n"]
+    assert after - before == 1

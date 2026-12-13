@@ -226,6 +226,22 @@ def log_event(user_id: int | None, event_type: str, target_type: str | None = No
 
 
 def notify(user_id: int, ntype: str, title: str, body: str = ""):
+    """Evita notificaciones repetidas de coincidencias/oportunidades y limita
+    el volumen para proteger al usuario de avisos automáticos excesivos."""
+    if "coincidencia" in ntype or "oportunidad" in ntype:
+        since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        duplicate = db.query_one(
+            "SELECT id FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND body = ? "
+            "AND created_at >= ?",
+            (user_id, ntype, title, body, since))
+        if duplicate:
+            return
+        sent = db.query_one(
+            "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND created_at >= ? "
+            "AND (type LIKE '%coincidencia%' OR type LIKE '%oportunidad%')",
+            (user_id, since))
+        if sent and sent["n"] >= 30:
+            return
     db.execute(
         "INSERT INTO notifications (user_id, type, title, body, created_at) VALUES (?,?,?,?,?)",
         (user_id, ntype, title, body, db.now_iso()))
@@ -1475,6 +1491,17 @@ def guinea_today() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def guinea_next_reset() -> str:
+    """Siguiente reinicio diario de Buscar con IA en hora local de Guinea Ecuatorial."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Africa/Malabo")
+    except Exception:
+        tz = timezone(timedelta(hours=1))
+    now = datetime.now(tz)
+    return (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat()
+
+
 def _ai_used_today(user_id: int, module: str) -> int:
     day = guinea_today()
     row = db.query_one("SELECT used FROM ai_usage WHERE user_id = ? AND module = ? AND day = ?",
@@ -1486,7 +1513,8 @@ def _ai_used_today(user_id: int, module: str) -> int:
 def ai_quota(request: Request, module: str):
     u = require_user(request)
     used = _ai_used_today(u["id"], module)
-    return ai_search.quota_info(module, used)
+    return {**ai_search.quota_info(module, used), "resets_at": guinea_next_reset(),
+            "timezone": "Africa/Malabo (UTC+1)"}
 
 
 @app.post("/api/search/ai")
