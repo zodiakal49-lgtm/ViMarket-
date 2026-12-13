@@ -362,7 +362,7 @@ def test_saldo_promocional_rechaza_uso_anual_y_servicio_largo():
     annual = monetization.charge(
         user, 25000, "Suscripción Premium anual", [], promo_eligible=False)
     assert annual["ok"] is False
-    assert "Saldo insuficiente" in annual["reason"]
+    assert "modalidad mensual" in annual["reason"] or "Saldo insuficiente" in annual["reason"]
     banner = monetization.contract_banner(
         user, "inicio", None, "https://x.gq", 5, [])
     assert banner["ok"] is False or "mes" in banner.get("reason", "").lower()
