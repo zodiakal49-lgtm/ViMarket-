@@ -190,3 +190,109 @@ interfaz y pruebas afectadas.
 
 La fuente central de estas decisiones es este documento:
 `docs/VIMARKET_BUSINESS_RULES.md`.
+
+---
+
+## Registro técnico de progreso y auditorías de MAIN
+
+Este apartado complementa el registro de decisiones comerciales. **No cambia por sí mismo ninguna decisión APROBADA, IMPLEMENTADA o SUSTITUIDA**, ni sustituye una auditoría nueva del código. Su objetivo es conservar el punto exacto de continuidad técnica y distinguir lo implementado de lo pendiente y de lo no verificado.
+
+### Último punto de referencia comprobado
+
+- Repositorio: `zodiakal49-lgtm/ViMarket-`.
+- Rama: `main`.
+- HEAD comprobado en esta revisión: `a877dfb91beb86f6993c623a87cca60bab82abea`.
+- Mensaje del commit: `Fix promotional balance and shop limit flows`.
+- Fecha del commit: 2026-12-13 18:15:45 UTC.
+- Commit padre: `d78c79d2b3fc07e14a3745bcea6818f5d1fa04f6`.
+- La rama MAIN no tenía un commit posterior visible en el momento de esta consulta.
+- GitHub Actions, ejecución #130 (ID `49145839366`): estado `action_required`; consulta de jobs devolvió cero trabajos. Esto **no demuestra ni éxito ni fallo de las pruebas**.
+- No se ha ejecutado una nueva batería de pruebas desde esta auditoría. No afirmar que el HEAD actual está completamente validado.
+
+### Mejoras que ya aparecen en el commit de referencia
+
+El commit `a877dfb...` modificó 14 archivos (572 adiciones y 173 eliminaciones) e incorporó, entre otros cambios:
+
+- Invitación contextual de 50.000 FCFA cuando una cuenta Sin Tienda alcanza límites de publicación.
+- Endpoint para aceptar explícitamente el bono de bienvenida.
+- Separación de saldo normal y saldo promocional.
+- Metadata y operation IDs más completos en operaciones.
+- Uso de transacciones en operaciones de suscripción, banners y patrocinados.
+- Función `expiry_cycle()` para gestionar tramos independientes de saldo.
+- Respuestas estructuradas de límites.
+- Pruebas relacionadas con aceptación repetida, límites y caducidad.
+- Actualización de documentación.
+
+La presencia de estas piezas no demuestra por sí sola que el flujo completo funcione de extremo a extremo.
+
+### Hallazgos pendientes de corregir o verificar
+
+1. **Caducidad y contabilidad de saldos:** posible duplicación al expirar el bono de bienvenida mientras sigue vigente el bono Empresarial. La contabilidad debe calcularse por tramos independientes, sin reconstrucciones que sumen dos veces el mismo saldo. Worker y actualización diferida deben usar una única lógica.
+2. **Uso promocional por operación:** `charge()` permite actualmente que una operación sin `operation_type` use saldo promocional debido a la condición permisiva `not operation_type`. Debe denegarse por defecto y exigirse un tipo explícito incluido en la lista permitida.
+3. **Bono Empresarial e historial:** comprobar que el aumento de saldo, el ledger y la transacción persistente de historial se registren de forma atómica en la misma transacción de base de datos.
+4. **Elegibilidad del bono de bienvenida:** el backend debe validar la elegibilidad y el contexto; no confiar en que la interfaz o el cliente llamen al endpoint en el momento correcto. Una llamada directa no debe conceder el bono sin cumplir las condiciones aprobadas.
+5. **Flujo completo de conversión:** conectar límite alcanzado → invitación contextual → aceptación explícita → elección de plan → creación de Tienda → retorno a la acción que el usuario intentaba realizar. Comprobar que la creación de Tienda no pueda saltarse pasos obligatorios.
+6. **Concurrencia y pagos:** revisar locks de filas (`SELECT ... FOR UPDATE` cuando corresponda), restricciones únicas, idempotencia y transacciones conjuntas. Evitar doble confirmación de un mismo pago. Añadir pruebas concurrentes reales contra PostgreSQL.
+7. **Plan caducado:** unificar la resolución del plan efectivo. No permitir que funciones como `check_shop_creation()`, `free_promotions_per_week()` o `intelligence_level()` lean directamente un plan expirado cuando otras rutas ya aplican límites de fallback. Conservar los datos históricos.
+8. **Limpieza de R2:** revisar la discrepancia de prefijos entre `jobs.py` y `storage.py`. Mantener la clave completa del objeto, comprobar referencias antes de borrar y probar el comportamiento del adaptador.
+9. **Idempotencia:** evitar IDs derivados únicamente de `db.now_iso()[:13]`, que pueden colisionar. Limitar las búsquedas por usuario y tipo de operación, usar fingerprint de la petición y garantizar que una repetición idéntica devuelva el resultado original sin duplicar cargos.
+10. **Invitaciones contextuales:** verificar todos los límites relevantes de Sin Tienda, no solo el límite de creación de publicaciones.
+11. **Matching de vehículos:** existe un caso de regresión reportado: una demanda de coche/Hilux con presupuesto de 10 millones recibió una pieza de coche no pertinente. Separar vehículo completo de repuestos mediante filtros obligatorios y pruebas de regresión; no sustituir el motor de búsqueda/matching existente.
+12. **Documentación:** reconciliar afirmaciones de “implementado” o “verificado” con pruebas reales. No presentar un flujo parcial como terminado.
+13. **CI:** resolver por qué la ejecución #130 requiere acción y no tiene jobs; volver a ejecutar y registrar resultados reales de PostgreSQL, SQLite y Node.
+
+### Clasificación de herramientas y tecnologías del proyecto
+
+Esta lista identifica las herramientas definidas o utilizadas en la arquitectura. **No significa que cada servicio externo tenga credenciales, esté conectado en producción o haya superado pruebas.** El estado de cada integración debe comprobarse por separado.
+
+| Categoría | Herramientas / tecnologías | Uso |
+|---|---|---|
+| Control de versiones | Git, GitHub, rama MAIN, GitHub Actions | Código, commits, integración continua y revisión |
+| Backend | Python, FastAPI | API y lógica de negocio |
+| Frontend | HTML, CSS, JavaScript estático | Interfaz, formularios y comportamiento |
+| Datos | PostgreSQL, SQLite | Persistencia y pruebas |
+| Acceso a datos | SQL, Zod (validación donde corresponda) | Consultas y validación de datos |
+| Búsqueda textual | Orama v3, BM25 | Recuperación textual y fallback |
+| Procesamiento lingüístico | franc-min, compromise, normalización y sinónimos locales | Idiomas, variantes y consultas |
+| Búsqueda semántica | EmbeddingGemma 2, 512 dimensiones | Representaciones semánticas |
+| Vectores | pgvector, HNSW | Índices y recuperación vectorial |
+| Arquitectura de matching | Demand, Supply, Analytics, Search, Matching, Ranking, Distribution, Opportunity Detection, Feedback | Flujo de oferta-demanda, ranking y retroalimentación |
+| Infraestructura Cloud | Cloudflare Workers, Cloudflare R2, Hyperdrive | Ejecución y almacenamiento |
+| Trabajos asíncronos | pg-boss; Cloudflare Queues solo para trabajos compatibles con su retención | Colas, tareas y recordatorios |
+| Caché / límites | Upstash Redis, Upstash Ratelimit | Control de frecuencia y apoyo operativo |
+| Analítica | PostHog, Metabase | Eventos, métricas y análisis |
+| Observabilidad | Sentry | Errores y diagnóstico |
+| Correo | Resend | Notificaciones por correo |
+| Pruebas | Pytest, pruebas PostgreSQL, SQLite y Node | Validación de backend, persistencia y servicios |
+| Imágenes / archivos | Cloudflare R2 | Almacenamiento de archivos y limpieza de objetos |
+
+### Reglas técnicas de continuidad
+
+- La visión comercial de ViMarket tiene prioridad; la tecnología se adapta al producto, no al revés.
+- Mantener los cuatro módulos oficiales: Compra-Venta, Viviendas y Terrenos, Vehículos y Servicios. Inicio mezcla los cuatro; no es un quinto módulo.
+- No convertir ViMarket en inventario propio, intermediario de pagos, escrow, logística, carrito, pedidos ni sistema de comisiones por ventas entre usuarios.
+- No introducir WhatsApp. El contacto se realiza mediante chat y llamadas internas conforme a las reglas de matching aprobadas.
+- No añadir funciones de IA no aprobadas. La búsqueda con IA es la función de IA orientada al usuario aprobada; no añadir mejora de fotos, OCR para extracción de características, autocompletado con IA ni descripciones generadas. El OCR para detectar teléfonos en fotos es una excepción aprobada.
+- Mantener Orama v3 + BM25 y la arquitectura semántica aprobada con EmbeddingGemma 2 de 512 dimensiones. La representación de tres vectores (Identidad, Características e Intención) y el vector combinado de 1536 dimensiones forman parte del diseño aprobado; el precio no se incorpora al texto de embeddings.
+- Aplicar filtros obligatorios (precio, ciudad, disponibilidad, caducidad y requisitos mínimos) antes de la clasificación flexible. No emparejar vehículos completos con piezas incompatibles.
+- Mantener matching bidireccional oferta ↔ demanda, rotación y equidad; evitar monopolios en distribución.
+- No duplicar motores ni reemplazar funciones existentes por comodidad. Antes de añadir una capacidad, buscar si ya existe y extenderla de forma compatible.
+- No eliminar ni rediseñar la interfaz visual existente sin autorización expresa. Los cambios funcionales deben respetar el diseño vigente.
+- Cuando falten claves, credenciales o APIs, preparar la integración y sus pruebas/configuración, pero marcarla como pendiente de credenciales; nunca simular éxito.
+- Las pruebas deben cubrir backend, frontend, base de datos, migraciones, permisos, concurrencia e integración. Una prueba unitaria aislada no demuestra que un flujo end-to-end esté completo.
+- Antes de modificar MAIN, comprobar el SHA actual y el estado de la rama. No sobrescribir commits posteriores ni usar force push para resolver conflictos.
+
+### Protocolo para las próximas auditorías
+
+Cada auditoría debe comparar el HEAD de MAIN con el commit de referencia anterior y separar explícitamente:
+
+1. Funcionalidad que ya existía antes.
+2. Mejoras nuevas introducidas desde la última auditoría.
+3. Correcciones anteriores realmente completadas.
+4. Errores que siguen presentes.
+5. Regresiones nuevas.
+6. Funciones preparadas pero pendientes de credenciales/API.
+7. Elementos no verificados por falta de pruebas o evidencia.
+8. Resultados de CI: éxito, fallo, cancelado, pendiente o acción requerida; indicar jobs y pruebas ejecutadas.
+
+No declarar una función **verificada** sin evidencia concreta de pruebas relevantes. Registrar para cada nueva auditoría la fecha, SHA de MAIN, commits comparados, archivos afectados, pruebas ejecutadas y resultados. Este registro es una fotografía histórica del estado comprobado, no una afirmación de que los defectos ya se hayan corregido.
