@@ -252,10 +252,9 @@ VALID_MATCH_THRESHOLD = 0.55
 # Rotación/equidad: penalización acumulada por distribución reciente de oportunidades
 FAIRNESS_PENALTY = 0.15
 
-# Saldo de bienvenida (DECISIÓN COMERCIAL APROBADA): todo usuario nuevo recibe
-# 50.000 FCFA de saldo interno al registrarse, que CADUCA A LOS 30 DÍAS (un
-# mes): lo que quede sin usar expira automáticamente (consumo primero el saldo
-# de bienvenida, luego el normal). Variables de entorno para ajustes futuros;
+# Saldo promocional inicial (DECISIÓN COMERCIAL APROBADA): 50.000 FCFA tras
+# aceptación expresa en Mi cuenta, antes de elegir plan o crear Tienda.
+# Caduca a los 30 días; no se retira ni transfiere. Variables de entorno para ajustes futuros;
 # los valores por defecto son la decisión vigente.
 WELCOME_BALANCE = int(os.environ.get("VIMARKET_WELCOME_BALANCE", "50000"))
 WELCOME_BALANCE_DAYS = int(os.environ.get("VIMARKET_WELCOME_BALANCE_DAYS", "30"))

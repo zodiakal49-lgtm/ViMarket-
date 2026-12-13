@@ -96,6 +96,17 @@ def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -
     if (not user.get("welcome_granted") or int(user.get("welcome_balance", 0) or 0) > 0
             or user.get("enterprise_bonus_granted") or user.get("plan") != "empresarial"):
         return 0
+    welcome_expiry = user.get("welcome_expires_at")
+    if not welcome_expiry:
+        return 0
+    try:
+        welcome_end = datetime.fromisoformat(str(welcome_expiry).replace("Z", "+00:00"))
+        if welcome_end.tzinfo is None:
+            welcome_end = welcome_end.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return 0
+    if datetime.now(timezone.utc) >= welcome_end:
+        return 0
     exp = user.get("plan_expires")
     if not exp:
         return 0
@@ -121,7 +132,7 @@ def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -
 
 
 def charge(user: dict, amount: int, concept: str, ledger: list[dict],
-           promo_eligible: bool = True) -> dict:
+           promo_eligible: bool = False) -> dict:
     """Debita saldo normal y/o promocional. El saldo promocional solo puede
     pagar herramientas autorizadas y servicios de hasta un mes. Si no es
     elegible, exige saldo normal suficiente y nunca consume bonificaciones."""
@@ -259,7 +270,8 @@ def contract_promotion(user: dict, listing: dict, ledger: list[dict],
         "listing_id": listing.get("id"),
         "identified_as": "promocionada",
     }
-    res = charge(user, PROMOTION_PRICE, f"Promoción publicación #{listing.get('id')} ({PROMOTION_DAYS} días)", ledger)
+    res = charge(user, PROMOTION_PRICE, f"Promoción publicación #{listing.get('id')} ({PROMOTION_DAYS} días)", ledger,
+                  promo_eligible=True)
     if not res["ok"]:
         result.update({"ok": False, "reason": res["reason"]})
         return result
@@ -409,7 +421,8 @@ def execute_lead_campaign(user: dict, products: list[dict], package_size: int,
         return {"ok": False, "reason": f"Saldo insuficiente. Los {delivered} contactos elegibles cuestan {price_due} FCFA y tienes {balance_of(user)} FCFA.", "step": 8}
 
     # Cobro confirmado (paso 8c) por la cantidad REALMENTE entregada
-    res = charge(user, price_due, f"Campaña clientes potenciales ({delivered} contactos entregados de {preview['package_size']})", ledger)
+    res = charge(user, price_due, f"Campaña clientes potenciales ({delivered} contactos entregados de {preview['package_size']})", ledger,
+                  promo_eligible=True)
     if not res["ok"]:
         return res
 

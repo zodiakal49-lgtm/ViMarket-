@@ -262,3 +262,37 @@ def test_bienvenida_no_reaparece_ni_caduca_dos_veces():
     assert db.query_one("SELECT balance FROM users WHERE id = ?", (uid,))["balance"] == 20000
     u = db.query_one("SELECT * FROM users WHERE id = ?", (uid,))
     assert monetization.apply_welcome_expiry(dict(u)) == 0
+
+
+
+def test_saldo_promocional_no_paga_suscripcion_anual_ni_servicio_largo():
+    user = {"id": 9991, "balance": 50000, "welcome_balance": 50000,
+            "welcome_expires_at": (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()}
+    ledger = []
+    annual = monetization.charge(user, 25000, "Suscripción Premium (anual)", ledger,
+                                 promo_eligible=False)
+    assert not annual["ok"]
+    assert user["balance"] == 50000 and user["welcome_balance"] == 50000
+    long_banner = monetization.contract_banner(
+        user, "inicio", None, "https://example.test/banner", 5, ledger)
+    assert not long_banner["ok"]
+    assert user["balance"] == 50000 and user["welcome_balance"] == 50000
+    assert ledger == []
+
+
+def test_bonificacion_empresarial_solo_tras_gastar_50k_y_una_vez():
+    future = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
+    user = {"id": 9992, "plan": "empresarial",
+            "plan_expires": (datetime.now(timezone.utc) + timedelta(days=90)).isoformat(),
+            "balance": 0, "welcome_balance": 0, "welcome_granted": 1,
+            "welcome_expires_at": future, "enterprise_bonus_granted": 0,
+            "enterprise_bonus_balance": 0}
+    ledger = []
+    assert monetization.maybe_grant_enterprise_bonus(user, ledger) == 15000
+    assert user["balance"] == 15000 and user["enterprise_bonus_balance"] == 15000
+    assert monetization.maybe_grant_enterprise_bonus(user, ledger) == 0
+    assert len(ledger) == 1
+    expired = dict(user, enterprise_bonus_balance=0, welcome_expires_at=
+                   (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+                   enterprise_bonus_granted=0)
+    assert monetization.maybe_grant_enterprise_bonus(expired, []) == 0
