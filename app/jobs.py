@@ -51,19 +51,23 @@ def expiry_cycle() -> dict:
     # Caducidad del saldo de bienvenida: baja el saldo EXACTAMENTE lo que
     # queda de bienvenida vencido (sin bajar de 0) y pone el tramo a 0.
     vencidos = db.query(
-        "SELECT id, balance, welcome_balance FROM users "
-        "WHERE welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at < ?",
-        (now,))
+        "SELECT id, balance, welcome_balance, enterprise_bonus_balance FROM users "
+        "WHERE (welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at < ?) "
+        "OR (enterprise_bonus_balance > 0 AND enterprise_bonus_expires_at IS NOT NULL AND enterprise_bonus_expires_at < ?)",
+        (now, now))
     welcome_caducado = 0
     for v in vencidos:
-        restante = int(v["welcome_balance"] or 0)
+        welcome_restante = int(v["welcome_balance"] or 0)
+        enterprise_restante = int(v["enterprise_bonus_balance"] or 0)
+        restante = welcome_restante + enterprise_restante
         nuevo = max(0, int(v["balance"] or 0) - restante)
         db.execute(
-            "UPDATE users SET balance = ?, welcome_balance = 0 WHERE id = ? AND welcome_balance > 0",
+            "UPDATE users SET balance = ?, welcome_balance = 0, enterprise_bonus_balance = 0 "
+            "WHERE id = ? AND (welcome_balance > 0 OR enterprise_bonus_balance > 0)",
             (nuevo, v["id"]))
         db.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
-            (v["id"], -restante, "Caducidad del saldo de bienvenida (30 días)", nuevo, now))
+            (v["id"], -restante, "Caducidad de saldo promocional (30 días)", nuevo, now))
         welcome_caducado += restante
     return {"expiradas": cur["c"], "usuarios_bienvenida_caducado": len(vencidos),
             "fcfa_bienvenida_caducado": welcome_caducado}

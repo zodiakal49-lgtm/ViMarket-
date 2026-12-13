@@ -52,15 +52,10 @@ def welcome_remaining(user: dict) -> int:
     return int(user["welcome_balance"])
 
 
-def apply_welcome_expiry(user: dict) -> int:
-    """Caduca el saldo de bienvenida vencido del usuario (mutación en memoria).
-    Devuelve los FCFA expirados (0 si nada que caducar). El llamador debe
-    persistir balance/welcome_balance (patrón UPDATE users SET balance = ?)."""
-    restante = int(user.get("welcome_balance", 0) or 0)
-    if restante <= 0:
-        return 0
-    exp = user.get("welcome_expires_at")
-    if not exp:
+def enterprise_bonus_remaining(user: dict) -> int:
+    remaining = int(user.get("enterprise_bonus_balance", 0) or 0)
+    exp = user.get("enterprise_bonus_expires_at")
+    if remaining <= 0 or not exp:
         return 0
     try:
         exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
@@ -68,38 +63,97 @@ def apply_welcome_expiry(user: dict) -> int:
             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
         return 0
-    if datetime.now(timezone.utc) < exp_dt:
+    return remaining if datetime.now(timezone.utc) < exp_dt else 0
+
+
+def apply_welcome_expiry(user: dict) -> int:
+    """Caduca de forma idempotente ambos tramos promocionales vencidos."""
+    expired = 0
+    for balance_key, expiry_key in (
+        ("welcome_balance", "welcome_expires_at"),
+        ("enterprise_bonus_balance", "enterprise_bonus_expires_at"),
+    ):
+        remaining = int(user.get(balance_key, 0) or 0)
+        exp = user.get(expiry_key)
+        if remaining <= 0 or not exp:
+            continue
+        try:
+            exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            continue
+        if datetime.now(timezone.utc) >= exp_dt:
+            user["balance"] = max(0, int(user.get("balance", 0) or 0) - remaining)
+            user[balance_key] = 0
+            expired += remaining
+    return expired
+
+
+def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -> int:
+    """Concede 15.000 FCFA una sola vez cuando se agota el primer tramo
+    promocional y el plan Empresarial está vigente."""
+    if (not user.get("welcome_granted") or int(user.get("welcome_balance", 0) or 0) > 0
+            or user.get("enterprise_bonus_granted") or user.get("plan") != "empresarial"):
         return 0
-    # Caduca lo que quede SIN usar: el saldo total baja exactamente lo que
-    # quedaba de bienvenida (nunca por debajo de 0).
-    user["balance"] = max(0, int(user.get("balance", 0) or 0) - restante)
-    user["welcome_balance"] = 0
-    return restante
+    exp = user.get("plan_expires")
+    if not exp:
+        return 0
+    try:
+        plan_end = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if plan_end.tzinfo is None:
+            plan_end = plan_end.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return 0
+    now = datetime.now(timezone.utc)
+    if plan_end <= now:
+        return 0
+    amount = 15000
+    user["balance"] = int(user.get("balance", 0) or 0) + amount
+    user["enterprise_bonus_balance"] = amount
+    user["enterprise_bonus_expires_at"] = (now + timedelta(days=30)).isoformat()
+    user["enterprise_bonus_granted"] = 1
+    if ledger is not None:
+        ledger.append({"user_id": user.get("id"), "amount": amount,
+                       "concept": "Bonificación adicional Empresarial (15.000 FCFA; caduca en 30 días)",
+                       "balance_after": user["balance"], "ts": now.isoformat(), "confirmed": True})
+    return amount
 
 
-def charge(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
-    """Cobro confirmado sobre el saldo interno. Solo carga si hay saldo.
-    CONSUMO PRIMERO EL SALDO DE BIENVENIDA (DECISIÓN APROBADA): así solo
-    caduca lo verdaderamente sin usar. El llamador persiste balance y
-    welcome_balance (UPDATE users SET balance = ?, welcome_balance = ?)."""
+def charge(user: dict, amount: int, concept: str, ledger: list[dict],
+           promo_eligible: bool = True) -> dict:
+    """Debita saldo normal y/o promocional. El saldo promocional solo puede
+    pagar herramientas autorizadas y servicios de hasta un mes. Si no es
+    elegible, exige saldo normal suficiente y nunca consume bonificaciones."""
+    amount = int(amount)
+    if amount <= 0:
+        return {"ok": False, "reason": "Importe no válido."}
     current = balance_of(user)
-    if current < amount:
-        return {"ok": False, "reason": f"Saldo insuficiente ({current} FCFA disponibles, {amount} FCFA requeridos).", "balance": current}
-    user["balance"] = current - amount
-    # El cargo consume también el tramo de bienvenida (primero lo que caduca)
     welcome = int(user.get("welcome_balance", 0) or 0)
-    if welcome > 0:
-        user["welcome_balance"] = max(0, welcome - amount)
-    entry = {
-        "user_id": user.get("id"),
-        "amount": -amount,
-        "concept": concept,
-        "balance_after": user["balance"],
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "confirmed": True,
-    }
+    enterprise = enterprise_bonus_remaining(user)
+    promo_total = welcome + enterprise
+    available = current if promo_eligible else max(0, current - promo_total)
+    if available < amount:
+        return {"ok": False, "reason": f"Saldo insuficiente para este servicio ({available} FCFA utilizables, {amount} FCFA requeridos).", "balance": current}
+    remaining = amount
+    if promo_eligible and welcome:
+        used = min(welcome, remaining)
+        user["welcome_balance"] = welcome - used
+        remaining -= used
+    if promo_eligible and remaining and enterprise:
+        used = min(enterprise, remaining)
+        user["enterprise_bonus_balance"] = enterprise - used
+        remaining -= used
+    user["balance"] = current - amount
+    now = datetime.now(timezone.utc)
+    entry = {"user_id": user.get("id"), "amount": -amount, "concept": concept,
+             "balance_after": user["balance"], "ts": now.isoformat(), "confirmed": True}
     ledger.append(entry)
-    return {"ok": True, "balance": user["balance"], "entry": entry}
+    bonus = maybe_grant_enterprise_bonus(user, ledger) if promo_eligible else 0
+    return {"ok": True, "balance": user["balance"], "entry": entry,
+            "welcome_balance": int(user.get("welcome_balance", 0) or 0),
+            "enterprise_bonus_balance": int(user.get("enterprise_bonus_balance", 0) or 0),
+            "enterprise_bonus_granted": bonus}
 
 
 def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
@@ -139,14 +193,17 @@ def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
     if plan_key == user.get("plan") and user.get("plan_expires"):
         return {"ok": False, "reason": "Ya tienes este plan activo. Usa Renovar."}
     if price > 0:
-        res = charge(user, price, f"Suscripción {plan['name']} ({period})", ledger)
+        res = charge(user, price, f"Suscripción {plan['name']} ({period})", ledger,
+                      promo_eligible=(period == "mensual"))
         if not res["ok"]:
             return res
     days = 30 if period == "mensual" else 365
     user["plan"] = plan_key
     user["plan_period"] = period
     user["plan_expires"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
-    return {"ok": True, "plan": plan["name"], "price": price, "expires": user["plan_expires"], "balance": user["balance"]}
+    bonus = maybe_grant_enterprise_bonus(user, ledger)
+    return {"ok": True, "plan": plan["name"], "price": price, "expires": user["plan_expires"],
+            "balance": user["balance"], "enterprise_bonus_granted": bonus}
 
 
 def activate_paid_subscription(user: dict, plan_key: str, period: str,
@@ -230,7 +287,8 @@ def contract_banner(user: dict, space: str, module: str | None, content_url: str
     if not content_url and not module:
         return {"ok": False, "reason": "Debes asociar el contenido del banner."}
     price = BANNER_PRICES[space] * max(1, int(weeks))
-    res = charge(user, price, f"Banner {space}" + (f" {module}" if module else "") + f" ({weeks} semana(s))", ledger)
+    res = charge(user, price, f"Banner {space}" + (f" {module}" if module else "") + f" ({weeks} semana(s))",
+                  ledger, promo_eligible=(1 <= int(weeks) <= 4))
     if not res["ok"]:
         return res
     return {
@@ -256,7 +314,8 @@ def contract_sponsored(user: dict, position: str, listing: dict, weeks: int,
     if occupied.get(position):
         return {"ok": False, "reason": f"La posición {position} ya está ocupada."}
     price = SPONSORED_POSITIONS[position] * max(1, int(weeks))
-    res = charge(user, price, f"Patrocinado {position} ({weeks} semana(s))", ledger)
+    res = charge(user, price, f"Patrocinado {position} ({weeks} semana(s))", ledger,
+                  promo_eligible=(1 <= int(weeks) <= 4))
     if not res["ok"]:
         return res
     return {

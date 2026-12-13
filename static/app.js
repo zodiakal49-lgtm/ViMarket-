@@ -704,7 +704,10 @@ async function viewAccount() {
    </div>
    <div class="panel"><h3>💳 Mi plan</h3>
      <p>Plan actual: <b>${u.plan}</b>${u.plan_expires ? ' · vence ' + new Date(u.plan_expires).toLocaleDateString() : ''}</p>
-     <p>Saldo interno: <b>${fmt(u.balance)}</b> <span class="muted">(solo para servicios ViMarket; sin métodos de pago)</span></p>
+     <p>Saldo total: <b>${fmt(u.balance)}</b></p>
+     <p>Saldo promocional inicial: <b>${fmt(u.welcome_balance || 0)}</b>${u.welcome_expires_at ? ' · caduca ' + new Date(u.welcome_expires_at).toLocaleDateString() : ''}</p>
+     <p>Bonificación Empresarial: <b>${fmt(u.enterprise_bonus_balance || 0)}</b>${u.enterprise_bonus_expires_at ? ' · caduca ' + new Date(u.enterprise_bonus_expires_at).toLocaleDateString() : ''}</p>
+     ${!u.welcome_accepted ? '<div class="panel"><b>Recibe 50.000 FCFA promocionales</b><p>Una sola vez, al aceptar. Caducan en 30 días y solo sirven para suscripciones mensuales y herramientas autorizadas de ViMarket. No son retirables ni transferibles.</p><button class="btn2" onclick="acceptWelcome()">Aceptar y recibir 50.000 FCFA</button></div>' : ''}
      <div class="row"><input id="payAmount" type="number" placeholder="Importe (FCFA)" style="max-width:150px">
        <select id="payMethod"><option value="muni_dinero">Muni Dinero</option><option value="banco">Transferencia bancaria</option></select>
        <button class="btn2" onclick="requestPayment('saldo')">Pagar y acreditar</button></div>
@@ -764,6 +767,15 @@ async function requestPayment(kind, plan) {
     const box = $('#payStatus');
     const msg = `Solicitud registrada ✔ Referencia: <b>${r.reference}</b> · ${fmt(r.amount)}<br>${esc(r.instructions)}`;
     if (box) box.innerHTML = msg; else openModal(`<h2>Pago manual</h2><p>${msg}</p>`);
+  } catch (e) { err(e); }
+}
+
+async function acceptWelcome() {
+  if (!confirm('¿Aceptas recibir 50.000 FCFA de saldo promocional? Caduca en 30 días y solo se puede usar en herramientas autorizadas de ViMarket. No se puede retirar ni transferir.')) return;
+  try {
+    await api('/api/wallet/welcome/accept', { method: 'POST', body: '{}' });
+    state.user = await api('/api/auth/me');
+    renderUserbox(); viewAccount();
   } catch (e) { err(e); }
 }
 

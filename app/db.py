@@ -681,6 +681,11 @@ ALTER TABLE users ALTER COLUMN consent_opportunities SET DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_balance INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_expires_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_granted INTEGER DEFAULT 0;
+-- Aceptación explícita de la promoción y segunda bonificación Empresarial.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_accepted INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_balance INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_expires_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_granted INTEGER DEFAULT 0;
 -- Consumo idempotente de eventos (PROMPT 1 §13)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS processed INTEGER DEFAULT 0;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS process_error TEXT;
@@ -997,6 +1002,14 @@ def init_db() -> None:
         conn.execute("ALTER TABLE users ADD COLUMN welcome_expires_at TEXT")
     if "welcome_granted" not in ucols:
         conn.execute("ALTER TABLE users ADD COLUMN welcome_granted INTEGER DEFAULT 0")
+    if "welcome_accepted" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_accepted INTEGER DEFAULT 0")
+    if "enterprise_bonus_balance" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_balance INTEGER DEFAULT 0")
+    if "enterprise_bonus_expires_at" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_expires_at TEXT")
+    if "enterprise_bonus_granted" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_granted INTEGER DEFAULT 0")
     # Consumo idempotente de eventos (PROMPT 1 §13): marca de agua + errores
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     if "processed" not in ecols:

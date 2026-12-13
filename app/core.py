@@ -1154,8 +1154,11 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         res = monetization.contract_promotion(user_mut, listing_mut, [], week_promos)
         if not res.get("ok"):
             raise HTTPException(400, res.get("reason", "No se pudo promocionar."))
-        db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
-                   (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
+        db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+                   "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
+                   (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                    user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                    user_mut.get("enterprise_bonus_granted", 0), u["id"]))
         db.execute("UPDATE listings SET promoted = 1, promoted_until = ? WHERE id = ?",
                    (res["promoted_until"], listing_id))
         db.execute(

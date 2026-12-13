@@ -46,7 +46,8 @@ def _reset_como_registro(uid):
     db.execute(
         "UPDATE users SET plan = 'sin_tienda', plan_period = NULL, plan_expires = NULL, "
         "balance = 0, welcome_balance = 0, welcome_expires_at = NULL, "
-        "welcome_granted = 0 WHERE id = ?", (uid,))
+        "welcome_granted = 0, welcome_accepted = 0, enterprise_bonus_balance = 0, "
+        "enterprise_bonus_expires_at = NULL, enterprise_bonus_granted = 0 WHERE id = ?", (uid,))
     db.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
     db.execute("DELETE FROM shops WHERE owner_id = ?", (uid,))
 
@@ -131,6 +132,8 @@ def _con_tienda(email, plan="basica"):
     r = _register(email)
     h = {"Authorization": "Bearer " + r["token"]}
     uid = r["user"]["id"]
+    accepted = client.post("/api/wallet/welcome/accept", headers=h, json={})
+    assert accepted.status_code == 200, accepted.text
     db.execute("UPDATE users SET plan = ?, plan_expires = ? WHERE id = ?",
                (plan, (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(), uid))
     rc = client.post("/api/shops", headers=h,
@@ -147,13 +150,13 @@ def test_bienvenida_50k_al_crear_primera_tienda():
     r = _register("wb_reg_p@x.gq")
     u = r["user"]
     assert u["balance"] == 0 and u["welcome_balance"] == 0, \
-        "el registro NO concede saldo: la concesión está ligada a crear la Tienda"
+        "el registro NO concede saldo: hace falta aceptación explícita"
     w = _con_tienda("wb_reg_p@x.gq")
-    fila = db.query_one("SELECT balance, welcome_balance, welcome_expires_at, welcome_granted "
+    fila = db.query_one("SELECT balance, welcome_balance, welcome_expires_at, welcome_granted, welcome_accepted "
                         "FROM users WHERE id = ?", (w["uid"],))
     assert fila["balance"] == catalog.WELCOME_BALANCE == 50000
     assert fila["welcome_balance"] == 50000, "el tramo de bienvenida está íntegro"
-    assert fila["welcome_granted"] == 1
+    assert fila["welcome_granted"] == 1 and fila["welcome_accepted"] == 1
     assert fila["welcome_expires_at"], "el usuario ve CUÁNDO caduca su saldo de bienvenida"
     expira = datetime.fromisoformat(fila["welcome_expires_at"].replace("Z", "+00:00"))
     dias = (expira - datetime.now(timezone.utc)).total_seconds() / 86400

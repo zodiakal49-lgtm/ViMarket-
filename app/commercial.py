@@ -187,35 +187,9 @@ def create_shop(data: ShopCreate, request: Request):
     check = plans.check_shop_creation(u, len(mine), data.module, [s["module"] for s in mine])
     if not check["allowed"]:
         raise HTTPException(400, " ".join(check["reasons"]))
-    primera_tienda = len(mine) == 0
     sid = db.execute(
         "INSERT INTO shops (owner_id, name, description, module, contact, identity, created_at) VALUES (?,?,?,?,?,?,?)",
         (u["id"], data.name, data.description, data.module, data.contact, data.identity, db.now_iso()))
-    # Saldo de bienvenida (DECISIÓN APROBADA): al crear la primera Tienda con
-    # un plan elegido, el usuario recibe 50.000 FCFA de saldo promocional para
-    # probar y adquirir herramientas de ViMarket. Caduca UN MES después: todo
-    # lo que quede sin usar expira (barrido diario + caducidad perezosa). No es
-    # recurrente y solo se concede UNA VEZ por cuenta, aunque borre y vuelva a
-    # crear Tiendas (welcome_granted evita reinicios indebidos).
-    if primera_tienda:
-        refresco = dict(db.query_one("SELECT * FROM users WHERE id = ?", (u["id"],)))
-        if not refresco.get("welcome_granted"):
-            expira = (datetime.now(timezone.utc)
-                      + timedelta(days=catalog.WELCOME_BALANCE_DAYS)).isoformat()
-            db.execute(
-                "UPDATE users SET balance = balance + ?, welcome_balance = ?, "
-                "welcome_expires_at = ?, welcome_granted = 1 WHERE id = ?",
-                (catalog.WELCOME_BALANCE, catalog.WELCOME_BALANCE, expira, u["id"]))
-            db.execute(
-                "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
-                (u["id"], catalog.WELCOME_BALANCE,
-                 "Saldo de bienvenida (caduca en 30 días)",
-                 refresco["balance"] + catalog.WELCOME_BALANCE, db.now_iso()))
-            notify(u["id"], "bienvenida", "¡Tu Tienda incluye 50.000 FCFA de saldo!",
-                   "Has recibido 50.000 FCFA de saldo promocional para probar y adquirir "
-                   "herramientas de ViMarket. Caduca en un mes: solo expira lo que no uses.")
-            log_event(u["id"], "bienvenida", "shop", sid,
-                      meta={"importe": catalog.WELCOME_BALANCE, "caduca_dias": catalog.WELCOME_BALANCE_DAYS})
     return {"ok": True, "id": sid, "plan": check["plan"]}
 
 
@@ -481,6 +455,38 @@ def read_notifications(request: Request):
 # Monetización (secciones 7 y 8)
 # ---------------------------------------------------------------------------
 
+@app.post("/api/wallet/welcome/accept")
+def accept_welcome_balance(request: Request):
+    """Aceptación explícita de la promoción antes de elegir plan o crear Tienda."""
+    u = require_user(request)
+    with db.atomic() as conn:
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        row = conn.execute("SELECT * FROM users WHERE id = ?" + suffix, (u["id"],)).fetchone()
+        user = dict(row)
+        if user.get("welcome_granted"):
+            conn.execute("UPDATE users SET welcome_accepted = 1 WHERE id = ?", (u["id"],))
+            return {"ok": True, "already_granted": True,
+                    "welcome_balance": monetization.welcome_remaining(user)}
+        now = datetime.now(timezone.utc)
+        expires = (now + timedelta(days=catalog.WELCOME_BALANCE_DAYS)).isoformat()
+        balance = int(user.get("balance", 0) or 0) + catalog.WELCOME_BALANCE
+        conn.execute(
+            "UPDATE users SET balance = ?, welcome_balance = ?, welcome_expires_at = ?, "
+            "welcome_granted = 1, welcome_accepted = 1 WHERE id = ?",
+            (balance, catalog.WELCOME_BALANCE, expires, u["id"]))
+        conn.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
+            (u["id"], catalog.WELCOME_BALANCE,
+             "Saldo promocional aceptado (caduca en 30 días)", balance, db.now_iso()))
+    notify(u["id"], "bienvenida", "Has recibido 50.000 FCFA promocionales",
+           "Tu saldo promocional está disponible para contratar herramientas autorizadas de ViMarket. "
+           "Caduca en 30 días; no se puede retirar ni transferir.")
+    log_event(u["id"], "bienvenida", "wallet", u["id"],
+              meta={"importe": catalog.WELCOME_BALANCE, "caduca_dias": catalog.WELCOME_BALANCE_DAYS})
+    return {"ok": True, "already_granted": False, "balance": balance,
+            "welcome_balance": catalog.WELCOME_BALANCE, "expires_at": expires}
+
+
 @app.get("/api/plans")
 def get_plans():
     return {"plans": plans.plan_summary(),
@@ -492,11 +498,15 @@ def subscription(data: SubscribeIn, request: Request):
     """Mi plan / Cambiar de plan / Renovar (9.6)."""
     u = require_user(request)
     user_mut = dict(u)
-    res = monetization.subscribe(user_mut, data.plan, data.period, [], catalog.PLANS)
+    ledger = []
+    res = monetization.subscribe(user_mut, data.plan, data.period, ledger, catalog.PLANS)
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo procesar la suscripción."))
-    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
-               (user_mut["balance"], user_mut.get("welcome_balance", 0), user_mut["plan"],
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+               "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ?, plan = ?, plan_period = ?, plan_expires = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                user_mut.get("enterprise_bonus_granted", 0), user_mut["plan"],
                 user_mut["plan_period"], user_mut["plan_expires"], u["id"]))
     db.execute(
         "INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
@@ -519,8 +529,11 @@ def wallet_credit(request: Request, amount: int = Query(...)):
         raise HTTPException(404, "Usuario no encontrado.")
     user_mut = dict(target)
     res = monetization.credit(user_mut, amount, "Recarga administrada", [])
-    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
-               (user_mut["balance"], user_mut.get("welcome_balance", 0), target_id))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+               "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                user_mut.get("enterprise_bonus_granted", 0), target_id))
     db.execute("INSERT INTO transactions (user_id, amount, concept, balance_after, ts) VALUES (?,?,?,?,?)",
                (target_id, amount, "Recarga administrada", user_mut["balance"], db.now_iso()))
     return res
@@ -686,7 +699,11 @@ def wallet(request: Request):
     u = require_user(request)
     txs = db.query("SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 50", (u["id"],))
     return {"balance": u["balance"], "currency": "FCFA",
-            "note": "Saldo interno de ViMarket para servicios comerciales. Sin comisiones ni pagos entre usuarios.",
+            "welcome_balance": monetization.welcome_remaining(u),
+            "welcome_expires_at": u.get("welcome_expires_at"),
+            "enterprise_bonus_balance": monetization.enterprise_bonus_remaining(u),
+            "enterprise_bonus_expires_at": u.get("enterprise_bonus_expires_at"),
+            "note": "Saldo interno de ViMarket. Los saldos promocionales solo pagan herramientas autorizadas; no se transfieren ni retiran.",
             "transactions": txs}
 
 
@@ -705,8 +722,11 @@ def create_banner(data: BannerIn, request: Request):
     res = monetization.contract_banner(user_mut, data.space, data.module, data.content_url, data.weeks, [])
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo contratar el banner."))
-    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
-               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+               "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                user_mut.get("enterprise_bonus_granted", 0), u["id"]))
     bid = db.execute(
         "INSERT INTO banners (user_id, space, module, content_url, title, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?,?,?)",
         (u["id"], res["space"], res["module"], data.content_url, data.title, res["weeks"], res["price"],
@@ -748,8 +768,11 @@ def create_sponsored(data: SponsoredIn, request: Request):
     res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, [])
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo contratar la posición patrocinada."))
-    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
-               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+               "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                user_mut.get("enterprise_bonus_granted", 0), u["id"]))
     db.execute("UPDATE listings SET featured = 1 WHERE id = ?", (data.listing_id,))
     sid = db.execute(
         "INSERT INTO sponsored (user_id, position, listing_id, weeks, price, starts, ends) VALUES (?,?,?,?,?,?,?)",
@@ -835,8 +858,11 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
     res = monetization.execute_lead_campaign(user_mut, products, data.package_size, events, users, [], campaigns_rows)
     if not res.get("ok"):
         raise HTTPException(400, res.get("reason", "No se pudo ejecutar la campaña."))
-    db.execute("UPDATE users SET balance = ?, welcome_balance = ? WHERE id = ?",
-               (user_mut["balance"], user_mut.get("welcome_balance", 0), u["id"]))
+    db.execute("UPDATE users SET balance = ?, welcome_balance = ?, enterprise_bonus_balance = ?, "
+               "enterprise_bonus_expires_at = ?, enterprise_bonus_granted = ? WHERE id = ?",
+               (user_mut["balance"], user_mut.get("welcome_balance", 0),
+                user_mut.get("enterprise_bonus_balance", 0), user_mut.get("enterprise_bonus_expires_at"),
+                user_mut.get("enterprise_bonus_granted", 0), u["id"]))
     campaign = res["campaign"]
     # ID de campaña directo de la inserción (nunca MAX(id): dos campañas
     # simultáneas devolverían el mismo id).
