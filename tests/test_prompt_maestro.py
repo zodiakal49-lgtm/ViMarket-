@@ -38,10 +38,12 @@ def _make_welcome_eligible(headers):
 
 
 def _con_plan(email, plan):
-    """Límite Sin Tienda -> aceptación explícita -> elección de plan -> primera Tienda."""
+    """Alcanza un límite sin Tienda, acepta la promoción y crea una Tienda."""
     h = _headers(email)
-    _make_welcome_eligible(h)
-    assert client.post("/api/wallet/welcome/accept", json={}, headers=h).json()["ok"]
+    if plan != "basica":
+        _make_welcome_eligible(h)
+        accepted = client.post("/api/wallet/welcome/accept", json={}, headers=h)
+        assert accepted.status_code == 200 and accepted.json()["ok"]
     assert client.post("/api/subscription", json={"plan": "basica", "period": "mensual"},
                        headers=h).json()["ok"]
     if plan != "basica":

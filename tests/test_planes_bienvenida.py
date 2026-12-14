@@ -14,6 +14,7 @@ comerciales aprobadas).
 import os
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -47,7 +48,8 @@ def _reset_como_registro(uid):
         "UPDATE users SET plan = 'sin_tienda', plan_period = NULL, plan_expires = NULL, "
         "balance = 0, normal_balance = 0, welcome_balance = 0, welcome_expires_at = NULL, "
         "welcome_granted = 0, welcome_accepted = 0, enterprise_bonus_balance = 0, "
-        "enterprise_bonus_expires_at = NULL, enterprise_bonus_granted = 0 WHERE id = ?", (uid,))
+        "enterprise_bonus_expires_at = NULL, enterprise_bonus_granted = 0, "
+        "welcome_offer_limit_type = NULL, welcome_offer_expires_at = NULL WHERE id = ?", (uid,))
     db.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
     db.execute("DELETE FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility'", (uid,))
     db.execute("DELETE FROM shops WHERE owner_id = ?", (uid,))
@@ -140,8 +142,7 @@ def _make_welcome_eligible(headers):
 
 
 def _con_tienda(email, plan="basica"):
-    """Usuario registrado con plan activo y su PRIMERA Tienda creada: es el
-    flujo aprobado que concede el saldo de bienvenida de 50.000 FCFA."""
+    """Usuario que alcanza el límite, acepta la oferta y crea su primera Tienda."""
     r = _register(email)
     h = {"Authorization": "Bearer " + r["token"]}
     uid = r["user"]["id"]
@@ -313,6 +314,45 @@ def test_bonificacion_empresarial_solo_tras_gastar_50k_y_una_vez():
     assert monetization.maybe_grant_enterprise_bonus(expired, []) == 0
 
 
+def test_bonificacion_empresarial_persistida_con_vencimiento_e_idempotencia():
+    registered = _register("enterprise_history@x.gq")
+    uid = registered["user"]["id"]
+    future = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
+    db.execute(
+        "UPDATE users SET balance = 1000000, normal_balance = 1000000, "
+        "welcome_balance = 0, welcome_granted = 1, welcome_accepted = 1, "
+        "welcome_expires_at = ?, enterprise_bonus_granted = 0, "
+        "enterprise_bonus_balance = 0 WHERE id = ?", (future, uid))
+    headers = {"Authorization": "Bearer " + registered["token"],
+               "Idempotency-Key": "enterprise-plan-once"}
+    response = client.post("/api/subscription", headers=headers,
+                           json={"plan": "empresarial", "period": "mensual"})
+    assert response.status_code == 200, response.text
+    bonus_trigger = client.post(
+        "/api/banners", headers={"Authorization": headers["Authorization"],
+                                "Idempotency-Key": "enterprise-bonus-trigger"},
+        json={"space": "inicio", "content_url": "https://example.test/banner",
+              "title": "Campaña", "weeks": 1})
+    assert bonus_trigger.status_code == 200, bonus_trigger.text
+    bonus = db.query_one(
+        "SELECT * FROM transactions WHERE user_id = ? AND kind = 'bonificacion_empresarial'",
+        (uid,))
+    assert bonus
+    assert bonus["amount"] == 15000
+    assert bonus["balance_before"] + 15000 == bonus["balance_after"]
+    assert bonus["expires_at"] and bonus["origin"] == "banner"
+    assert bonus["operation_id"] == f"enterprise-bonus:{uid}"
+    repeat = client.post("/api/subscription", headers=headers,
+                         json={"plan": "empresarial", "period": "mensual"})
+    assert repeat.status_code == 200 and repeat.json()["already_applied"] is True
+    assert db.query_one(
+        "SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? "
+        "AND kind = 'bonificacion_empresarial'", (uid,))["c"] == 1
+    conflict = client.post("/api/subscription", headers=headers,
+                           json={"plan": "premium", "period": "mensual"})
+    assert conflict.status_code == 409
+
+
 
 def test_caducidad_de_un_tramo_no_elimina_el_otro():
     r = _register("wb_independent_expiry@x.gq")
@@ -331,6 +371,90 @@ def test_caducidad_de_un_tramo_no_elimina_el_otro():
     assert row["balance"] == 15000
     assert row["welcome_balance"] == 0
     assert row["enterprise_bonus_balance"] == 15000
+
+
+def test_wallet_expira_tramos_sin_doble_contabilidad():
+    now = datetime.now(timezone.utc)
+    due = (now - timedelta(seconds=2)).isoformat()
+    later = (now + timedelta(days=2)).isoformat()
+    user = {
+        "id": 9200, "balance": 17000, "normal_balance": 0,
+        "welcome_balance": 2000, "welcome_expires_at": due,
+        "enterprise_bonus_balance": 15000, "enterprise_bonus_expires_at": later,
+    }
+    assert monetization.apply_welcome_expiry(user) == 2000
+    assert (user["balance"], user["welcome_balance"], user["enterprise_bonus_balance"]) == (
+        15000, 0, 15000)
+    assert monetization.apply_welcome_expiry(user) == 0
+
+    user = {
+        "id": 9201, "balance": 17000, "normal_balance": 3000,
+        "welcome_balance": 2000, "welcome_expires_at": due,
+        "enterprise_bonus_balance": 12000,
+        "enterprise_bonus_expires_at": later,
+    }
+    assert monetization.apply_welcome_expiry(user) == 2000
+    assert (user["balance"], user["normal_balance"], user["enterprise_bonus_balance"]) == (
+        15000, 3000, 12000)
+
+    user = {
+        "id": 9202, "balance": 17000, "normal_balance": 0,
+        "welcome_balance": 2000, "welcome_expires_at": later,
+        "enterprise_bonus_balance": 15000, "enterprise_bonus_expires_at": due,
+    }
+    assert monetization.apply_welcome_expiry(user) == 15000
+    assert (user["balance"], user["welcome_balance"], user["enterprise_bonus_balance"]) == (
+        2000, 2000, 0)
+
+    user = {
+        "id": 9203, "balance": 17000, "normal_balance": 0,
+        "welcome_balance": 2000, "welcome_expires_at": due,
+        "enterprise_bonus_balance": 15000, "enterprise_bonus_expires_at": due,
+    }
+    assert monetization.apply_welcome_expiry(user) == 17000
+    assert user["balance"] == user["welcome_balance"] == user["enterprise_bonus_balance"] == 0
+
+
+def test_wallet_historico_inconsistente_no_minta_al_caducar():
+    user = {
+        "id": 9204, "balance": 10000, "normal_balance": 0,
+        "welcome_balance": 2000,
+        "welcome_expires_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+        "enterprise_bonus_balance": 15000,
+        "enterprise_bonus_expires_at": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+    }
+    assert monetization.apply_welcome_expiry(user) == 2000
+    assert user["balance"] == user["enterprise_bonus_balance"] == 8000
+    assert user["normal_balance"] == user["welcome_balance"] == 0
+
+
+def test_saldo_promocional_exige_tipo_explicito_y_clave_idempotente_es_alcanzada():
+    user = {
+        "id": 9205, "balance": 50000, "normal_balance": 0,
+        "welcome_balance": 50000,
+        "welcome_expires_at": (datetime.now(timezone.utc) + timedelta(days=10)).isoformat(),
+        "enterprise_bonus_balance": 0,
+    }
+    result = monetization.charge(user, 1000, "Cargo sin tipo", [], promo_eligible=True)
+    assert result["ok"] is False
+    assert user["balance"] == 50000 and user["welcome_balance"] == 50000
+
+    first = monetization.operation_identity(1, "banner", "same-key", {"weeks": 1})
+    retry = monetization.operation_identity(1, "banner", "same-key", {"weeks": 1})
+    different = monetization.operation_identity(1, "banner", "same-key", {"weeks": 2})
+    other_user = monetization.operation_identity(2, "banner", "same-key", {"weeks": 1})
+    assert first[0] == retry[0] and first[1] == retry[1]
+    assert first[0] == different[0] and first[1] != different[1]
+    assert first[0] != other_user[0]
+
+
+def test_plan_expirado_aplica_limites_sin_tienda():
+    expired = {
+        "plan": "empresarial",
+        "plan_expires": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    }
+    assert plans.effective_plan(expired)["shops"] == plans.SIN_TIENDA["shops"]
+    assert plans.intelligence_level(expired) == plans.SIN_TIENDA["market_intelligence"]
 
 
 def test_limites_sin_tienda_responden_estructurados():
@@ -356,9 +480,11 @@ def test_aceptacion_bono_es_idempotente_y_separa_saldos():
     denied = client.post("/api/wallet/welcome/accept", headers=h, json={})
     assert denied.status_code == 403 and "alcanzar un límite" in denied.text
     _make_welcome_eligible(h)
-    first = client.post("/api/wallet/welcome/accept", headers=h, json={})
-    second = client.post("/api/wallet/welcome/accept", headers=h, json={})
-    assert first.status_code == 200 and second.status_code == 200
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(
+            lambda _: client.post("/api/wallet/welcome/accept", headers=h, json={}),
+            range(2)))
+    assert all(response.status_code == 200 for response in responses)
     row = db.query_one(
         "SELECT balance, normal_balance, welcome_balance, welcome_granted, welcome_accepted "
         "FROM users WHERE id = ?", (r["user"]["id"],))
@@ -370,6 +496,24 @@ def test_aceptacion_bono_es_idempotente_y_separa_saldos():
         "SELECT COUNT(*) AS c FROM transactions WHERE user_id = ? "
         "AND kind = 'bonificacion_inicial'", (r["user"]["id"],))["c"]
     assert count == 1
+
+
+def test_creacion_concurrente_de_tiendas_respeta_limite_del_plan():
+    registered = _register("shop_limit_race@x.gq")
+    uid = registered["user"]["id"]
+    db.execute("UPDATE users SET plan = 'basica', plan_expires = ? WHERE id = ?",
+               ((datetime.now(timezone.utc) + timedelta(days=30)).isoformat(), uid))
+    headers = {"Authorization": "Bearer " + registered["token"]}
+    payloads = [
+        {"name": "Tienda concurrente A", "module": "compra_venta"},
+        {"name": "Tienda concurrente B", "module": "vehiculos"},
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(
+            lambda payload: client.post("/api/shops", headers=headers, json=payload),
+            payloads))
+    assert sorted(response.status_code for response in responses) == [200, 400]
+    assert db.query_one("SELECT COUNT(*) AS c FROM shops WHERE owner_id = ?", (uid,))["c"] == 1
 
 
 def test_saldo_promocional_rechaza_uso_anual_y_servicio_largo():

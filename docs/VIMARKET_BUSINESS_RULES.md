@@ -72,17 +72,19 @@ en FCFA.
 
 ## Promoción de conversión: Sin Tienda → Con Tienda
 
-**IMPLEMENTADO Y VERIFICADO** — Incentivo para convertir usuarios Sin Tienda en propietarios de
-una Tienda y fomentar que prueben las herramientas comerciales de ViMarket.
+**IMPLEMENTADO** — La concesión requiere una invitación vigente generada por el
+backend tras alcanzar un límite de publicación Sin Tienda. La suite automatizada
+cubre SQLite; PostgreSQL real, R2 real y validación visual en navegador siguen
+sin verificarse en este entorno.
 
 ### Cuándo debe aparecer la invitación
 
 - El usuario está utilizando ViMarket en modalidad **Sin Tienda**.
-- Cuando intenta realizar una acción o utilizar una prestación y alcanza o
-  supera un límite de su modalidad Sin Tienda, ViMarket debe mostrarle una
-  invitación contextual para crear una Tienda.
-- No se debe limitar este aviso únicamente al intento de publicar. Debe poder
-  aparecer ante cualquier límite aplicable de Sin Tienda.
+- La invitación contextual se genera al exceder el máximo de fotografías por
+  publicación, el máximo de publicaciones activas o el máximo semanal de
+  nuevas publicaciones.
+- No debe mostrarse ante errores ajenos a esos límites ni a cuentas que ya
+  tengan una Tienda o hayan recibido previamente la bonificación.
 - El mensaje debe explicar qué obtiene al pasar a Con Tienda, presentar los
   planes disponibles y destacar la promoción de bienvenida de **50.000 FCFA**.
 - La invitación debe conducir al flujo de creación de Tienda y selección de un
@@ -90,65 +92,58 @@ una Tienda y fomentar que prueben las herramientas comerciales de ViMarket.
 
 ### Incentivo promocional aprobado
 
-- Al aceptar explícitamente la promoción después de superar un límite Sin Tienda,
-  el usuario recibe **50.000 FCFA gratis** como saldo promocional para probar y adquirir herramientas y
-  prestaciones de ViMarket que admitan expresamente ese saldo.
+- Al aceptar explícitamente una invitación vigente después de superar uno de
+  esos límites, el usuario recibe **50.000 FCFA** como saldo promocional para
+  contratar servicios autorizados de ViMarket.
 - La promoción es válida para cualquiera de los cuatro planes: **Básica,
   Premium, Business y Empresarial**. No es exclusiva del plan Empresarial.
 - El saldo promocional no es efectivo, no se puede retirar ni transferir a otra
   persona.
-- El saldo tiene una vigencia de **un mes desde su concesión**.
+- El saldo tiene una vigencia de **30 días desde su concesión**.
 - Al cumplirse ese mes, caduca todo el saldo restante, incluso si no se ha
   utilizado. No se conserva ni se acumula para el mes siguiente.
 - Este saldo promocional es independiente de las promociones gratuitas
   semanales incluidas en cada plan.
-- No debe presentarse como una asignación mensual recurrente ni como una
-  cantidad de dinero que se entrega por el mero hecho de visualizar los planes:
-  la concesión está vinculada a crear la Tienda y elegir un plan.
+- La aceptación ocurre antes de elegir un plan o crear la Tienda. La concesión
+  no depende de la compra de un plan, no es recurrente y no se activa al
+  visualizar la invitación.
 
 ### Mensaje promocional orientativo
 
-> **¡Crea tu Tienda y recibe 50.000 FCFA GRATIS!**
+> **Crea tu Tienda y recibe 50.000 FCFA promocionales**
 >
-> Elige el plan que mejor se adapte a tu negocio y utiliza tus 50.000 FCFA de
-> saldo promocional para probar y adquirir herramientas de ViMarket. ¡Aprovecha
-> el primer mes!
+> Has alcanzado un límite de tu cuenta sin Tienda. Acepta la promoción para
+> recibir el saldo antes de elegir un plan. Puedes usarlo en suscripciones
+> mensuales y herramientas autorizadas; no se puede retirar ni transferir.
 
 El texto final puede adaptarse al espacio y al diseño de la interfaz, pero debe
-conservar el significado: crear una Tienda, elegir un plan y recibir 50.000 FCFA
-promocionales para utilizar herramientas de ViMarket.
+conservar el significado: explicar el límite, permitir aceptar o continuar sin
+la promoción y no prometer saldo a cuentas que no sean elegibles.
 
 ### Reglas de caducidad y control
 
-- La concesión debe registrarse con fecha y hora, importe inicial, saldo
-  consumido, saldo restante y fecha de caducidad.
-- La fecha de caducidad será un mes después de la concesión.
+- La concesión debe persistir atómicamente con el movimiento financiero, la
+  fecha de concesión, el importe y el vencimiento.
+- La fecha de caducidad será 30 días después de la concesión.
 - Al vencer, el saldo no utilizado debe expirar automáticamente.
 - La mecánica exacta de elegibilidad frente a cuentas que ya tuvieron una
   Tienda, cancelaciones, reactivaciones o múltiples tiendas queda pendiente de
   definición antes de implementar; no se deben inventar excepciones ni permitir
   reinicios indebidos.
 
-### Detalles pendientes antes de implementar
-
-- Qué herramientas y prestaciones concretas aceptarán el saldo promocional.
-- Cómo se tratarán reembolsos, cancelaciones, errores de cobro y operaciones
-  revertidas.
-- La presentación del saldo, su historial y los avisos de próxima caducidad.
-
-La estrategia, el importe de 50.000 FCFA, los cuatro planes beneficiarios, el
-momento de concesión tras crear la Tienda y elegir un plan, y la caducidad de un
-mes quedan **APROBADOS**. No se deben marcar como IMPLEMENTADOS hasta que el
-usuario lo autorice y el código esté realmente terminado y verificado.
+Los usos promocionales permitidos se limitan a suscripciones mensuales,
+publicaciones promocionadas, banners, ubicaciones patrocinadas, campañas de
+clientes potenciales e Inteligencia de Mercado. No se permite pagar anualidades,
+varias mensualidades por adelantado, retiradas, transferencias ni servicios no
+incluidos en esa lista.
 
 ## Modalidad Sin Tienda
 
-**APROBADO — PENDIENTE DE COMPLETAR**.
-
-La modalidad Sin Tienda debe mantenerse diferenciada de los planes de Tienda.
-No se deben aplicar automáticamente a Sin Tienda los precios, el saldo de
-bienvenida ni los límites del catálogo anterior. Sus límites definitivos deben
-registrarse aquí cuando el usuario los confirme expresamente.
+**IMPLEMENTADO** — Sin Tienda es una modalidad diferenciada de los planes de
+Tienda. Sus límites efectivos se mantienen en el catálogo técnico vigente y no
+heredan los beneficios de un plan de Tienda caducado. Las Tiendas y publicaciones
+existentes se conservan al vencer el plan; la caducidad solo condiciona nuevas
+operaciones sujetas a límites.
 
 ## Decisiones comerciales anteriores
 

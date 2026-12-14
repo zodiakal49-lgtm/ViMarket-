@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS users (
     welcome_expires_at TEXT,
     welcome_granted INTEGER DEFAULT 0,
     welcome_accepted INTEGER DEFAULT 0,
+    welcome_offer_limit_type TEXT,
+    welcome_offer_expires_at TEXT,
     enterprise_bonus_balance INTEGER DEFAULT 0,
     enterprise_bonus_expires_at TEXT,
     enterprise_bonus_granted INTEGER DEFAULT 0,
@@ -197,7 +199,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     welcome_after INTEGER,
     enterprise_after INTEGER,
     operation_id TEXT UNIQUE,
+    request_fingerprint TEXT,
     kind TEXT DEFAULT 'movimiento',
+    balance_before INTEGER,
+    expires_at TEXT,
+    origin TEXT,
     confirmed INTEGER DEFAULT 1,
     ts TEXT
 );
@@ -234,6 +240,11 @@ CREATE TABLE IF NOT EXISTS sponsored (
     ends TEXT,
     status TEXT DEFAULT 'activa'
 );
+CREATE TABLE IF NOT EXISTS sponsored_slot_locks (
+    position TEXT PRIMARY KEY
+);
+INSERT OR IGNORE INTO sponsored_slot_locks (position)
+VALUES ('q1_p1'), ('q1_p2'), ('q2_p1'), ('q2_p2');
 CREATE TABLE IF NOT EXISTS campaigns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     seller_id INTEGER NOT NULL,
@@ -697,6 +708,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_granted INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS normal_balance INTEGER DEFAULT 0;
 -- Aceptación explícita de la promoción y segunda bonificación Empresarial.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_accepted INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_offer_limit_type TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_offer_expires_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_balance INTEGER DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_expires_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_bonus_granted INTEGER DEFAULT 0;
@@ -1020,6 +1033,10 @@ def init_db() -> None:
         conn.execute("ALTER TABLE users ADD COLUMN welcome_granted INTEGER DEFAULT 0")
     if "welcome_accepted" not in ucols:
         conn.execute("ALTER TABLE users ADD COLUMN welcome_accepted INTEGER DEFAULT 0")
+    if "welcome_offer_limit_type" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_offer_limit_type TEXT")
+    if "welcome_offer_expires_at" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN welcome_offer_expires_at TEXT")
     if "enterprise_bonus_balance" not in ucols:
         conn.execute("ALTER TABLE users ADD COLUMN enterprise_bonus_balance INTEGER DEFAULT 0")
     if "enterprise_bonus_expires_at" not in ucols:
@@ -1044,7 +1061,11 @@ def init_db() -> None:
         ("welcome_after", "INTEGER"),
         ("enterprise_after", "INTEGER"),
         ("operation_id", "TEXT"),
+        ("request_fingerprint", "TEXT"),
         ("kind", "TEXT DEFAULT 'movimiento'"),
+        ("balance_before", "INTEGER"),
+        ("expires_at", "TEXT"),
+        ("origin", "TEXT"),
     ):
         if col not in tcols:
             conn.execute(f"ALTER TABLE transactions ADD COLUMN {col} {ddl}")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 
 
@@ -51,10 +52,9 @@ def expiry_cycle() -> dict:
     # Caducidad del saldo de bienvenida: baja el saldo EXACTAMENTE lo que
     # queda de bienvenida vencido (sin bajar de 0) y pone el tramo a 0.
     vencidos = db.query(
-        "SELECT id, balance, normal_balance, welcome_balance, welcome_expires_at, "
-        "enterprise_bonus_balance, enterprise_bonus_expires_at FROM users "
-        "WHERE (welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at < ?) "
-        "OR (enterprise_bonus_balance > 0 AND enterprise_bonus_expires_at IS NOT NULL AND enterprise_bonus_expires_at < ?)",
+        "SELECT id FROM users WHERE "
+        "(welcome_balance > 0 AND welcome_expires_at IS NOT NULL AND welcome_expires_at <= ?) "
+        "OR (enterprise_bonus_balance > 0 AND enterprise_bonus_expires_at IS NOT NULL AND enterprise_bonus_expires_at <= ?)",
         (now, now))
     welcome_caducado = 0
     afectados = 0
@@ -64,31 +64,35 @@ def expiry_cycle() -> dict:
             if not row:
                 continue
             fresh = dict(row)
-            welcome_restante = (int(fresh.get("welcome_balance", 0) or 0)
-                                if fresh.get("welcome_expires_at") and fresh["welcome_expires_at"] < now else 0)
-            enterprise_restante = (int(fresh.get("enterprise_bonus_balance", 0) or 0)
-                                   if fresh.get("enterprise_bonus_expires_at") and fresh["enterprise_bonus_expires_at"] < now else 0)
-            restante = welcome_restante + enterprise_restante
+            from app.engine import monetization
+            before = monetization.wallet_components(fresh)
+            expired = monetization.apply_welcome_expiry(fresh)
+            restante = expired
             if restante <= 0:
                 continue
-            normal = int(fresh.get("normal_balance", 0) or 0)
-            if normal == 0:
-                normal = max(0, int(fresh.get("balance", 0) or 0) - int(fresh.get("welcome_balance", 0) or 0)
-                             - int(fresh.get("enterprise_bonus_balance", 0) or 0))
-            welcome_after = int(fresh.get("welcome_balance", 0) or 0) - welcome_restante
-            enterprise_after = int(fresh.get("enterprise_bonus_balance", 0) or 0) - enterprise_restante
-            nuevo = normal + welcome_after + enterprise_after
             conn.execute(
                 "UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, "
                 "enterprise_bonus_balance = ? WHERE id = ?",
-                (nuevo, normal, welcome_after, enterprise_after, v["id"]))
-            op = f"expiry:{v['id']}:{'welcome' if welcome_restante else 'enterprise'}:{now[:10]}"
-            conn.execute(
-                "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-                "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (v["id"], -restante,                 "Caducidad del saldo de bienvenida vencido",
-                 nuevo, normal, welcome_after, enterprise_after, op, "caducidad", now))
+                (fresh["balance"], fresh["normal_balance"], fresh["welcome_balance"],
+                 fresh["enterprise_bonus_balance"], v["id"]))
+            welcome_expired = before["welcome"] - int(fresh["welcome_balance"] or 0)
+            enterprise_expired = before["enterprise"] - int(fresh["enterprise_bonus_balance"] or 0)
+            after_total = int(fresh["balance"] or 0)
+            after_welcome = int(fresh["welcome_balance"] or 0)
+            after_enterprise = int(fresh["enterprise_bonus_balance"] or 0)
+            after_normal = int(fresh["normal_balance"] or 0)
+            for tranche, amount in (("bienvenida", welcome_expired),
+                                    ("Empresarial", enterprise_expired)):
+                if amount <= 0:
+                    continue
+                conn.execute(
+                    "INSERT INTO transactions (user_id, amount, concept, balance_after, "
+                    "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (v["id"], -amount, f"Caducidad del saldo promocional {tranche}",
+                     after_total, after_normal, after_welcome, after_enterprise,
+                     f"expiry:{v['id']}:{uuid.uuid4().hex}", "caducidad", now))
+            welcome_caducado += restante
             welcome_caducado += restante
             afectados += 1
     return {"expiradas": cur["c"], "usuarios_bienvenida_caducado": afectados,
@@ -167,21 +171,37 @@ def reembed_cycle() -> dict:
 def orphan_cleanup_cycle() -> dict:
     """Elimina archivos de imagen que ninguna publicacion referencia (huerfanos).
 
-    Seguro: solo borra claves que no aparecen en el campo photos de listings."""
+    Seguro: conserva claves referenciadas y da 24 horas a cargas en curso para
+    completar su asociación antes de considerarlas huérfanas."""
     from app import db, storage
     referenced: set[str] = set()
-    for (photos_json,) in db.query("SELECT photos FROM listings"):
+    for row in db.query("SELECT photos FROM listings"):
         try:
-            for url in json.loads(photos_json or "[]"):
-                referenced.add(str(url).rsplit("/", 1)[-1])
+            photos = row.get("photos", "[]")
+            if isinstance(photos, str):
+                photos = json.loads(photos or "[]")
+            if not isinstance(photos, list):
+                continue
+            for url in photos:
+                key = storage.key_from_reference(str(url))
+                if key:
+                    referenced.add(key)
         except (ValueError, TypeError):
             continue
+    for row in db.query("SELECT content_url FROM banners WHERE content_url IS NOT NULL"):
+        key = storage.key_from_reference(str(row["content_url"]))
+        if key:
+            referenced.add(key)
     removed = 0
-    for key in storage.list_keys():
-        name = key.rsplit("/", 1)[-1]
-        if name not in referenced:
-            if storage.delete_object(name):
-                removed += 1
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    for item in storage.list_objects():
+        key, modified = item["key"], item["modified"]
+        if modified is None:
+            continue
+        if modified.tzinfo is None:
+            modified = modified.replace(tzinfo=timezone.utc)
+        if key not in referenced and modified < cutoff and storage.delete_object(key):
+            removed += 1
     return {"huerfanos_eliminados": removed, "referenciados": len(referenced)}
 
 

@@ -21,21 +21,28 @@ def get_plan(plan_key: str) -> dict:
     return PLANS.get(catalog.canonical_plan_key(plan_key), SIN_TIENDA)
 
 
-def effective_limits(user: dict, has_shop: bool) -> dict:
-    """Límites aplicables: Sin Tienda (sin Tienda) o el plan contratado."""
+def effective_plan(user: dict, has_shop: bool = True,
+                   now: datetime | None = None) -> dict:
+    """Single resolution of the currently effective commercial plan."""
     if not has_shop:
         return dict(SIN_TIENDA)
+    now = now or datetime.now(timezone.utc)
     exp = user.get("plan_expires")
     if exp:
         try:
             end = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
             if end.tzinfo is None:
                 end = end.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) >= end:
+            if now >= end:
                 return dict(SIN_TIENDA)
         except (ValueError, TypeError):
             return dict(SIN_TIENDA)
     return get_plan(user.get("plan", "sin_tienda"))
+
+
+def effective_limits(user: dict, has_shop: bool) -> dict:
+    """Límites aplicables: Sin Tienda (sin Tienda) o el plan contratado."""
+    return effective_plan(user, has_shop)
 
 
 def check_listing_creation(user: dict, active_listings_count: int, week_new_count: int,
@@ -67,7 +74,7 @@ def check_photos(user: dict, photo_count: int, has_shop: bool = True) -> dict:
 
 def check_shop_creation(user: dict, current_shops: int, new_shop_module: str | None = None,
                         existing_shop_modules: list[str] | None = None) -> dict:
-    plan = get_plan(user.get("plan", "sin_tienda"))
+    plan = effective_plan(user, has_shop=True)
     reasons = []
     if plan.get("is_mode") or plan["shops"] == 0:
         reasons.append("La modalidad Sin Tienda no incluye Tiendas. Contrata un plan de Tienda.")
@@ -98,7 +105,7 @@ def free_promotions_per_week(user: dict, has_shop: bool) -> int:
     DECISIÓN APROBADA: Básica 1, Premium 2, Business 4, Empresarial 10."""
     if not has_shop:
         return 0
-    plan = get_plan(user.get("plan", "sin_tienda"))
+    plan = effective_plan(user, has_shop)
     return plan["promotions_free_per_week"] or 0
 
 
@@ -131,7 +138,7 @@ def check_automation_quota(user: dict, kind: str, week_count: int, has_shop: boo
 
 
 def intelligence_level(user: dict) -> str | None:
-    return get_plan(user.get("plan", "sin_tienda")).get("market_intelligence")
+    return effective_plan(user, has_shop=True).get("market_intelligence")
 
 
 def has_intelligence(user: dict, minimum: str) -> bool:

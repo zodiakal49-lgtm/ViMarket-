@@ -183,13 +183,22 @@ def create_shop(data: ShopCreate, request: Request):
     u = require_user(request)
     if data.module not in catalog.MODULES:
         raise HTTPException(400, "Módulo no válido.")
-    mine = db.query("SELECT * FROM shops WHERE owner_id = ?", (u["id"],))
-    check = plans.check_shop_creation(u, len(mine), data.module, [s["module"] for s in mine])
-    if not check["allowed"]:
-        raise HTTPException(400, " ".join(check["reasons"]))
-    sid = db.execute(
-        "INSERT INTO shops (owner_id, name, description, module, contact, identity, created_at) VALUES (?,?,?,?,?,?,?)",
-        (u["id"], data.name, data.description, data.module, data.contact, data.identity, db.now_iso()))
+    with db.atomic() as conn:
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        row = conn.execute("SELECT * FROM users WHERE id = ?" + suffix, (u["id"],)).fetchone()
+        if not row:
+            raise HTTPException(404, "Usuario no encontrado.")
+        current_user_row = dict(row)
+        mine = conn.execute("SELECT * FROM shops WHERE owner_id = ?", (u["id"],)).fetchall()
+        check = plans.check_shop_creation(
+            current_user_row, len(mine), data.module, [s["module"] for s in mine])
+        if not check["allowed"]:
+            raise HTTPException(400, " ".join(check["reasons"]))
+        cur = conn.execute(
+            "INSERT INTO shops (owner_id, name, description, module, contact, identity, created_at) VALUES (?,?,?,?,?,?,?)",
+            (u["id"], data.name, data.description, data.module, data.contact,
+             data.identity, db.now_iso()))
+        sid = getattr(cur, "lastrowid", 0) or 0
     return {"ok": True, "id": sid, "plan": check["plan"]}
 
 
@@ -225,7 +234,7 @@ def update_shop(shop_id: int, data: ShopUpdate, request: Request):
 def my_shops(request: Request):
     u = require_user(request)
     shops = db.query("SELECT * FROM shops WHERE owner_id = ?", (u["id"],))
-    plan = plans.get_plan(u["plan"])
+    plan = plans.effective_plan(u, has_shop=bool(shops))
     out = []
     for s in shops:
         listings = db.query("SELECT * FROM listings WHERE shop_id = ?", (s["id"],))
@@ -463,7 +472,11 @@ def accept_welcome_balance(request: Request):
         suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
         row = conn.execute("SELECT * FROM users WHERE id = ?" + suffix, (u["id"],)).fetchone()
         user = dict(row)
-        if user.get("welcome_granted"):
+        prior_grant = conn.execute(
+            "SELECT id FROM transactions WHERE user_id = ? AND "
+            "(kind = 'bonificacion_inicial' OR operation_id = ?)",
+            (u["id"], f"welcome:{u['id']}")).fetchone()
+        if user.get("welcome_granted") or prior_grant:
             conn.execute("UPDATE users SET welcome_accepted = 1 WHERE id = ?", (u["id"],))
             return {"ok": True, "already_granted": True,
                     "welcome_balance": monetization.welcome_remaining(user),
@@ -478,26 +491,40 @@ def accept_welcome_balance(request: Request):
                 "La promoción de 50.000 FCFA solo se puede aceptar después de alcanzar un límite Sin Tienda, "
                 "antes de crear tu primera Tienda. No se ha concedido ningún saldo.")
         now = datetime.now(timezone.utc)
+        offer_expiry = user.get("welcome_offer_expires_at")
+        try:
+            offer_end = datetime.fromisoformat(str(offer_expiry).replace("Z", "+00:00"))
+            if offer_end.tzinfo is None:
+                offer_end = offer_end.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            raise HTTPException(403, "La promoción solo puede aceptarse desde una invitación vigente por límite sin Tienda.")
+        if (now >= offer_end or not user.get("welcome_offer_limit_type")
+                or user.get("welcome_accepted")):
+            raise HTTPException(403, "La promoción solo puede aceptarse desde una invitación vigente por límite sin Tienda.")
         expires = (now + timedelta(days=catalog.WELCOME_BALANCE_DAYS)).isoformat()
         existing_welcome = monetization.welcome_remaining(user)
         existing_enterprise = monetization.enterprise_bonus_remaining(user)
         normal = int(user.get("normal_balance", 0) or 0)
         if normal == 0:
             normal = max(0, int(user.get("balance", 0) or 0) - existing_welcome - existing_enterprise)
+        balance_before = int(user.get("balance", 0) or 0)
         balance = normal + catalog.WELCOME_BALANCE + existing_enterprise
         conn.execute(
             "UPDATE users SET balance = ?, normal_balance = ?, welcome_balance = ?, welcome_expires_at = ?, "
-            "welcome_granted = 1, welcome_accepted = 1 WHERE id = ?",
+            "welcome_granted = 1, welcome_accepted = 1, "
+            "welcome_offer_limit_type = NULL, welcome_offer_expires_at = NULL WHERE id = ?",
             (balance, normal, catalog.WELCOME_BALANCE, expires, u["id"]))
         operation_id = f"welcome:{u['id']}"
         conn.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-            "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "normal_after, welcome_after, enterprise_after, operation_id, kind, "
+            "balance_before, expires_at, origin, confirmed, ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (u["id"], catalog.WELCOME_BALANCE,
              "Saldo de bienvenida promocional inicial aceptado (50.000 FCFA; caduca en 30 días)",
              balance, normal, catalog.WELCOME_BALANCE, int(user.get("enterprise_bonus_balance", 0) or 0),
-             operation_id, "bonificacion_inicial", db.now_iso()))
+             operation_id, "bonificacion_inicial", balance_before, expires,
+             f"no_shop_limit:{user['welcome_offer_limit_type']}", 1, db.now_iso()))
     notify(u["id"], "bienvenida", "Has recibido 50.000 FCFA promocionales",
            "Tu saldo promocional está disponible para contratar herramientas autorizadas de ViMarket. "
            "Caduca en 30 días; no se puede retirar ni transferir.")
@@ -517,7 +544,12 @@ def get_plans():
 def subscription(data: SubscribeIn, request: Request):
     """Mi plan / Cambiar de plan / Renovar (9.6)."""
     u = require_user(request)
-    operation_id = request.headers.get("Idempotency-Key") or f"subscription:{u['id']}:{data.plan}:{data.period}:{db.now_iso()[:13]}"
+    try:
+        operation_id, fingerprint = monetization.operation_identity(
+            u["id"], "subscription", request.headers.get("Idempotency-Key"),
+            {"plan": data.plan, "period": data.period})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     with db.atomic() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
         if not row:
@@ -525,9 +557,12 @@ def subscription(data: SubscribeIn, request: Request):
         existing_tx = conn.execute(
             "SELECT * FROM transactions WHERE operation_id = ?", (operation_id,)).fetchone()
         if existing_tx:
-            return {"ok": True, "already_applied": True,
-                    "balance": int(existing_tx["balance_after"] or 0)}
+            result = monetization.idempotent_result(existing_tx, fingerprint)
+            if result.get("conflict"):
+                raise HTTPException(409, result["reason"])
+            return result
         user_mut = dict(row)
+        monetization.prepare_enterprise_bonus(conn, user_mut)
         ledger = []
         res = monetization.subscribe(user_mut, data.plan, data.period, ledger, catalog.PLANS)
         if not res.get("ok"):
@@ -541,17 +576,15 @@ def subscription(data: SubscribeIn, request: Request):
                       user_mut.get("enterprise_bonus_expires_at"),
                       user_mut.get("enterprise_bonus_granted", 0), user_mut["plan"],
                       user_mut["plan_period"], user_mut["plan_expires"], u["id"]))
-        breakdown = ledger[0].get("breakdown", {}) if ledger else {}
+        tx_state = monetization.transaction_wallet_state(user_mut, ledger)
         conn.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-            "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "normal_after, welcome_after, enterprise_after, operation_id, "
+            "request_fingerprint, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (u["id"], -res["price"], f"Suscripción {res['plan']} ({data.period})",
-             user_mut["balance"], user_mut.get("normal_balance", 0),
-             user_mut.get("welcome_balance", 0),
-             user_mut.get("enterprise_bonus_balance", 0),
-             operation_id, "suscripcion", db.now_iso()))
-        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, operation_id)
+             tx_state["balance"], tx_state["normal"], tx_state["welcome"],
+             tx_state["enterprise"],
+             operation_id, fingerprint, "suscripcion", db.now_iso()))
         if res["price"] == 0:
             conn.execute(
                 "INSERT INTO transactions (user_id, amount, concept, balance_after, "
@@ -562,6 +595,7 @@ def subscription(data: SubscribeIn, request: Request):
                  user_mut.get("welcome_balance", 0),
                  user_mut.get("enterprise_bonus_balance", 0),
                  operation_id + ":activation", "suscripcion", db.now_iso()))
+        monetization.persist_enterprise_bonus(conn, u["id"], ledger)
     log_event(u["id"], "click", "subscription", u["id"], meta={"plan": data.plan, "period": data.period})
     return res
 
@@ -763,10 +797,11 @@ def admin_reject_payment(payment_id: int, request: Request):
 def wallet(request: Request):
     u = require_user(request)
     txs = db.query("SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 50", (u["id"],))
-    return {"balance": u["balance"], "normal_balance": int(u.get("normal_balance", 0) or 0), "currency": "FCFA",
-            "welcome_balance": monetization.welcome_remaining(u),
+    components = monetization.wallet_components(u)
+    return {"balance": components["total"], "normal_balance": components["normal"], "currency": "FCFA",
+            "welcome_balance": components["welcome_available"],
             "welcome_expires_at": u.get("welcome_expires_at"),
-            "enterprise_bonus_balance": monetization.enterprise_bonus_remaining(u),
+            "enterprise_bonus_balance": components["enterprise_available"],
             "enterprise_bonus_expires_at": u.get("enterprise_bonus_expires_at"),
             "note": "Saldo interno de ViMarket. Los saldos promocionales solo pagan herramientas autorizadas; no se transfieren ni retiran.",
             "transactions": txs}
@@ -783,15 +818,25 @@ def my_promotions(request: Request):
 def create_banner(data: BannerIn, request: Request):
     """Banner en Inicio: 2.000 FCFA/semana; en módulo: 1.000 FCFA/semana (7.3)."""
     u = require_user(request)
-    op = request.headers.get("Idempotency-Key") or f"banner:{u['id']}:{data.space}:{data.module}:{data.weeks}:{db.now_iso()[:13]}"
+    try:
+        op, fingerprint = monetization.operation_identity(
+            u["id"], "banner", request.headers.get("Idempotency-Key"),
+            {"space": data.space, "module": data.module, "content_url": data.content_url,
+             "title": data.title, "weeks": data.weeks})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     with db.atomic() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
         if not row:
             raise HTTPException(404, "Usuario no encontrado.")
         existing = conn.execute("SELECT * FROM transactions WHERE operation_id = ?", (op,)).fetchone()
         if existing:
-            return {"ok": True, "already_applied": True, "balance": existing["balance_after"]}
+            result = monetization.idempotent_result(existing, fingerprint)
+            if result.get("conflict"):
+                raise HTTPException(409, result["reason"])
+            return result
         user_mut = dict(row)
+        monetization.prepare_enterprise_bonus(conn, user_mut)
         ledger = []
         res = monetization.contract_banner(user_mut, data.space, data.module, data.content_url, data.weeks, ledger)
         if not res.get("ok"):
@@ -810,15 +855,15 @@ def create_banner(data: BannerIn, request: Request):
             (u["id"], res["space"], res["module"], data.content_url, data.title, res["weeks"], res["price"],
              res["starts"], res["ends"]))
         bid = getattr(cur, "lastrowid", 0) or 0
+        tx_state = monetization.transaction_wallet_state(user_mut, ledger)
         conn.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-            "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "normal_after, welcome_after, enterprise_after, operation_id, "
+            "request_fingerprint, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (u["id"], -res["price"], f"Banner {res['space']} ({res['weeks']} semana(s))",
-             user_mut["balance"], user_mut.get("normal_balance", 0),
-             user_mut.get("welcome_balance", 0),
-             user_mut.get("enterprise_bonus_balance", 0), op, "banner", db.now_iso()))
-        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
+             tx_state["balance"], tx_state["normal"], tx_state["welcome"],
+             tx_state["enterprise"], op, fingerprint, "banner", db.now_iso()))
+        monetization.persist_enterprise_bonus(conn, u["id"], ledger)
         res["id"] = bid
     return res
 
@@ -843,15 +888,27 @@ def create_sponsored(data: SponsoredIn, request: Request):
     """Publicidad patrocinada: máximo cuatro posiciones con tarifas diferenciadas (7.4)."""
     u = require_user(request)
     now = db.now_iso()
-    op = request.headers.get("Idempotency-Key") or f"sponsored:{u['id']}:{data.position}:{data.listing_id}:{data.weeks}:{db.now_iso()[:13]}"
+    try:
+        op, fingerprint = monetization.operation_identity(
+            u["id"], "sponsored", request.headers.get("Idempotency-Key"),
+            {"position": data.position, "listing_id": data.listing_id, "weeks": data.weeks})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     with db.atomic() as conn:
         existing = conn.execute("SELECT * FROM transactions WHERE operation_id = ?", (op,)).fetchone()
         if existing:
-            return {"ok": True, "already_applied": True, "balance": existing["balance_after"]}
+            result = monetization.idempotent_result(existing, fingerprint)
+            if result.get("conflict"):
+                raise HTTPException(409, result["reason"])
+            return result
         row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
         listing = conn.execute("SELECT * FROM listings WHERE id = ?", (data.listing_id,)).fetchone()
         if not listing or listing["owner_id"] != u["id"]:
             raise HTTPException(404, "Selecciona una publicación tuya para patrocinar.")
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        conn.execute(
+            "SELECT position FROM sponsored_slot_locks WHERE position = ?" + suffix,
+            (data.position,)).fetchone()
         occupied = {}
         for pos in catalog.SPONSORED_POSITIONS:
             prow = conn.execute(
@@ -859,6 +916,7 @@ def create_sponsored(data: SponsoredIn, request: Request):
                 (pos, now)).fetchone()
             occupied[pos] = prow["id"] if prow else None
         user_mut = dict(row)
+        monetization.prepare_enterprise_bonus(conn, user_mut)
         listing_mut = dict(listing)
         ledger = []
         res = monetization.contract_sponsored(user_mut, data.position, listing_mut, data.weeks, occupied, ledger)
@@ -878,15 +936,16 @@ def create_sponsored(data: SponsoredIn, request: Request):
             "VALUES (?,?,?,?,?,?,?)",
             (u["id"], data.position, data.listing_id, data.weeks, res["price"], now, res["ends"]))
         sid = getattr(cur, "lastrowid", 0) or 0
+        tx_state = monetization.transaction_wallet_state(user_mut, ledger)
         conn.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-            "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "normal_after, welcome_after, enterprise_after, operation_id, "
+            "request_fingerprint, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (u["id"], -res["price"], f"Patrocinado {data.position} ({data.weeks} semana(s))",
-             user_mut["balance"], user_mut.get("normal_balance", 0),
-             user_mut.get("welcome_balance", 0),
-             user_mut.get("enterprise_bonus_balance", 0), op, "sponsored", db.now_iso()))
-        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
+             tx_state["balance"], tx_state["normal"], tx_state["welcome"],
+             tx_state["enterprise"], op, fingerprint,
+             "sponsored", db.now_iso()))
+        monetization.persist_enterprise_bonus(conn, u["id"], ledger)
         res["id"] = sid
     return res
 
@@ -959,13 +1018,22 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
     """Pasos 7-9: confirmar, comprobar saldo y elegibilidad, ejecutar la campaña.
     Paso 10: consulta de resultados en GET /api/campaigns."""
     u = require_user(request)
-    op = request.headers.get("Idempotency-Key") or f"lead:{u['id']}:{','.join(map(str, sorted(set(data.product_ids))))}:{data.package_size}:{db.now_iso()[:13]}"
+    try:
+        op, fingerprint = monetization.operation_identity(
+            u["id"], "lead_campaign", request.headers.get("Idempotency-Key"),
+            {"product_ids": sorted(set(data.product_ids)), "package_size": data.package_size})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     with db.atomic() as conn:
         existing = conn.execute("SELECT * FROM transactions WHERE operation_id = ?", (op,)).fetchone()
         if existing:
-            return {"ok": True, "already_applied": True, "balance": existing["balance_after"]}
+            result = monetization.idempotent_result(existing, fingerprint)
+            if result.get("conflict"):
+                raise HTTPException(409, result["reason"])
+            return result
         row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
         user_mut = dict(row)
+        monetization.prepare_enterprise_bonus(conn, user_mut)
         products = _validated_lead_products(data.product_ids, user_mut)
         users = [{"id": r["id"], "consent_campaigns": bool(r["consent_campaigns"])}
                  for r in conn.execute("SELECT id, consent_campaigns FROM users").fetchall()]
@@ -992,15 +1060,16 @@ def lead_campaign(data: LeadCampaignIn, request: Request):
             (u["id"], jd(campaign["products"]), campaign["package_size"], campaign["price"],
              campaign["status"], jd(campaign["results"]), jd(campaign["reached"]), campaign["created"]))
         cid = getattr(cur, "lastrowid", 0) or 0
+        tx_state = monetization.transaction_wallet_state(user_mut, ledger)
         conn.execute(
             "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-            "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "normal_after, welcome_after, enterprise_after, operation_id, "
+            "request_fingerprint, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (u["id"], -campaign["price"], f"Campaña clientes potenciales ({campaign['package_size']} contactos)",
-             user_mut["balance"], user_mut.get("normal_balance", 0),
-             user_mut.get("welcome_balance", 0),
-             user_mut.get("enterprise_bonus_balance", 0), op, "lead_campaign", db.now_iso()))
-        monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
+             tx_state["balance"], tx_state["normal"], tx_state["welcome"],
+             tx_state["enterprise"], op, fingerprint,
+             "lead_campaign", db.now_iso()))
+        monetization.persist_enterprise_bonus(conn, u["id"], ledger)
     log_event(u["id"], "click", "lead_campaign", cid,
               meta={"price": campaign["price"], "package": campaign["package_size"]})
     return {**res, "campaign_id": cid}

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import secrets
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlsplit
 
 from .engine import catalog
 
@@ -87,9 +89,22 @@ def delete_object(key: str) -> bool:
     if backend() == "r2":
         if not r2_configured():
             return False
-        _client().delete_object(Bucket=os.environ["VIMARKET_R2_BUCKET"], Key=key)
+        if not key.startswith("uploads/") or ".." in key.split("/"):
+            raise ValueError("La clave R2 debe pertenecer al prefijo uploads/.")
+        client = _client()
+        from botocore.exceptions import ClientError
+        try:
+            client.head_object(Bucket=os.environ["VIMARKET_R2_BUCKET"], Key=key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+        client.delete_object(Bucket=os.environ["VIMARKET_R2_BUCKET"], Key=key)
         return True
-    path = os.path.join(UPLOADS_DIR, os.path.basename(key))
+    name = os.path.basename(key)
+    if name != key or key in ("", ".", ".."):
+        raise ValueError("La clave local no es válida.")
+    path = os.path.join(UPLOADS_DIR, name)
     if os.path.isfile(path):
         os.remove(path)
         return True
@@ -111,12 +126,38 @@ def presigned_url(key: str, expires_seconds: int = 3600) -> str | None:
 
 def list_keys() -> list[str]:
     """Claves de todos los archivos almacenados (para limpieza de huérfanos)."""
+    return [item["key"] for item in list_objects()]
+
+
+def list_objects() -> list[dict]:
+    """List stored objects with their creation/modification time."""
     if backend() == "r2":
         if not r2_configured():
             return []
-        resp = _client().list_objects_v2(Bucket=os.environ["VIMARKET_R2_BUCKET"],
-                                         Prefix="uploads/")
-        return [o["Key"] for o in resp.get("Contents", [])]
+        paginator = _client().get_paginator("list_objects_v2")
+        return [{"key": o["Key"], "modified": o.get("LastModified")} for page in paginator.paginate(
+            Bucket=os.environ["VIMARKET_R2_BUCKET"], Prefix="uploads/")
+                for o in page.get("Contents", [])]
     if not os.path.isdir(UPLOADS_DIR):
         return []
-    return sorted(os.listdir(UPLOADS_DIR))
+    return [
+        {"key": name,
+         "modified": datetime.fromtimestamp(
+             os.path.getmtime(os.path.join(UPLOADS_DIR, name)), timezone.utc)}
+        for name in sorted(os.listdir(UPLOADS_DIR))
+        if os.path.isfile(os.path.join(UPLOADS_DIR, name))
+    ]
+
+
+def key_from_reference(reference: str) -> str | None:
+    """Resolve an app-generated image URL to its exact backend object key."""
+    path = unquote(urlsplit(reference).path)
+    parts = path.strip("/").split("/")
+    if "uploads" in parts:
+        index = len(parts) - 1 - parts[::-1].index("uploads")
+        if index >= len(parts) - 1:
+            return None
+        return "/".join(parts[index:]) if backend() == "r2" else parts[-1]
+    if backend() != "r2" and len(parts) == 1 and parts[0]:
+        return parts[0]
+    return None

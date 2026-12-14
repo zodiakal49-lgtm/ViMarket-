@@ -16,6 +16,9 @@ Fuentes de ingresos: (1) Suscripciones, (2) Publicaciones promocionadas,
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import analytics, catalog
@@ -29,80 +32,184 @@ from .catalog import (
 # Saldo y cargos (interno, sin métodos de pago)
 # ---------------------------------------------------------------------------
 
+def operation_identity(user_id: int, operation_type: str, idempotency_key: str | None,
+                       payload: dict) -> tuple[str, str]:
+    """Build an account/type-scoped idempotency key and request fingerprint."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
+    if idempotency_key:
+        key = idempotency_key.strip()
+        if not key or len(key) > 256:
+            raise ValueError("Idempotency-Key debe tener entre 1 y 256 caracteres.")
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        return f"{operation_type}:{user_id}:{key_hash}", fingerprint
+    return f"{operation_type}:{user_id}:{uuid.uuid4().hex}", fingerprint
+
+
+def idempotent_result(existing: dict, fingerprint: str) -> dict:
+    existing = dict(existing)
+    if existing.get("request_fingerprint") != fingerprint:
+        return {"ok": False, "conflict": True,
+                "reason": "Idempotency-Key ya se utilizó con datos distintos."}
+    return {"ok": True, "already_applied": True,
+            "balance": int(existing.get("balance_after") or 0)}
+
+
+def prepare_enterprise_bonus(conn, user: dict) -> None:
+    """Prevent re-grants to legacy accounts whose bonus flag was not persisted."""
+    row = conn.execute(
+        "SELECT id FROM transactions WHERE user_id = ? AND "
+        "(kind = 'bonificacion_empresarial' OR "
+        "(lower(concept) LIKE '%empresarial%' AND "
+        "(lower(concept) LIKE '%bonificacion%' OR lower(concept) LIKE '%bonificación%'))) "
+        "LIMIT 1", (user["id"],)).fetchone()
+    if row:
+        user["enterprise_bonus_granted"] = 1
+
+
+def persist_enterprise_bonus(conn, user_id: int, ledger: list[dict]) -> None:
+    """Persist the bonus as an independent, idempotent wallet transaction."""
+    for entry in ledger:
+        if entry.get("kind") != "bonificacion_empresarial":
+            continue
+        conn.execute(
+            "INSERT INTO transactions (user_id, amount, concept, balance_after, "
+            "normal_after, welcome_after, enterprise_after, operation_id, kind, "
+            "balance_before, expires_at, origin, confirmed, ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (user_id, entry["amount"], entry["concept"], entry["balance_after"],
+             entry["normal_after"], entry["welcome_after"], entry["enterprise_after"],
+             entry["operation_id"], entry["kind"], entry["balance_before"],
+             entry["expires_at"], entry["origin"], 1, entry["ts"]))
+
+
+def transaction_wallet_state(user: dict, ledger: list[dict]) -> dict:
+    """Wallet snapshot after the paid operation but before a separate bonus grant."""
+    paid = next((entry for entry in ledger
+                 if entry.get("kind") != "bonificacion_empresarial"
+                 and "balance_after" in entry), None)
+    if paid:
+        return {
+            "balance": paid["balance_after"],
+            "normal": paid.get("normal_after", user.get("normal_balance", 0)),
+            "welcome": paid.get("welcome_after", user.get("welcome_balance", 0)),
+            "enterprise": paid.get("enterprise_after", user.get("enterprise_bonus_balance", 0)),
+        }
+    bonus = next((entry for entry in ledger
+                  if entry.get("kind") == "bonificacion_empresarial"), None)
+    if bonus:
+        return {
+            "balance": bonus["balance_before"],
+            "normal": bonus.get("normal_after", user.get("normal_balance", 0)),
+            "welcome": bonus.get("welcome_after", user.get("welcome_balance", 0)),
+            "enterprise": 0,
+        }
+    return {
+        "balance": user.get("balance", 0),
+        "normal": user.get("normal_balance", 0),
+        "welcome": user.get("welcome_balance", 0),
+        "enterprise": user.get("enterprise_bonus_balance", 0),
+    }
+
+
 def balance_of(user: dict) -> int:
     return int(user.get("balance", 0))
 
 
+def wallet_components(user: dict, now: datetime | None = None) -> dict:
+    """Return a consistent, non-minting view of wallet balances.
+
+    The aggregate `balance` remains the accounting ceiling for legacy rows.
+    If old component columns disagree, ordinary money is derived as the
+    residual; promotional tranches are capped in grant order so their sum
+    cannot exceed the persisted aggregate.
+    """
+    now = now or datetime.now(timezone.utc)
+    total = max(0, balance_of(user))
+    welcome_raw = max(0, int(user.get("welcome_balance", 0) or 0))
+    enterprise_raw = max(0, int(user.get("enterprise_bonus_balance", 0) or 0))
+    stored_normal = max(0, int(user.get("normal_balance", 0) or 0))
+
+    if "normal_balance" not in user or stored_normal + welcome_raw + enterprise_raw != total:
+        normal = max(0, total - welcome_raw - enterprise_raw)
+    else:
+        normal = stored_normal
+
+    promo_capacity = max(0, total - normal)
+    welcome = min(welcome_raw, promo_capacity)
+    enterprise = min(enterprise_raw, promo_capacity - welcome)
+
+    def active(value: int, expiry: object) -> int:
+        if value <= 0 or not expiry:
+            return 0
+        try:
+            expires = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return 0
+        return value if now < expires else 0
+
+    return {
+        "total": total,
+        "normal": normal,
+        "welcome": welcome,
+        "enterprise": enterprise,
+        "welcome_available": active(welcome, user.get("welcome_expires_at")),
+        "enterprise_available": active(enterprise, user.get("enterprise_bonus_expires_at")),
+    }
+
+
 def welcome_remaining(user: dict) -> int:
-    """Saldo promocional inicial sin consumir y vigente (límite Sin Tienda + aceptación)."""
-    if int(user.get("welcome_balance", 0) or 0) <= 0:
-        return 0
-    exp = user.get("welcome_expires_at")
-    if not exp:
-        return 0
-    try:
-        exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
-        if exp_dt.tzinfo is None:
-            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return 0
-    if datetime.now(timezone.utc) >= exp_dt:
-        return 0
-    return int(user["welcome_balance"])
+    """Saldo de bienvenida disponible y no vencido."""
+    return wallet_components(user)["welcome_available"]
 
 
 def enterprise_bonus_remaining(user: dict) -> int:
-    remaining = int(user.get("enterprise_bonus_balance", 0) or 0)
-    exp = user.get("enterprise_bonus_expires_at")
-    if remaining <= 0 or not exp:
-        return 0
-    try:
-        exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
-        if exp_dt.tzinfo is None:
-            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return 0
-    return remaining if datetime.now(timezone.utc) < exp_dt else 0
+    """Saldo adicional Empresarial disponible y no vencido."""
+    return wallet_components(user)["enterprise_available"]
 
 
 def apply_welcome_expiry(user: dict) -> int:
-    """Caduca ambos tramos de forma independiente sin reclasificar bonos como saldo normal."""
+    """Expire each due tranche once without changing other wallet components."""
     now = datetime.now(timezone.utc)
-    welcome_before = int(user.get("welcome_balance", 0) or 0)
-    enterprise_before = int(user.get("enterprise_bonus_balance", 0) or 0)
-    if "normal_balance" in user:
-        normal = max(0, int(user.get("normal_balance", 0) or 0))
-    else:
-        normal = max(0, balance_of(user) - welcome_before - enterprise_before)
-    expired = 0
-    for balance_key, expiry_key in (
-        ("welcome_balance", "welcome_expires_at"),
-        ("enterprise_bonus_balance", "enterprise_bonus_expires_at"),
-    ):
-        remaining = int(user.get(balance_key, 0) or 0)
-        exp = user.get(expiry_key)
-        if remaining <= 0 or not exp:
-            continue
+    state = wallet_components(user, now)
+    old_total = state["total"]
+    normal = state["normal"]
+    welcome = state["welcome"]
+    enterprise = state["enterprise"]
+    def due(expiry: object) -> bool:
+        if not expiry:
+            return False
         try:
-            exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            expires = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
         except (ValueError, TypeError):
-            continue
-        if now >= exp_dt:
-            user[balance_key] = 0
-            expired += remaining
-    if expired:
-        user["normal_balance"] = normal
-        user["balance"] = normal + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
+            return False
+        return now >= expires
+
+    welcome_expired = bool(welcome and due(user.get("welcome_expires_at")))
+    enterprise_expired = bool(enterprise and due(user.get("enterprise_bonus_expires_at")))
+    expired = (welcome if welcome_expired else 0) + (enterprise if enterprise_expired else 0)
+    if not expired:
+        return 0
+
+    user["normal_balance"] = normal
+    user["welcome_balance"] = 0 if welcome_expired else welcome
+    user["enterprise_bonus_balance"] = 0 if enterprise_expired else enterprise
+    user["balance"] = max(0, old_total - expired)
     return expired
 
 
-def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -> int:
+def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None,
+                                origin: str = "eligible_spend") -> int:
     """Concede 15.000 FCFA una sola vez cuando se agota el primer tramo
     promocional y el plan Empresarial está vigente."""
     if (not user.get("welcome_granted") or int(user.get("welcome_balance", 0) or 0) > 0
-            or user.get("enterprise_bonus_granted") or user.get("plan") != "empresarial"):
+            or user.get("enterprise_bonus_granted")
+            or int(user.get("enterprise_bonus_balance", 0) or 0) > 0
+            or user.get("plan") != "empresarial"):
         return 0
     welcome_expiry = user.get("welcome_expires_at")
     if not welcome_expiry:
@@ -128,14 +235,22 @@ def maybe_grant_enterprise_bonus(user: dict, ledger: list[dict] | None = None) -
     if plan_end <= now:
         return 0
     amount = 15000
+    balance_before = int(user.get("balance", 0) or 0)
     user["balance"] = int(user.get("balance", 0) or 0) + amount
     user["enterprise_bonus_balance"] = amount
-    user["enterprise_bonus_expires_at"] = (now + timedelta(days=30)).isoformat()
+    expires_at = (now + timedelta(days=30)).isoformat()
+    user["enterprise_bonus_expires_at"] = expires_at
     user["enterprise_bonus_granted"] = 1
     if ledger is not None:
         ledger.append({"user_id": user.get("id"), "amount": amount,
                        "concept": "Bonificación adicional Empresarial (15.000 FCFA; caduca en 30 días)",
-                       "balance_after": user["balance"], "ts": now.isoformat(), "confirmed": True})
+                       "balance_before": balance_before, "balance_after": user["balance"],
+                       "normal_after": int(user.get("normal_balance", 0) or 0),
+                       "welcome_after": int(user.get("welcome_balance", 0) or 0),
+                       "enterprise_after": amount, "expires_at": expires_at,
+                       "origin": origin, "operation_id": f"enterprise-bonus:{user.get('id')}",
+                       "kind": "bonificacion_empresarial", "ts": now.isoformat(),
+                       "confirmed": True})
     return amount
 
 
@@ -152,17 +267,13 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
     amount = int(amount)
     if amount <= 0:
         return {"ok": False, "reason": "Importe no válido."}
-    operation_allowed = operation_type in catalog.PROMO_ELIGIBLE_OPERATIONS
+    operation_allowed = bool(operation_type) and operation_type in catalog.PROMO_ELIGIBLE_OPERATIONS
     use_promo = bool(promo_eligible and operation_allowed)
-    welcome = welcome_remaining(user) if use_promo else 0
+    before = wallet_components(user)
+    welcome = before["welcome_available"] if use_promo else 0
     enterprise = (enterprise_bonus_remaining(user)
                   if use_promo and operation_type != "subscription_monthly" else 0)
-    total_normal = int(user.get("normal_balance", 0) or 0)
-    if total_normal < 0:
-        total_normal = 0
-    if "normal_balance" not in user:
-        promo_now = welcome_remaining(user) + enterprise_bonus_remaining(user)
-        total_normal = max(0, balance_of(user) - promo_now)
+    total_normal = before["normal"]
     available = total_normal + (welcome + enterprise if use_promo else 0)
     if available < amount:
         promo_held = welcome_remaining(user) + enterprise_bonus_remaining(user)
@@ -196,7 +307,9 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
     if normal_after < 0:
         return {"ok": False, "reason": "Saldo insufisible para completar la operación."}
     user["normal_balance"] = normal_after
-    user["balance"] = normal_after + int(user.get("welcome_balance", 0) or 0) + int(user.get("enterprise_bonus_balance", 0) or 0)
+    user["welcome_balance"] = before["welcome"] - welcome_used
+    user["enterprise_bonus_balance"] = before["enterprise"] - enterprise_used
+    user["balance"] = normal_after + user["welcome_balance"] + user["enterprise_bonus_balance"]
     now = datetime.now(timezone.utc)
     breakdown = {
         "normal": normal_used,
@@ -209,34 +322,11 @@ def charge(user: dict, amount: int, concept: str, ledger: list[dict],
              "enterprise_after": int(user.get("enterprise_bonus_balance", 0) or 0),
              "breakdown": breakdown, "ts": now.isoformat(), "confirmed": True}
     ledger.append(entry)
-    bonus = maybe_grant_enterprise_bonus(user, ledger) if use_promo else 0
+    bonus = maybe_grant_enterprise_bonus(user, ledger, operation_type) if use_promo else 0
     return {"ok": True, "balance": user["balance"], "entry": entry,
             "welcome_balance": int(user.get("welcome_balance", 0) or 0),
             "enterprise_bonus_balance": int(user.get("enterprise_bonus_balance", 0) or 0),
             "enterprise_bonus_granted": bonus}
-
-
-def persist_enterprise_bonus_ledger(conn, user: dict, ledger: list[dict], operation_id: str) -> int:
-    """Persiste en la misma transacción el bono Empresarial añadido al ledger."""
-    saved = 0
-    for entry in ledger:
-        if int(entry.get("amount", 0) or 0) <= 0 or "Bonificación adicional Empresarial" not in str(entry.get("concept", "")):
-            continue
-        bonus_operation = f"{operation_id}:bono_empresarial"
-        if conn.execute("SELECT id FROM transactions WHERE operation_id = ?", (bonus_operation,)).fetchone():
-            continue
-        conn.execute(
-            "INSERT INTO transactions (user_id, amount, concept, balance_after, normal_after, "
-            "welcome_after, enterprise_after, operation_id, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (user.get("id"), int(entry["amount"]), entry["concept"],
-             int(entry.get("balance_after", user.get("balance", 0)) or 0),
-             int(user.get("normal_balance", 0) or 0),
-             int(user.get("welcome_balance", 0) or 0),
-             int(user.get("enterprise_bonus_balance", 0) or 0),
-             bonus_operation, "bonificacion_empresarial",
-             entry.get("ts") or datetime.now(timezone.utc).isoformat()))
-        saved += 1
-    return saved
 
 
 def credit(user: dict, amount: int, concept: str, ledger: list[dict]) -> dict:
@@ -291,7 +381,8 @@ def subscribe(user: dict, plan_key: str, period: str, ledger: list[dict],
     user["plan"] = plan_key
     user["plan_period"] = period
     user["plan_expires"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
-    bonus = maybe_grant_enterprise_bonus(user, ledger)
+    bonus = sum(int(entry["amount"]) for entry in ledger
+                if entry.get("kind") == "bonificacion_empresarial")
     return {"ok": True, "plan": plan["name"], "price": price, "expires": user["plan_expires"],
             "balance": user["balance"], "enterprise_bonus_granted": bonus}
 

@@ -1,6 +1,7 @@
 """Tests de ViMarket: motores (NLP, matching, oportunidades, monetización) y API completa."""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["VIMARKET_DB"] = "/tmp/vimarket_test.db"
@@ -1060,19 +1061,88 @@ def test_posthog_privacidad_props():
 
 
 def test_limpieza_huerfanos():
-    """Un archivo de imagen sin publicacion que lo referencie se elimina."""
+    """Solo borra objetos antiguos sin referencias y respeta las cargas recientes."""
     import run as run_mod
     from app import storage
     uploads = storage.UPLOADS_DIR
     os.makedirs(uploads, exist_ok=True)
     hu = os.path.join(uploads, "huerfano_test_abc.jpg")
+    referenced = os.path.join(uploads, "referenced_test_abc.jpg")
+    recent = os.path.join(uploads, "recent_test_abc.jpg")
     with open(hu, "wb") as f:
         f.write(b"\xff\xd8\xff" + b"0" * 32)
+    with open(referenced, "wb") as f:
+        f.write(b"\xff\xd8\xff" + b"0" * 32)
+    with open(recent, "wb") as f:
+        f.write(b"\xff\xd8\xff" + b"0" * 32)
+    old_time = time.time() - 25 * 60 * 60
+    os.utime(hu, (old_time, old_time))
+    os.utime(referenced, (old_time, old_time))
+    owner = db.query_one("SELECT id FROM users ORDER BY id LIMIT 1")["id"]
+    listing_id = db.execute(
+        "INSERT INTO listings (owner_id, module, category, listing_type, title, photos, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (owner, "compra_venta", "Hogar", "venta", "Imagen referenciada",
+         '["/static/uploads/referenced_test_abc.jpg"]', db.now_iso()))
     res = run_mod._run_job("limpieza_huerfanos_test", run_mod.orphan_cleanup_cycle)
     assert res["huerfanos_eliminados"] >= 1
     assert not os.path.exists(hu)
+    assert os.path.exists(referenced)
+    assert os.path.exists(recent)
     job = db.query_one("SELECT * FROM job_runs WHERE job_name = 'limpieza_huerfanos_test' ORDER BY id DESC")
     assert job and job["ok"] == 1
+    db.execute("DELETE FROM listings WHERE id = ?", (listing_id,))
+    os.remove(referenced)
+    os.remove(recent)
+
+
+def test_storage_resuelve_claves_completas_de_r2():
+    from app import storage
+    old_backend = os.environ.get("VIMARKET_STORAGE")
+    os.environ["VIMARKET_STORAGE"] = "r2"
+    try:
+        assert storage.key_from_reference(
+            "https://cdn.example.test/uploads/photo-1.webp") == "uploads/photo-1.webp"
+        assert storage.key_from_reference(
+            "/api/files/uploads/nested/photo-2.webp") == "uploads/nested/photo-2.webp"
+        assert storage.key_from_reference("/static/uploads/photo-3.webp") == "uploads/photo-3.webp"
+        assert storage.key_from_reference("/unknown/photo-4.webp") is None
+    finally:
+        if old_backend is None:
+            os.environ.pop("VIMARKET_STORAGE", None)
+        else:
+            os.environ["VIMARKET_STORAGE"] = old_backend
+
+
+def test_storage_r2_borra_solo_clave_completa(monkeypatch):
+    from app import storage
+
+    class FakeR2:
+        def __init__(self):
+            self.checked = None
+            self.deleted = None
+
+        def head_object(self, **kwargs):
+            self.checked = kwargs["Key"]
+
+        def delete_object(self, **kwargs):
+            self.deleted = kwargs["Key"]
+
+    fake = FakeR2()
+    monkeypatch.setenv("VIMARKET_STORAGE", "r2")
+    monkeypatch.setenv("VIMARKET_R2_ENDPOINT", "https://r2.example.test")
+    monkeypatch.setenv("VIMARKET_R2_BUCKET", "vimarket-test")
+    monkeypatch.setenv("VIMARKET_R2_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("VIMARKET_R2_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setattr(storage, "_client", lambda: fake)
+    assert storage.delete_object("uploads/name.webp") is True
+    assert fake.checked == fake.deleted == "uploads/name.webp"
+    try:
+        storage.delete_object("name.webp")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("R2 must reject keys outside uploads/")
 
 
 def test_health_diagnostico_integraciones():

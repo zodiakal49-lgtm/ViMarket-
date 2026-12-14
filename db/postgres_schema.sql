@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS users (
     welcome_expires_at TEXT,
     welcome_granted INTEGER DEFAULT 0,
     welcome_accepted INTEGER DEFAULT 0,
+    welcome_offer_limit_type TEXT,
+    welcome_offer_expires_at TEXT,
     enterprise_bonus_balance INTEGER DEFAULT 0,
     enterprise_bonus_expires_at TEXT,
     enterprise_bonus_granted INTEGER DEFAULT 0,
@@ -262,12 +264,20 @@ CREATE TABLE IF NOT EXISTS transactions (
     welcome_after INTEGER,
     enterprise_after INTEGER,
     operation_id TEXT,
+    request_fingerprint TEXT,
     kind TEXT DEFAULT 'movimiento',
+    balance_before INTEGER,
+    expires_at TEXT,
+    origin TEXT,
     confirmed     INTEGER DEFAULT 1,
     ts            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, ts DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_operation_id ON transactions(operation_id) WHERE operation_id IS NOT NULL;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS balance_before INTEGER;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS expires_at TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS origin TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS request_fingerprint TEXT;
 
 CREATE TABLE IF NOT EXISTS promotions (
     id         BIGSERIAL PRIMARY KEY,
@@ -308,6 +318,12 @@ CREATE TABLE IF NOT EXISTS sponsored (
     status     TEXT DEFAULT 'activa'
 );
 CREATE INDEX IF NOT EXISTS idx_sponsored_position ON sponsored(position, status);
+CREATE TABLE IF NOT EXISTS sponsored_slot_locks (
+    position TEXT PRIMARY KEY
+);
+INSERT INTO sponsored_slot_locks (position)
+VALUES ('q1_p1'), ('q1_p2'), ('q2_p1'), ('q2_p2')
+ON CONFLICT (position) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS campaigns (
     id            BIGSERIAL PRIMARY KEY,

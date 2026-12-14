@@ -114,17 +114,18 @@ def require_admin(request: Request) -> dict:
 
 
 def _public_user(u: dict) -> dict:
+    wallet = monetization.wallet_components(u)
     return {
         "id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"],
         "phone_verified": bool(u["phone_verified"]), "user_type": u["user_type"],
         "city": u["city"], "plan": u["plan"], "plan_period": u["plan_period"],
-        "plan_expires": u["plan_expires"], "balance": u["balance"],
-        "normal_balance": int(u.get("normal_balance", 0) or 0),
-        "welcome_balance": monetization.welcome_remaining(u),
+        "plan_expires": u["plan_expires"], "balance": wallet["total"],
+        "normal_balance": wallet["normal"],
+        "welcome_balance": wallet["welcome_available"],
         "welcome_expires_at": u.get("welcome_expires_at"),
         "welcome_granted": bool(u.get("welcome_granted")),
         "welcome_accepted": bool(u.get("welcome_accepted")),
-        "enterprise_bonus_balance": monetization.enterprise_bonus_remaining(u),
+        "enterprise_bonus_balance": wallet["enterprise_available"],
         "enterprise_bonus_expires_at": u.get("enterprise_bonus_expires_at"),
         "enterprise_bonus_granted": bool(u.get("enterprise_bonus_granted")),
         "consent_opportunities": bool(u["consent_opportunities"]),
@@ -795,6 +796,48 @@ def required_specs_missing(data) -> list[str]:
     return [catalog.SPEC_LABELS.get(f, f) for f in missing]
 
 
+def no_shop_limit_error(user: dict, limit_type: str, message: str, conn=None) -> HTTPException:
+    """Create a short-lived, backend-verified offer only for eligible accounts."""
+    if conn is not None:
+        shops = conn.execute(
+            "SELECT COUNT(*) AS c FROM shops WHERE owner_id = ?", (user["id"],)).fetchone()["c"]
+        prior_grant = conn.execute(
+            "SELECT id FROM transactions WHERE user_id = ? AND "
+            "(kind = 'bonificacion_inicial' OR operation_id = ?)",
+            (user["id"], f"welcome:{user['id']}")).fetchone()
+    else:
+        shops = db.query_one(
+            "SELECT COUNT(*) AS c FROM shops WHERE owner_id = ?", (user["id"],))["c"]
+        prior_grant = db.query_one(
+            "SELECT id FROM transactions WHERE user_id = ? AND "
+            "(kind = 'bonificacion_inicial' OR operation_id = ?)",
+            (user["id"], f"welcome:{user['id']}"))
+    eligible = not shops and not user.get("welcome_granted") and not prior_grant
+    promotion = None
+    if eligible:
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        execute = conn.execute if conn is not None else db.execute
+        execute(
+            "UPDATE users SET welcome_offer_limit_type = ?, welcome_offer_expires_at = ? WHERE id = ?",
+            (limit_type, expires_at, user["id"]))
+        if conn is not None:
+            previous_offer = conn.execute(
+                "SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
+                (user["id"],)).fetchone()
+            if not previous_offer:
+                log_event(user["id"], "welcome_eligibility", "wallet", user["id"],
+                          meta={"limit_type": limit_type, "source": "listing_limit"}, conn=conn)
+        promotion = {
+            "eligible": True, "amount": catalog.WELCOME_BALANCE,
+            "expires_days": catalog.WELCOME_BALANCE_DAYS,
+            "usage": "Solo para suscripciones mensuales y herramientas autorizadas de ViMarket; no retirable ni transferible.",
+        }
+    return HTTPException(400, detail={
+        "code": "NO_SHOP_LIMIT", "limit_type": limit_type,
+        "message": message, "promotion": promotion,
+    })
+
+
 def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     """Crea una publicación aplicando TODAS las validaciones del catálogo.
     Reutilizable por el endpoint público y por las automatizaciones.
@@ -817,41 +860,6 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
     if missing_specs:
         raise HTTPException(400, "Faltan datos obligatorios de la ficha: " + ", ".join(missing_specs) + ".")
     en_tienda = _resolve_listing_modality(u, data)
-    ph = plans.check_photos(u, len(getattr(data, "photos", [])), en_tienda)
-    if not ph["allowed"]:
-        if not en_tienda:
-            if not db.query_one("SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
-                                (u["id"],)):
-                log_event(u["id"], "welcome_eligibility", "wallet", u["id"],
-                          meta={"limit_type": ph["limit_type"], "source": "listing_photos"})
-            raise HTTPException(400, detail={
-                "code": "NO_SHOP_LIMIT",
-                "limit_type": ph["limit_type"],
-                "message": ph["reason"],
-                "promotion": {"amount": catalog.WELCOME_BALANCE,
-                              "expires_days": catalog.WELCOME_BALANCE_DAYS},
-            })
-        raise HTTPException(400, ph["reason"])
-    active = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
-                          (u["id"],))["c"]
-    week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
-    week_new = db.query_one("SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
-                            (u["id"], week_start))["c"]
-    limit_check = plans.check_listing_creation(u, active, week_new, en_tienda)
-    if not limit_check["allowed"]:
-        if not en_tienda:
-            if not db.query_one("SELECT id FROM events WHERE user_id = ? AND event_type = 'welcome_eligibility' LIMIT 1",
-                                (u["id"],)):
-                log_event(u["id"], "welcome_eligibility", "wallet", u["id"],
-                          meta={"limit_type": limit_check["limit_type"], "source": "listing_quota"})
-            raise HTTPException(400, detail={
-                "code": "NO_SHOP_LIMIT",
-                "limit_type": limit_check["limit_type"],
-                "message": " ".join(limit_check["reasons"]),
-                "promotion": {"amount": catalog.WELCOME_BALANCE,
-                              "expires_days": catalog.WELCOME_BALANCE_DAYS},
-            })
-        raise HTTPException(400, " ".join(limit_check["reasons"]))
     if data.module == "vehiculos":
         is_part = nlp.contains_parts_word(data.title + " " + data.description + " " + " ".join(data.tags))
     else:
@@ -868,14 +876,41 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
                      jd(getattr(data, "tags", [])), jd(getattr(data, "attributes", {})),
                      getattr(data, "brand", None), getattr(data, "model", None), getattr(data, "condition", None),
                      int(is_part), int(complete_vehicle), expires_at, db.now_iso())
-    if publish_event:
-        # Outbox atómico: publicación + evento `publish` en la misma transacción
-        with db.atomic() as conn:
-            cur = conn.execute(insert_sql, insert_params)
-            lid = getattr(cur, "lastrowid", 0) or 0
-            log_event(u["id"], "publish", "listing", lid, data.module, data.category, conn=conn)
-    else:
-        lid = db.execute(insert_sql, insert_params)
+    limit_error = None
+    with db.atomic() as conn:
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        row = conn.execute("SELECT * FROM users WHERE id = ?" + suffix, (u["id"],)).fetchone()
+        if not row:
+            raise HTTPException(404, "Usuario no encontrado.")
+        fresh_user = dict(row)
+        active = conn.execute(
+            "SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND status = 'activa'",
+            (u["id"],)).fetchone()["c"]
+        week_start = plans.week_window_start().astimezone(timezone.utc).isoformat()
+        week_new = conn.execute(
+            "SELECT COUNT(*) AS c FROM listings WHERE owner_id = ? AND created_at >= ?",
+            (u["id"], week_start)).fetchone()["c"]
+        ph = plans.check_photos(fresh_user, len(getattr(data, "photos", [])), en_tienda)
+        if not ph["allowed"]:
+            limit_error = (no_shop_limit_error(
+                fresh_user, ph["limit_type"], ph["reason"], conn)
+                if not en_tienda else HTTPException(400, ph["reason"]))
+        else:
+            limit_check = plans.check_listing_creation(
+                fresh_user, active, week_new, en_tienda)
+            if not limit_check["allowed"]:
+                limit_error = (no_shop_limit_error(
+                    fresh_user, limit_check["limit_type"],
+                    " ".join(limit_check["reasons"]), conn)
+                    if not en_tienda else HTTPException(400, " ".join(limit_check["reasons"])))
+            else:
+                cur = conn.execute(insert_sql, insert_params)
+                lid = getattr(cur, "lastrowid", 0) or 0
+                if publish_event:
+                    log_event(u["id"], "publish", "listing", lid,
+                              data.module, data.category, conn=conn)
+    if limit_error:
+        raise limit_error
     return {"id": lid, "plan": limit_check["plan"]}
 
 
@@ -1243,14 +1278,23 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
         user_mut = dict(u)
         listing_mut = dict(l)
         from .engine import monetization
-        op = f"promotion:{u['id']}:{listing_id}:{db.now_iso()[:13]}"
+        try:
+            op, fingerprint = monetization.operation_identity(
+                u["id"], "publication_promotion", request.headers.get("Idempotency-Key"),
+                {"listing_id": listing_id, "action": action})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         with db.atomic() as conn:
             existing = conn.execute("SELECT * FROM transactions WHERE operation_id = ?", (op,)).fetchone()
             if existing:
-                return {"ok": True, "already_applied": True, "balance": existing["balance_after"]}
+                result = monetization.idempotent_result(existing, fingerprint)
+                if result.get("conflict"):
+                    raise HTTPException(409, result["reason"])
+                return result
             row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
             listing_row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
             user_mut = dict(row)
+            monetization.prepare_enterprise_bonus(conn, user_mut)
             listing_mut = dict(listing_row)
             ledger = []
             res = monetization.contract_promotion(user_mut, listing_mut, ledger, week_promos)
@@ -1269,16 +1313,16 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
             conn.execute(
                 "INSERT INTO promotions (user_id, listing_id, price, starts, ends, kind) VALUES (?,?,?,?,?,'pagada')",
                 (u["id"], listing_id, res["price"], db.now_iso(), res["promoted_until"]))
+            tx_state = monetization.transaction_wallet_state(user_mut, ledger)
             conn.execute(
                 "INSERT INTO transactions (user_id, amount, concept, balance_after, "
-                "normal_after, welcome_after, enterprise_after, operation_id, kind, ts) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "normal_after, welcome_after, enterprise_after, operation_id, "
+                "request_fingerprint, kind, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (u["id"], -res["price"], f"Promoción publicación #{listing_id} ({res['days']} días)",
-                 user_mut["balance"], user_mut.get("normal_balance", 0),
-                 user_mut.get("welcome_balance", 0),
-                 user_mut.get("enterprise_bonus_balance", 0),
-                 op, "publication_promotion", db.now_iso()))
-            monetization.persist_enterprise_bonus_ledger(conn, user_mut, ledger, op)
+                 tx_state["balance"], tx_state["normal"], tx_state["welcome"],
+                 tx_state["enterprise"],
+                 op, fingerprint, "publication_promotion", db.now_iso()))
+            monetization.persist_enterprise_bonus(conn, u["id"], ledger)
         log_event(u["id"], "click", "promotion", listing_id, l["module"], l["category"], {"price": res["price"]})
         return res
     if action == "editar":
