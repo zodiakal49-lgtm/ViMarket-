@@ -12,7 +12,7 @@ async function api(path, opts = {}) {
 }
 
 function fmt(n) { return n == null ? '—' : Number(n).toLocaleString('es-GQ') + ' FCFA'; }
-function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function err(e) { alert(typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail || e.message)); }
 
 async function init() {
@@ -770,10 +770,13 @@ async function viewChat() {
   const r = await api('/api/chat/conversations');
   v.innerHTML = `<h1>Mis conversaciones</h1>
    <div class="grid" style="grid-template-columns:1fr 2fr">
-    <div class="panel">${r.results.map(c => `<div style="padding:8px 0;border-bottom:1px solid #eef2f4;cursor:pointer" onclick="openConv(${c.id},'${esc(c.with_name)}')">
-      <b>${esc(c.with_name)}</b><br><span class="muted">${c.listing_title ? 're: ' + esc(c.listing_title) : ''}<br>${esc(c.last_message || '')}</span></div>`).join('') || '<p class="muted">Sin conversaciones. Contacta a un vendedor desde una publicación.</p>'}</div>
+    <div class="panel">${r.results.map(c => `<button type="button" class="conversation-entry" data-conversation-id="${Number(c.id)}" data-conversation-name="${esc(c.with_name)}">
+      <b>${esc(c.with_name)}</b><br><span class="muted">${c.listing_title ? 're: ' + esc(c.listing_title) : ''}<br>${esc(c.last_message || '')}</span></button>`).join('') || '<p class="muted">Sin conversaciones. Contacta a un vendedor desde una publicación.</p>'}</div>
     <div class="panel" id="convPanel"><p class="muted">Selecciona una conversación.</p></div>
    </div>`;
+  v.querySelectorAll('[data-conversation-id]').forEach(entry => entry.addEventListener('click', () => {
+    openConv(Number(entry.dataset.conversationId), entry.dataset.conversationName || '');
+  }));
 }
 
 async function openConv(id, name) {

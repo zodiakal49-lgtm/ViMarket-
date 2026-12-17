@@ -1172,7 +1172,22 @@ def get_listing(listing_id: int, request: Request):
     if not l:
         raise HTTPException(404, "Publicación no encontrada.")
     u = current_user(request)
-    if not u or u["id"] != l["owner_id"]:
+    is_owner = bool(u and u["id"] == l["owner_id"])
+    is_admin = bool(u and u.get("is_admin"))
+    if not is_owner and not is_admin:
+        # No revelar publicaciones pausadas, eliminadas, vendidas o caducadas.
+        if l.get("status") != "activa" or bool(l.get("sold")):
+            raise HTTPException(404, "Publicación no encontrada.")
+        expires_at = l.get("expires_at")
+        if expires_at:
+            try:
+                expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                if expiry <= datetime.now(timezone.utc):
+                    raise HTTPException(404, "Publicación no encontrada.")
+            except (TypeError, ValueError):
+                raise HTTPException(404, "Publicación no encontrada.")
         db.execute("UPDATE listings SET views = views + 1 WHERE id = ?", (listing_id,))
         log_event(u["id"] if u else None, "view", "listing", listing_id, l["module"], l["category"],
                   {"seller_id": l["owner_id"]})
@@ -2263,7 +2278,26 @@ def call_check(data: CallCheckIn, request: Request):
     listing = db.query_one("SELECT * FROM listings WHERE id = ?", (data.listing_id,))
     if not need or not listing:
         raise HTTPException(404, "Necesidad o publicación no encontrada.")
+    # Una llamada solo puede solicitarla el propietario de la necesidad confirmada.
+    if need["owner_id"] != u["id"]:
+        raise HTTPException(404, "Necesidad o publicación no encontrada.")
+    if need.get("status") != "activa" or need.get("demand_state") != "confirmada":
+        return {"eligible": False, "reasons": ["La necesidad debe estar activa y confirmada."], "phone": None}
+    if listing.get("status") != "activa" or bool(listing.get("sold")):
+        return {"eligible": False, "reasons": ["La publicación no está disponible."], "phone": None}
+    expires_at = listing.get("expires_at")
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= datetime.now(timezone.utc):
+                return {"eligible": False, "reasons": ["La publicación ha caducado."], "phone": None}
+        except (TypeError, ValueError):
+            return {"eligible": False, "reasons": ["No se pudo validar la caducidad de la publicación."], "phone": None}
     seller = db.query_one("SELECT * FROM users WHERE id = ?", (listing["owner_id"],))
+    if not seller:
+        raise HTTPException(404, "Vendedor no encontrado.")
     eligibility = matching.call_eligibility(need_dict(need), listing_dict(listing), bool(seller["phone_verified"]))
     if not eligibility["eligible"]:
         return {"eligible": False, **eligibility, "phone": None}
