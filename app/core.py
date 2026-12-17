@@ -3,6 +3,7 @@ inteligente, Buscar con IA con cuotas, necesidades de compra y llamadas elegible
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import secrets
@@ -455,6 +456,24 @@ async def upload_photo(request: Request, file: UploadFile = File(...)):
         raise HTTPException(413, "Imagen demasiado grande (máximo 5 MB).")
     if not valid_image_magic(data, file.content_type or ""):
         raise HTTPException(400, "El contenido del archivo no es una imagen válida.")
+    # Verificación real del contenedor y sus dimensiones antes del OCR.
+    # Evita archivos truncados, formatos disfrazados y bombas de descompresión.
+    try:
+        from PIL import Image, UnidentifiedImageError
+        with Image.open(io.BytesIO(data)) as image:
+            expected_format = {
+                "image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"
+            }[file.content_type]
+            if image.format != expected_format:
+                raise HTTPException(400, "El formato interno de la imagen no coincide con el archivo enviado.")
+            width, height = image.size
+            if width < 1 or height < 1 or width > 12000 or height > 12000 or width * height > 40000000:
+                raise HTTPException(413, "Las dimensiones de la imagen son demasiado grandes (máximo 40 megapíxeles y 12.000 px por lado).")
+            image.verify()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, "La imagen está dañada o no se puede procesar. Prueba con otra fotografía.") from exc
     # OCR de teléfonos ANTES de guardar: lo bloqueado no se persiste.
     from .engine import image_moderation as ocr_mod
     mod = ocr_mod.analyze(data)
