@@ -301,8 +301,12 @@ def _validate_owned_photo_urls(user_id: int, photos: list[str]) -> None:
                 key = None
         elif path.startswith("/api/files/uploads/"):
             key = "uploads/" + path[len("/api/files/uploads/"):]
-        elif "/uploads/" in path:
-            key = "uploads/" + path.split("/uploads/", 1)[1]
+        elif parsed.scheme == "https" and parsed.netloc:
+            public_base = os.environ.get("VIMARKET_R2_PUBLIC_BASE", "").rstrip("/")
+            expected = urlsplit(public_base) if public_base else None
+            prefix = (expected.path.rstrip("/") + "/uploads/") if expected else ""
+            if expected and parsed.netloc == expected.netloc and parsed.scheme == expected.scheme and path.startswith(prefix):
+                key = "uploads/" + path[len(prefix):]
         if not key or key in ("", ".", "..") or ".." in key.split("/"):
             raise HTTPException(400, "La fotografía no pertenece al almacenamiento de ViMarket.")
         owned = db.query_one(
