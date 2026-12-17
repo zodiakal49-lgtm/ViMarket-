@@ -626,6 +626,10 @@ def test_verificacion_telefono_codigos_temporales():
     code = r["demo_code"]
     wrong = client.post("/api/auth/verify-phone", json={"code": "000000"}, headers=h)
     assert wrong.status_code == 400
+    uid_attempt = db.query_one("SELECT id FROM users WHERE email = 'verif@x.gq'")["id"]
+    attempt_row = db.query_one(
+        "SELECT attempts FROM phone_codes WHERE user_id = ? ORDER BY id DESC", (uid_attempt,))
+    assert attempt_row["attempts"] == 1
     ok = client.post("/api/auth/verify-phone", json={"code": code}, headers=h)
     assert ok.json()["phone_verified"] is True
     reused = client.post("/api/auth/verify-phone", json={"code": code}, headers=h)
@@ -669,7 +673,9 @@ def test_pagos_manual_admin_y_seguridad():
     r2 = client.post("/api/payments/request", json={"kind": "saldo", "amount": 5000, "method": "banco"}, headers=h_user)
     pid2 = r2.json()["payment_id"]
     rej = client.post("/api/admin/payments/%d/reject" % pid2, headers=ha)
-    assert rej.json()["status"] == "rechazado"
+    assert rej.status_code == 200 and rej.json()["status"] == "rechazado"
+    rej_again = client.post("/api/admin/payments/%d/reject" % pid2, headers=ha)
+    assert rej_again.status_code == 400
     bad_method = client.post("/api/payments/request", json={"kind": "saldo", "amount": 5000, "method": "paypal"}, headers=h_user)
     assert bad_method.status_code == 400
 

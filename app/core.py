@@ -752,22 +752,40 @@ def send_phone_code(request: Request):
 @app.post("/api/auth/verify-phone")
 def verify_phone(data: VerifyPhone, request: Request):
     u = require_user(request)
-    rec = db.query_one(
-        "SELECT * FROM phone_codes WHERE user_id = ? ORDER BY id DESC", (u["id"],))
-    if not rec:
-        raise HTTPException(400, "No hay ningún código activo. Solicita uno nuevo.")
-    if rec["used"]:
-        raise HTTPException(400, "Ese código ya se ha utilizado. Solicita uno nuevo.")
-    if datetime.fromisoformat(rec["expires_at"]) < datetime.now(timezone.utc):
-        raise HTTPException(400, "El código ha caducado. Solicita uno nuevo.")
-    if rec["attempts"] >= 5:
-        raise HTTPException(429, "Demasiados intentos. Solicita un código nuevo.")
-    db.execute("UPDATE phone_codes SET attempts = attempts + 1 WHERE id = ?", (rec["id"],))
-    if not secrets.compare_digest(str(data.code).strip(), str(rec["code"])):
-        raise HTTPException(400, "Código de verificación incorrecto.")
-    db.execute("UPDATE phone_codes SET used = 1 WHERE id = ?", (rec["id"],))
-    db.execute("UPDATE users SET phone_verified = 1 WHERE id = ?", (u["id"],))
-    return {"ok": True, "phone_verified": True}
+    error = None
+    verified = False
+    with db.atomic() as conn:
+        rec = conn.execute(
+            "SELECT * FROM phone_codes WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (u["id"],)).fetchone()
+        if not rec:
+            error = (400, "No hay ningún código activo. Solicita uno nuevo.")
+        elif rec["used"]:
+            error = (400, "Ese código ya se ha utilizado. Solicita uno nuevo.")
+        elif datetime.fromisoformat(rec["expires_at"]) < datetime.now(timezone.utc):
+            error = (400, "El código ha caducado. Solicita uno nuevo.")
+        elif rec["attempts"] >= 5:
+            error = (429, "Demasiados intentos. Solicita un código nuevo.")
+        else:
+            changed = conn.execute(
+                "UPDATE phone_codes SET attempts = attempts + 1 WHERE id = ? AND used = 0 AND attempts < 5",
+                (rec["id"],))
+            if changed.rowcount != 1:
+                error = (429, "Demasiados intentos. Solicita un código nuevo.")
+            elif not secrets.compare_digest(str(data.code).strip(), str(rec["code"])):
+                error = (400, "Código de verificación incorrecto.")
+            else:
+                consumed = conn.execute(
+                    "UPDATE phone_codes SET used = 1 WHERE id = ? AND used = 0",
+                    (rec["id"],))
+                if consumed.rowcount != 1:
+                    error = (400, "Ese código ya se ha utilizado. Solicita uno nuevo.")
+                else:
+                    conn.execute("UPDATE users SET phone_verified = 1 WHERE id = ?", (u["id"],))
+                    verified = True
+    if error:
+        raise HTTPException(error[0], error[1])
+    return {"ok": True, "phone_verified": verified}
 
 
 @app.post("/api/auth/consent")

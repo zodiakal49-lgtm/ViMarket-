@@ -762,10 +762,12 @@ def admin_confirm_payment(payment_id: int, request: Request):
                 detail = {"ok": True, "status": "confirmado", "reference": pay["reference"],
                           "credited": int(pay["amount"]), "user_balance": user_mut["balance"]}
                 kind, amount, uid = "saldo", int(pay["amount"]), user_mut["id"]
-            conn.execute(
+            changed = conn.execute(
                 """UPDATE payment_requests SET status = 'confirmado', applied = 1, reviewed_by = ?,
-                       reviewed_at = ? WHERE id = ?""",
+                       reviewed_at = ? WHERE id = ? AND status = 'pendiente' AND applied = 0""",
                 (admin["id"], db.now_iso(), payment_id))
+            if changed.rowcount != 1:
+                raise HTTPException(409, "El pago ya fue procesado por otra operación.")
     except HTTPException:
         raise
     if kind == "suscripcion":
@@ -780,17 +782,23 @@ def admin_confirm_payment(payment_id: int, request: Request):
 @app.post("/api/admin/payments/{payment_id}/reject")
 def admin_reject_payment(payment_id: int, request: Request):
     admin = require_admin(request)
-    pay = db.query_one("SELECT * FROM payment_requests WHERE id = ?", (payment_id,))
-    if not pay:
-        raise HTTPException(404, "Pago no encontrado.")
-    if pay["status"] != "pendiente":
-        raise HTTPException(400, "Solo los pagos pendientes pueden rechazarse.")
-    db.execute(
-        "UPDATE payment_requests SET status = 'rechazado', reviewed_by = ?, reviewed_at = ? WHERE id = ?",
-        (admin["id"], db.now_iso(), payment_id))
-    notify(pay["user_id"], "pago", "Pago rechazado",
-           f"El pago {pay['reference']} no pudo verificarse. Contacta con soporte.")
-    return {"ok": True, "status": "rechazado", "reference": pay["reference"]}
+    with db.atomic() as conn:
+        pay = conn.execute(
+            "SELECT * FROM payment_requests WHERE id = ?", (payment_id,)).fetchone()
+        if not pay:
+            raise HTTPException(404, "Pago no encontrado.")
+        if pay["status"] != "pendiente" or pay["applied"]:
+            raise HTTPException(400, "Solo los pagos pendientes pueden rechazarse.")
+        changed = conn.execute(
+            """UPDATE payment_requests SET status = 'rechazado', reviewed_by = ?, reviewed_at = ?
+               WHERE id = ? AND status = 'pendiente' AND applied = 0""",
+            (admin["id"], db.now_iso(), payment_id))
+        if changed.rowcount != 1:
+            raise HTTPException(409, "El pago ya fue procesado por otra operación.")
+        user_id, reference = pay["user_id"], pay["reference"]
+    notify(user_id, "pago", "Pago rechazado",
+           f"El pago {reference} no pudo verificarse. Contacta con soporte.")
+    return {"ok": True, "status": "rechazado", "reference": reference}
 
 
 @app.get("/api/wallet")

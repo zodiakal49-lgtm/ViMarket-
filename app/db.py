@@ -773,9 +773,11 @@ def migrate_old_plans_once() -> bool:
                 "SELECT 1 FROM migrations WHERE name = ?", (MIGRATION_PLAN_CATALOG,)).fetchone()
             if already:
                 return False
-            conn.execute(
-                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+            inserted = conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?) ON CONFLICT(name) DO NOTHING",
                 (MIGRATION_PLAN_CATALOG, now_iso()))
+            if inserted.rowcount != 1:
+                return False
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'gratis' THEN 'sin_tienda'
                 WHEN 'basico' THEN 'basico'
@@ -804,9 +806,11 @@ def migrate_approved_plans_once() -> bool:
                 (MIGRATION_PLAN_CATALOG_APPROVED,)).fetchone()
             if already:
                 return False
-            conn.execute(
-                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+            inserted = conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?) ON CONFLICT(name) DO NOTHING",
                 (MIGRATION_PLAN_CATALOG_APPROVED, now_iso()))
+            if inserted.rowcount != 1:
+                return False
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'basica' THEN 'gratis'
                 WHEN 'empresarial' THEN 'business'
@@ -842,8 +846,11 @@ def migrate_current_plan_catalog_once() -> bool:
                                    (MIGRATION_CURRENT_PLAN_CATALOG,)).fetchone()
             if already:
                 return False
-            conn.execute("INSERT INTO migrations (name, applied_at) VALUES (?,?)",
-                         (MIGRATION_CURRENT_PLAN_CATALOG, now_iso()))
+            inserted = conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?) ON CONFLICT(name) DO NOTHING",
+                (MIGRATION_CURRENT_PLAN_CATALOG, now_iso()))
+            if inserted.rowcount != 1:
+                return False
             # v2 pudo haber convertido cuentas Premium a la clave Profesional.
             # Se conserva Premium cuando la última activación registrada dice
             # Premium; las demás cuentas Profesional pasan a Pro.
@@ -908,9 +915,11 @@ def migrate_approved_catalog_final_once() -> bool:
                 (MIGRATION_APPROVED_CATALOG_FINAL,)).fetchone()
             if already:
                 return False
-            conn.execute(
-                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+            inserted = conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?) ON CONFLICT(name) DO NOTHING",
                 (MIGRATION_APPROVED_CATALOG_FINAL, now_iso()))
+            if inserted.rowcount != 1:
+                return False
             conn.execute("""UPDATE users SET plan = CASE plan
                 WHEN 'gratis' THEN 'basica'
                 WHEN 'basico' THEN 'basica'
@@ -963,9 +972,11 @@ def migrate_opportunities_consent_once() -> bool:
                 (MIGRATION_OPPORTUNITIES_CONSENT,)).fetchone()
             if already:
                 return False
-            conn.execute(
-                "INSERT INTO migrations (name, applied_at) VALUES (?,?)",
+            inserted = conn.execute(
+                "INSERT INTO migrations (name, applied_at) VALUES (?,?) ON CONFLICT(name) DO NOTHING",
                 (MIGRATION_OPPORTUNITIES_CONSENT, now_iso()))
+            if inserted.rowcount != 1:
+                return False
             conn.execute("UPDATE users SET consent_opportunities = 0")
         return True
     except Exception as exc:
