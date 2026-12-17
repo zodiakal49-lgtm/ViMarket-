@@ -266,9 +266,15 @@ def test_api_privacidad_y_llamadas():
     h = _headers("priv@x.gq")
     r = client.get("/api/listings/5", headers=h)
     assert r.json()["seller"]["phone_hidden"] is True
-    r = client.post("/api/calls/check", json={"need_id": 1, "listing_id": 5}, headers=h)
-    j = r.json()
-    assert j["eligible"] is False or j["phone"]  # solo revela si cumple todas las condiciones
+    # Una necesidad ajena nunca puede utilizarse para revelar el teléfono.
+    owner_h = _headers("need_owner_priv@x.gq")
+    need = client.post("/api/needs", json={"module": "compra_venta", "title": "Busco teléfono",
+                       "budget_max": 200000, "city": "Bata", "any_category": True}, headers=owner_h).json()
+    r = client.post("/api/calls/check", json={"need_id": need["id"], "listing_id": 5}, headers=h)
+    assert r.status_code == 404
+    # Incluso el propietario debe confirmar la necesidad antes de poder llamar.
+    r = client.post("/api/calls/check", json={"need_id": need["id"], "listing_id": 5}, headers=owner_h)
+    assert r.status_code == 200 and r.json()["eligible"] is False and r.json()["phone"] is None
 
 
 def test_api_monetizacion_y_home():
