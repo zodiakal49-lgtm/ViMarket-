@@ -80,14 +80,31 @@ async function viewHome() {
   v.innerHTML = html;
 }
 
+function listingPhotos(l) {
+  const photos = Array.isArray(l.photos) ? l.photos : [];
+  return photos.map(p => typeof p === 'string' ? p : (p && (p.url || p.src)) || '').filter(Boolean);
+}
+function safePhotoURL(value) {
+  const url = String(value || '').trim();
+  if (url.startsWith('/static/uploads/') || url.startsWith('/api/files/')) return esc(url);
+  if (/^https:\/\//i.test(url)) return esc(url);
+  return '';
+}
+function photoFallback(module) {
+  return ({ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[module] || '📦');
+}
 function card(l, isAd = false) {
   const names = state.catalog.modules;
-  return `<div class="card" onclick="listingModal(${l.id})">
-    <div class="ph">${{ compra_venta: '🛒', viviendas_terrenos: '🏠', vehiculos: '🚗', servicios: '🛠️' }[l.module] || '📦'}</div>
+  const first = listingPhotos(l).map(safePhotoURL).find(Boolean);
+  const visual = first
+    ? `<img class="listing-thumb" src="${first}" alt="${esc(l.title)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph listing-thumb-fallback',textContent:'${photoFallback(l.module)}'}))">`
+    : `<div class="ph listing-thumb-fallback">${photoFallback(l.module)}</div>`;
+  return `<div class="card" onclick="listingModal(${Number(l.id)})">
+    <div class="listing-card-media">${visual}</div>
     <div class="body"><div class="title">${esc(l.title)}</div>
     ${isAd ? '<span class="tag ad">Publicidad</span>' : ''}${l.promoted ? '<span class="tag">Promocionada</span>' : ''}${l.hot_deal ? '<span class="tag hot">🔥 Precio competitivo</span>' : ''}
     <div class="price">${fmt(l.price)}${l.listing_type === 'alquiler' ? ' /mes' : ''}</div>
-    <div class="meta">${names[l.module]} · ${esc(l.city || '')}</div></div></div>`;
+    <div class="meta">${esc(names[l.module] || l.module)} · ${esc(l.city || '')}</div></div></div>`;
 }
 
 /* ---------- Módulos ---------- */
@@ -420,23 +437,56 @@ function modalityChanged() {
 
 const _uploadedPhotoURLs = [];
 
+async function optimizePhoto(file) {
+  if (!file.type.startsWith('image/')) throw new Error('El archivo seleccionado no es una imagen.');
+  if (!('createImageBitmap' in window) || !('toBlob' in HTMLCanvasElement.prototype)) return file;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 1400 * 1024 && file.type === 'image/webp') return file;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.86));
+    if (!blob || blob.size === 0 || blob.size >= file.size) return file;
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.webp', { type: 'image/webp', lastModified: Date.now() });
+  } catch {
+    return file;
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+  }
+}
 async function uploadPhotos(input) {
   if (!input.files || !input.files.length) return;
-  for (const f of input.files) {
-    const fd = new FormData();
-    fd.append('file', f);
+  const preview = $('#photosPreview');
+  for (const f of Array.from(input.files)) {
+    const status = document.createElement('div');
+    status.className = 'photo-upload-status';
+    status.textContent = 'Optimizando ' + f.name + '…';
+    preview.appendChild(status);
     try {
+      const optimized = await optimizePhoto(f);
+      status.textContent = 'Subiendo ' + f.name + '…';
+      const fd = new FormData();
+      fd.append('file', optimized, optimized.name || f.name);
       const r = await fetch('/api/uploads', { method: 'POST', headers: { Authorization: 'Bearer ' + state.token }, body: fd });
       if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || ('Error ' + r.status)); }
       const data = await r.json();
-      _uploadedPhotoURLs.push(data.url);
-      $('#photosPreview').innerHTML = 'Subidas: ' + _uploadedPhotoURLs.length + ' foto(s) ✓' +
-        (data.advertencia ? `<br><span class="muted">${esc(data.advertencia)}</span>` : '');
-    } catch (e) { alert('No se pudo subir ' + f.name + ': ' + e.message); }
+      if (!_uploadedPhotoURLs.includes(data.url)) _uploadedPhotoURLs.push(data.url);
+      status.className = 'photo-upload-status success';
+      status.textContent = 'Lista: ' + f.name + ' ✓';
+      if (data.advertencia) status.textContent += ' — ' + data.advertencia;
+    } catch (e) {
+      status.className = 'photo-upload-status error';
+      status.textContent = 'No se pudo subir ' + f.name + ': ' + e.message + ' (puedes volver a intentarlo).';
+    }
   }
   input.value = '';
 }
-
 async function publishCats() {
   const m = $('#f_module').value;
   $('#f_category').innerHTML = state.catalog.categories[m].map(c => `<option>${esc(c)}</option>`).join('');
@@ -497,12 +547,36 @@ async function submitListing() {
 }
 
 /* ---------- Detalle de publicación ---------- */
+let activeListingPhotos = [];
+function listingGalleryMove(index) {
+  const img = document.querySelector('#listingGalleryImage');
+  if (!img || !activeListingPhotos.length) return;
+  const next = (index + activeListingPhotos.length) % activeListingPhotos.length;
+  img.dataset.index = String(next);
+  img.src = activeListingPhotos[next];
+  const count = document.querySelector('#listingGalleryCount');
+  if (count) count.textContent = (next + 1) + ' / ' + activeListingPhotos.length;
+}
+function listingGalleryZoom(event) {
+  event.stopPropagation();
+  const img = event.currentTarget;
+  if (!img || !img.src) return;
+  openModal(`<div class="photo-lightbox"><img src="${esc(img.src)}" alt="Fotografía ampliada"></div>`);
+}
 async function listingModal(id) {
   try {
     const l = await api('/api/listings/' + id);
     const mine = state.user && state.user.id === l.owner_id;
+    activeListingPhotos = listingPhotos(l).map(safePhotoURL).filter(Boolean);
+    const gallery = activeListingPhotos.length
+      ? `<div class="listing-gallery">
+          <img id="listingGalleryImage" data-index="0" src="${activeListingPhotos[0]}" alt="${esc(l.title)}" onclick="listingGalleryZoom(event)" onerror="this.alt='No se pudo cargar esta fotografía';this.classList.add('image-load-error')">
+          ${activeListingPhotos.length > 1 ? `<div class="gallery-controls"><button type="button" class="btn2 sec" onclick="listingGalleryMove(Number(document.querySelector('#listingGalleryImage').dataset.index||0)-1)">Anterior</button><span id="listingGalleryCount">1 / ${activeListingPhotos.length}</span><button type="button" class="btn2 sec" onclick="listingGalleryMove(Number(document.querySelector('#listingGalleryImage').dataset.index||0)+1)">Siguiente</button></div>` : ''}
+        </div>`
+      : `<div class="listing-gallery-empty">${photoFallback(l.module)}<span>Esta publicación no tiene fotografías disponibles.</span></div>`;
     openModal(`<h2>${esc(l.title)} ${l.promoted ? '<span class="tag">Promocionada</span>' : ''} ${l.is_publicidad ? '<span class="tag ad">Publicidad</span>' : ''}</h2>
-      <p class="muted">${state.catalog.modules[l.module]} · ${esc(l.category)} · ${esc(l.city)} · ${esc(l.status)}</p>
+      ${gallery}
+      <p class="muted">${esc(state.catalog.modules[l.module] || l.module)} · ${esc(l.category)} · ${esc(l.city)} · ${esc(l.status)}</p>
       <p style="font-size:1.4rem;color:var(--green);font-weight:800">${fmt(l.price)}${l.listing_type === 'alquiler' ? ' /mes' : ''}</p>
       <p>${esc(l.description)}</p>
       ${l.brand ? `<p><b>Marca:</b> ${esc(l.brand)} ${l.model ? '· <b>Modelo:</b> ' + esc(l.model) : ''} ${l.condition ? '· <b>Estado:</b> ' + esc(l.condition) : ''}</p>` : ''}
@@ -510,20 +584,19 @@ async function listingModal(id) {
       <p class="muted">👤 Vendedor: ${esc(l.seller.name)} · 📍 ${esc(l.seller.city)} · <b>Teléfono protegido</b> (${esc(l.seller.phone_hidden ? 'no visible públicamente' : '')})</p>
       <div class="row" style="margin-top:14px">
         ${mine ? `
-          <button class="btn2 sec" onclick="listingAction(${id},'promocionar')">Promocionar (1.000 FCFA/7 días)</button>
-          <button class="btn2 sec" onclick="listingStats(${id})">Ver estadísticas</button>
-          <button class="btn2 sec" onclick="listingAction(${id},'pausar')">Pausar</button>
-          <button class="btn2 sec" onclick="listingAction(${id},'reactivar')">Reactivar</button>
-          <button class="btn2 warn" onclick="listingAction(${id},'eliminar')">Eliminar</button>
+          <button class="btn2 sec" onclick="listingAction(${Number(id)},'promocionar')">Promocionar (1.000 FCFA/7 días)</button>
+          <button class="btn2 sec" onclick="listingStats(${Number(id)})">Ver estadísticas</button>
+          <button class="btn2 sec" onclick="listingAction(${Number(id)},'pausar')">Pausar</button>
+          <button class="btn2 sec" onclick="listingAction(${Number(id)},'reactivar')">Reactivar</button>
+          <button class="btn2 warn" onclick="listingAction(${Number(id)},'eliminar')">Eliminar</button>
         ` : state.user ? `
-          <button class="btn2" onclick="favorite(${id},this)">☆ Favoritos</button>
-          <button class="btn2" onclick="contactSeller(${l.owner_id},${id})">Contactar / Enviar mensaje</button>
+          <button class="btn2" onclick="favorite(${Number(id)},this)">☆ Favoritos</button>
+          <button class="btn2" onclick="contactSeller(${Number(l.owner_id)},${Number(id)})">Contactar / Enviar mensaje</button>
         ` : `<button class="btn2" onclick="authModal('login')">Entrar para contactar</button>`}
       </div>`);
     if (mine) $('#modalCard').insertAdjacentHTML('beforeend', '<p class="muted" style="margin-top:10px">Las promociones no alteran la compatibilidad del matching.</p>');
   } catch (e) { err(e); }
 }
-
 async function favorite(id, btn) {
   try { const r = await api(`/api/listings/${id}/favorite`, { method: 'POST' }); btn.textContent = r.favorite ? '★ Favoritos' : '☆ Favoritos'; }
   catch (e) { err(e); }
