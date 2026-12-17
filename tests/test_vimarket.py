@@ -249,7 +249,19 @@ def test_api_flujo_completo_comprador():
     # Favoritos, chat, tienda
     lid = r.json() and client.get("/api/listings", params={"q": "galaxy"}).json()["results"][0]["id"]
     assert client.post(f"/api/listings/{lid}/favorite", headers=h).json()["favorite"] is True
-    conv = client.post("/api/chat/conversations", json={"with_user_id": 1, "listing_id": lid}, headers=h).json()
+    # El chat debe abrirse con el propietario REAL de la publicación.
+    # No asumir que el usuario sembrado con ID 1 es el vendedor del resultado.
+    listing_owner = db.query_one("SELECT owner_id FROM listings WHERE id = ?", (lid,))
+    buyer = db.query_one("SELECT id FROM users WHERE email = ?", ("comprador_api@x.gq",))
+    assert listing_owner and buyer and listing_owner["owner_id"] != buyer["id"]
+    conv_response = client.post(
+        "/api/chat/conversations",
+        json={"with_user_id": listing_owner["owner_id"], "listing_id": lid},
+        headers=h,
+    )
+    assert conv_response.status_code == 200, conv_response.text
+    conv = conv_response.json()
+    assert conv.get("conversation_id")
     client.post(f"/api/chat/conversations/{conv['conversation_id']}/messages",
                 json={"body": "¿Sigue disponible?"}, headers=h)
     msgs = client.get(f"/api/chat/conversations/{conv['conversation_id']}/messages", headers=h).json()
