@@ -514,7 +514,11 @@ def test_rate_limit_local():
 def test_upload_foto():
     r = client.post("/api/auth/login", json={"email": "vendedor@vimarket.gq", "password": "demo1234"})
     token = r.json()["token"]
-    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    from io import BytesIO
+    from PIL import Image
+    image_buffer = BytesIO()
+    Image.new("RGB", (4, 4), color="white").save(image_buffer, format="PNG")
+    png = image_buffer.getvalue()
     r = client.post("/api/uploads", files={"file": ("foto.png", png, "image/png")},
                     headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200

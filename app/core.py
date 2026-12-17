@@ -903,7 +903,6 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
         raise HTTPException(400, "Categoría no válida para este módulo.")
     if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
-    _validate_owned_photo_urls(u["id"], getattr(data, "photos", []))
     # Fichas obligatorias por categoría: validación CENTRALIZADA aquí, de modo
     # que NINGUNA vía (endpoint público, automatizaciones, sustituciones)
     # pueda saltárselas.
@@ -955,6 +954,7 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
                     " ".join(limit_check["reasons"]), conn)
                     if not en_tienda else HTTPException(400, " ".join(limit_check["reasons"])))
             else:
+                _validate_owned_photo_urls(u["id"], getattr(data, "photos", []))
                 cur = conn.execute(insert_sql, insert_params)
                 lid = getattr(cur, "lastrowid", 0) or 0
                 if publish_event:
