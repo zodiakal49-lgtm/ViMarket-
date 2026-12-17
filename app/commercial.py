@@ -90,25 +90,46 @@ class LeadCampaignIn(BaseModel):
 @app.post("/api/chat/conversations")
 def create_conversation(data: ConversationCreate, request: Request):
     u = require_user(request)
-    other = db.query_one("SELECT * FROM users WHERE id = ?", (data.with_user_id,))
-    if not other or other["id"] == u["id"]:
-        raise HTTPException(400, "Conversación no válida.")
-    conv = db.query_one(
-        """SELECT * FROM conversations WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
-           AND (listing_id = ? OR (listing_id IS NULL AND ? IS NULL))
-           AND (need_id = ? OR (need_id IS NULL AND ? IS NULL))""",
-        (u["id"], other["id"], other["id"], u["id"], data.listing_id, data.listing_id, data.need_id, data.need_id))
-    if conv:
-        return {"ok": True, "conversation_id": conv["id"], "existing": True}
-    cid = db.execute(
-        "INSERT INTO conversations (user_a, user_b, listing_id, need_id, created_at, last_message_at) VALUES (?,?,?,?,?,?)",
-        (u["id"], other["id"], data.listing_id, data.need_id, db.now_iso(), db.now_iso()))
-    if data.listing_id:
-        l = db.query_one("SELECT * FROM listings WHERE id = ?", (data.listing_id,))
-        if l:
-            log_event(u["id"], "contact", "listing", data.listing_id, l["module"], l["category"], {"channel": "chat"})
-            notify(other["id"], "mensaje", "Nuevo mensaje en ViMarket",
-                   f"{u['name']} está interesado en «{l['title']}».")
+    if data.listing_id and data.need_id:
+        raise HTTPException(400, "Una conversación no puede vincular simultáneamente una publicación y una necesidad.")
+    with db.atomic() as conn:
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        users = conn.execute("SELECT * FROM users WHERE id IN (?,?) ORDER BY id" + suffix,
+                             (u["id"], data.with_user_id)).fetchall()
+        by_id = {row["id"]: dict(row) for row in users}
+        other = by_id.get(data.with_user_id)
+        if not other or other["id"] == u["id"]:
+            raise HTTPException(400, "Conversación no válida.")
+        listing = None
+        if data.listing_id:
+            row = conn.execute("SELECT * FROM listings WHERE id = ?", (data.listing_id,)).fetchone()
+            listing = dict(row) if row else None
+            if not listing or listing["owner_id"] != other["id"] or listing["status"] != "activa" or listing.get("sold"):
+                raise HTTPException(404, "La publicación no está disponible para contactar con ese usuario.")
+        if data.need_id:
+            row = conn.execute("SELECT * FROM needs WHERE id = ?", (data.need_id,)).fetchone()
+            need = dict(row) if row else None
+            if not need or need["owner_id"] != other["id"] or need["status"] != "activa":
+                raise HTTPException(404, "La necesidad no está disponible para contactar con ese usuario.")
+        conv = conn.execute(
+            """SELECT * FROM conversations
+               WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
+                 AND (listing_id = ? OR (listing_id IS NULL AND ? IS NULL))
+                 AND (need_id = ? OR (need_id IS NULL AND ? IS NULL)) ORDER BY id LIMIT 1""",
+            (u["id"], other["id"], other["id"], u["id"], data.listing_id, data.listing_id,
+             data.need_id, data.need_id)).fetchone()
+        if conv:
+            return {"ok": True, "conversation_id": conv["id"], "existing": True}
+        now = db.now_iso()
+        cur = conn.execute(
+            """INSERT INTO conversations (user_a, user_b, listing_id, need_id, created_at, last_message_at)
+               VALUES (?,?,?,?,?,?)""",
+            (u["id"], other["id"], data.listing_id, data.need_id, now, now))
+        cid = getattr(cur, "lastrowid", 0) or 0
+    if listing:
+        log_event(u["id"], "contact", "listing", data.listing_id, listing["module"], listing["category"], {"channel": "chat"})
+        notify(other["id"], "mensaje", "Nuevo mensaje en ViMarket",
+               f"{u['name']} está interesado en «{listing['title']}».")
     return {"ok": True, "conversation_id": cid, "existing": False}
 
 

@@ -714,39 +714,40 @@ def send_phone_code(request: Request):
     configurado, en modo demo el código se devuelve en la respuesta; en
     producción la verificación queda pendiente de configurar el proveedor."""
     u = require_user(request)
-    recent = db.query_one(
-        """SELECT * FROM phone_codes WHERE user_id = ? AND used = 0
-           AND created_at >= ? ORDER BY id DESC""",
-        (u["id"], (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()))
-    if recent:
-        raise HTTPException(429, "Ya se ha enviado un código hace menos de un minuto. Espera un momento.")
+    sms_ready = sms.provider_configured() and bool(u.get("phone"))
+    if not sms_ready and not catalog.DEMO_MODE:
+        return {"ok": True, "pending_provider": True,
+                "missing_variables": sms.missing_variables(),
+                "note": "Verificación no disponible: no se ha enviado ni activado ningún código."}
     code = f"{secrets.randbelow(1000000):06d}"
-    if sms.provider_configured() and u.get("phone"):
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat()
+    expires_at = (now + timedelta(minutes=10)).isoformat()
+    with db.atomic() as conn:
+        suffix = " FOR UPDATE" if db.POSTGRES_URL else ""
+        conn.execute("SELECT id FROM users WHERE id = ?" + suffix, (u["id"],)).fetchone()
+        recent = conn.execute(
+            """SELECT id FROM phone_codes WHERE user_id = ? AND used = 0
+               AND created_at >= ? ORDER BY id DESC LIMIT 1""",
+            (u["id"], (now - timedelta(minutes=1)).isoformat())).fetchone()
+        if recent:
+            raise HTTPException(429, "Ya se ha enviado un código hace menos de un minuto. Espera un momento.")
+        conn.execute("UPDATE phone_codes SET used = 1 WHERE user_id = ? AND used = 0", (u["id"],))
+        cur = conn.execute(
+            """INSERT INTO phone_codes (user_id, code, created_at, expires_at, attempts, used)
+               VALUES (?,?,?,?,0,0)""", (u["id"], code, created_at, expires_at))
+        code_id = getattr(cur, "lastrowid", 0) or 0
+    if sms_ready:
         result = sms.send_sms(u["phone"],
-                              f"ViMarket: tu código de verificación es {code}. "
-                              f"Caduca en 10 minutos. No lo compartas.")
+            f"ViMarket: tu código de verificación es {code}. Caduca en 10 minutos. No lo compartas.")
         if not result.get("sent"):
-            raise HTTPException(503, "El proveedor de SMS no pudo enviar el código. "
-                                     "Inténtalo de nuevo en unos minutos.")
-    db.execute("DELETE FROM phone_codes WHERE user_id = ?", (u["id"],))
-    db.execute(
-        """INSERT INTO phone_codes (user_id, code, created_at, expires_at, attempts, used)
-           VALUES (?,?,?,?,0,0)""",
-        (u["id"], code, db.now_iso(),
-         (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()))
-    resp = {"ok": True, "expires_in_minutes": 10}
-    if sms.provider_configured() and u.get("phone"):
-        resp["sent"] = True
-        resp["note"] = "Código enviado por SMS al teléfono de tu cuenta."
-    elif catalog.DEMO_MODE:
-        resp["demo_code"] = code
-        resp["note"] = "MODO DEMO: código mostrado en la respuesta (sin proveedor SMS)."
-    else:
-        resp["pending_provider"] = True
-        resp["missing_variables"] = sms.missing_variables()
-        resp["note"] = ("Verificación no disponible: falta configurar el proveedor SMS. "
-                        "No se ha enviado ningún código.")
-    return resp
+            with db.atomic() as conn:
+                conn.execute("UPDATE phone_codes SET used = 1 WHERE id = ?", (code_id,))
+            raise HTTPException(503, "El proveedor de SMS no pudo enviar el código. Inténtalo de nuevo en unos minutos.")
+        return {"ok": True, "sent": True, "expires_in_minutes": 10,
+                "note": "Código enviado por SMS al teléfono de tu cuenta."}
+    return {"ok": True, "expires_in_minutes": 10, "demo_code": code,
+            "note": "MODO DEMO: código mostrado en la respuesta (sin proveedor SMS)."}
 
 
 @app.post("/api/auth/verify-phone")
@@ -1307,8 +1308,14 @@ def update_listing(listing_id: int, data: ListingUpdate, request: Request):
         db.execute(f"UPDATE listings SET {', '.join(fields)} WHERE id = ?", tuple(params))
         updated = db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))
         if updated:
-            search_index.upsert(listing_dict(updated))
-            _sync_listing_vectors(listing_dict(updated))
+            indexed = listing_dict(updated)
+            search_index.upsert(indexed)
+            if indexed.get("status") == "activa":
+                orama_client.upsert_listing(indexed)
+                _sync_listing_vectors(indexed)
+            else:
+                orama_client.remove_listing(listing_id)
+                vector_store.delete_listing_vectors(listing_id)
     return {"ok": True}
 
 
@@ -1322,11 +1329,17 @@ def listing_action(listing_id: int, data: ListingAction, request: Request):
     action = data.action
     if action == "pausar":
         db.execute("UPDATE listings SET status = 'pausada' WHERE id = ?", (listing_id,))
-        search_index.upsert(listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))))
+        paused = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,)))
+        search_index.upsert(paused)
+        orama_client.remove_listing(listing_id)
+        vector_store.delete_listing_vectors(listing_id)
         return {"ok": True, "status": "pausada"}
     if action == "reactivar":
         db.execute("UPDATE listings SET status = 'activa' WHERE id = ?", (listing_id,))
-        search_index.upsert(listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,))))
+        active = listing_dict(db.query_one("SELECT * FROM listings WHERE id = ?", (listing_id,)))
+        search_index.upsert(active)
+        orama_client.upsert_listing(active)
+        _sync_listing_vectors(active)
         return {"ok": True, "status": "activa"}
     if action == "eliminar":
         db.execute("UPDATE listings SET status = 'eliminada' WHERE id = ?", (listing_id,))

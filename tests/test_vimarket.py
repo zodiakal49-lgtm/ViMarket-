@@ -1200,3 +1200,26 @@ def test_consentimiento_oportunidades_es_opt_in():
     disabled = client.post("/api/auth/consent", headers=h, json={"consent_opportunities": False})
     assert disabled.status_code == 200
     assert disabled.json()["user"]["consent_opportunities"] is False
+
+def test_intent_usa_dias_naturales_de_guinea_ecuatorial():
+    from datetime import datetime, timezone
+    from app.engine.intent import classify_user_intent, NIVEL_BUSQUEDA
+    events = [
+        {"user_id": 909, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-16T23:30:00+00:00", "meta": {"query": "telefono"}},
+        {"user_id": 909, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-17T00:10:00+00:00", "meta": {"query": "celular"}},
+        {"user_id": 909, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-17T00:30:00+00:00", "meta": {"query": "movil"}},
+    ]
+    result = classify_user_intent(events, 909, datetime(2026, 12, 17, 12, tzinfo=timezone.utc))
+    assert result["level"] == NIVEL_BUSQUEDA
+
+
+def test_intent_detecta_dos_dias_locales_de_malabo():
+    from datetime import datetime, timezone
+    from app.engine.intent import classify_user_intent, NIVEL_INTERES
+    events = [
+        {"user_id": 910, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-16T22:30:00+00:00"},
+        {"user_id": 910, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-16T23:30:00+00:00"},
+        {"user_id": 910, "module": "compra_venta", "category": "Telefonos", "event_type": "search", "ts": "2026-12-17T00:30:00+00:00"},
+    ]
+    result = classify_user_intent(events, 910, datetime(2026, 12, 17, 12, tzinfo=timezone.utc))
+    assert result["level"] == NIVEL_INTERES

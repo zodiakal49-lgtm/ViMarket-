@@ -18,7 +18,10 @@ rechazar) se registra como etiqueta de aprendizaje (§7.5).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import json
+
+MALABO_TZ = ZoneInfo("Africa/Malabo")
 
 NIVEL_BUSQUEDA = "busqueda"
 NIVEL_INTERES = "interes"
@@ -39,7 +42,8 @@ VISTAS_MISMA_PUBLICACION = 2  # vuelve ≥2 veces a la misma publicación
 
 def _parse_ts(ts) -> datetime | None:
     try:
-        return datetime.fromisoformat(str(ts))
+        parsed = datetime.fromisoformat(str(ts))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
     except (TypeError, ValueError):
         return None
 
@@ -50,6 +54,8 @@ def classify_user_intent(events: list[dict], user_id: int,
     Devuelve None si no hay señal alguna. La demanda confirmada SOLO procede de
     una necesidad formal (evento need_created / need_confirmed)."""
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     desde = now - timedelta(days=VENTANA_DIAS)
     mios = [e for e in events
             if e.get("user_id") == user_id and e.get("module")]
@@ -62,7 +68,8 @@ def classify_user_intent(events: list[dict], user_id: int,
     acciones = [e for e in mios if e.get("event_type") in ACCIONES_INTENCION]
     necesidades = [e for e in mios if e.get("event_type") in ("need_created", "need_confirmed")]
 
-    dias = {_t.date() if (_t := _parse_ts(e.get("ts"))) else None for e in mios} - {None}
+    dias = {_t.astimezone(MALABO_TZ).date()
+            if (_t := _parse_ts(e.get("ts"))) else None for e in mios} - {None}
     senales: list[dict] = []
 
     # Consultas originales para PREFILL de la confirmación humana. No crean
