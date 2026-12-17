@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import os
+from urllib.parse import unquote, urlsplit
 
 from . import analytics_external, db, obs, ratelimit, sms, storage
 from .engine import ai_search, analytics, catalog, demand as demand_engine, embedding_provider, intent as intent_engine, matching, ml, monetization, nlp, observability, opportunities, orama_client, plans, search_index, semantic, thesaurus, vector_store
@@ -284,6 +285,32 @@ def listing_dict(l: dict) -> dict:
         "is_publicidad": bool(l.get("promoted")) or bool(l.get("featured")),
         "hot_deal": _hot_deal(l),
     }
+
+
+def _validate_owned_photo_urls(user_id: int, photos: list[str]) -> None:
+    """Solo admite URLs de objetos subidos y moderados por el mismo usuario."""
+    for raw in photos or []:
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(400, "La referencia de una fotografía no es válida.")
+        parsed = urlsplit(raw.strip())
+        path = unquote(parsed.path or "")
+        key = None
+        if path.startswith("/static/uploads/"):
+            key = path[len("/static/uploads/"):]
+            if "/" in key:
+                key = None
+        elif path.startswith("/api/files/uploads/"):
+            key = "uploads/" + path[len("/api/files/uploads/"):]
+        elif "/uploads/" in path:
+            key = "uploads/" + path.split("/uploads/", 1)[1]
+        if not key or key in ("", ".", "..") or ".." in key.split("/"):
+            raise HTTPException(400, "La fotografía no pertenece al almacenamiento de ViMarket.")
+        owned = db.query_one(
+            "SELECT id FROM image_moderations WHERE user_id = ? AND storage_key = ? "
+            "AND decision IN ('ok', 'revisar', 'sin_analisis') ORDER BY id DESC LIMIT 1",
+            (user_id, key))
+        if not owned:
+            raise HTTPException(403, "No puedes utilizar una fotografía que no hayas subido y moderado desde tu cuenta.")
 
 
 def need_dict(n: dict) -> dict:
@@ -872,6 +899,7 @@ def create_listing_internal(u: dict, data, publish_event: bool = False) -> dict:
         raise HTTPException(400, "Categoría no válida para este módulo.")
     if data.listing_type not in catalog.LISTING_TYPES.get(data.module, []):
         raise HTTPException(400, "Tipo de publicación no válido para este módulo.")
+    _validate_owned_photo_urls(u["id"], getattr(data, "photos", []))
     # Fichas obligatorias por categoría: validación CENTRALIZADA aquí, de modo
     # que NINGUNA vía (endpoint público, automatizaciones, sustituciones)
     # pueda saltárselas.
@@ -1234,6 +1262,7 @@ def update_listing(listing_id: int, data: ListingUpdate, request: Request):
             fields.append(f"{f} = ?")
             params.append(getattr(data, f))
     if data.photos is not None:
+        _validate_owned_photo_urls(u["id"], data.photos)
         has_shop_edit = bool(db.query_one("SELECT id FROM shops WHERE owner_id = ?", (u["id"],)))
         ph = plans.check_photos(u, len(data.photos), has_shop_edit)
         if not ph["allowed"]:
