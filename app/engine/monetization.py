@@ -60,8 +60,9 @@ def prepare_enterprise_bonus(conn, user: dict) -> None:
     row = conn.execute(
         "SELECT id FROM transactions WHERE user_id = ? AND "
         "(kind = 'bonificacion_empresarial' OR "
-        "(lower(concept) LIKE '%%empresarial%%' AND "
-        "(lower(concept) LIKE '%bonificacion%' OR lower(concept) LIKE '%bonificación%'))) "
+        "(length(replace(lower(concept), 'empresarial', '')) < length(lower(concept)) AND "
+        "(length(replace(lower(concept), 'bonificacion', '')) < length(lower(concept)) OR "
+        "length(replace(lower(concept), 'bonificación', '')) < length(lower(concept))))) "
         "LIMIT 1", (user["id"],)).fetchone()
     if row:
         user["enterprise_bonus_granted"] = 1
